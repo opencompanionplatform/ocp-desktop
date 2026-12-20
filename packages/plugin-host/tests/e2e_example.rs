@@ -13,12 +13,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use ed25519_dalek::rand_core::UnwrapErr;
 use ed25519_dalek::{Signer, SigningKey};
 use ocp_event_bus::InProcessBus;
 use ocp_plugin_host::engine::{load_and_start, EngineConfig, RunOutcome};
 use ocp_plugin_host::verify::TrustStore;
 use ocp_plugin_host::{HostConfig, PluginHost, PluginState};
-use rand::rngs::OsRng;
+use rand::rngs::SysRng;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -72,7 +73,7 @@ fn example_plugin_runs_end_to_end() {
         )
     });
 
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let bus = InProcessBus::new();
     let mut trust = TrustStore::new();
     trust.add_key(KEY_ID, key.verifying_key());

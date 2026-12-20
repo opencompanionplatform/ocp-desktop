@@ -54,7 +54,9 @@ var settings: Dictionary = {
 	# First-install presentation is intentionally calm. Aura stays available in
 	# Character Effects, but the user must opt in before it renders on desktop.
 	"progression_aura_enabled": false,
-	"update_channel": "stable",
+	# Only build-time pinned RC preview feeds select Preview on fresh installs.
+	# Persisted user channel settings retain priority when settings are loaded.
+	"update_channel": "preview" if OS.get_environment("OCP_UPDATE_DEFAULT_CHANNEL") == "preview" else "stable",
 	"automatic_update_checks": true,
 }
 var runtime_config: Dictionary = {
@@ -70,6 +72,9 @@ var runtime_config: Dictionary = {
 	"native_presentation_state": "overlay",
 	"native_presentation_reason": "default-overlay",
 	"native_presentation_client_size": Vector2i.ZERO,
+	"chat_presentation_active": false,
+	"chat_focus_active": false,
+	"pet_mini_chat_active": false,
 	"presentation_owner": "overlay",
 	"presentation_requested_mode": "overlay",
 	"presentation_fallback_reason": "",

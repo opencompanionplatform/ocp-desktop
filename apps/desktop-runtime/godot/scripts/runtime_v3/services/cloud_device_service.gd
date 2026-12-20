@@ -120,8 +120,12 @@ func _on_request_completed(
 ) -> void:
 	_request_in_flight = false
 	if result != HTTPRequest.RESULT_SUCCESS or response_code < 200 or response_code >= 300:
-		if response_code in [401, 403] and is_instance_valid(_session) and _session.has_method("clear"):
-			_session.call("clear")
+		# Device registration is not the owner of Cloud authentication state.
+		# A transient/endpoint-specific 401 or 403 must not silently clear the
+		# in-memory account session after CloudAuth has already refreshed it.
+		# Keep the authenticated session intact and surface device registration
+		# failure independently; explicit sign-out and auth-refresh rejection
+		# remain the only paths that clear Cloud session ownership.
 		_publish("error", {"responseCode": response_code})
 		return
 	var projected := project_device_payload(JSON.parse_string(body.get_string_from_utf8()))

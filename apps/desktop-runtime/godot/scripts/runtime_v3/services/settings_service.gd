@@ -6,22 +6,52 @@ const STATE_FILE := "user://runtime/state.json"
 const BIBLE_CHARACTER_ID := "character.bible"
 const BIBLE_DEFAULT_PRESENTATION_SCALE := 0.50
 const DEFAULT_PRESENTATION_SCALE := 1.00
+const PRESENTATION_DEFAULTS_VERSION := 2
+const SHELL_THEME_PRESETS := ["solid", "glass", "liquid"]
 
 
 func load_settings() -> Dictionary:
-	var values: Dictionary = _read_json(SETTINGS_FILE)
+	var persisted: Dictionary = _read_json(SETTINGS_FILE)
+	var values := normalize_shell_contract_settings(migrate_presentation_defaults(persisted))
 	# An empty persisted Cloud URL came from older builds where Cloud was opt-in.
 	# Treat it as "unset" so RuntimeContext's public production default survives
 	# startup. A non-empty saved value still overrides the product default.
 	if values.has("ocp_cloud_api_url") and str(values.get("ocp_cloud_api_url", "")).strip_edges().is_empty():
 		values.erase("ocp_cloud_api_url")
+	if values != persisted:
+		_write_json(SETTINGS_FILE, values)
 	context.update_settings(values)
 	return values
+
+
+func migrate_presentation_defaults(values: Dictionary) -> Dictionary:
+	var migrated := values.duplicate(true)
+	# Presentation defaults v2 makes the relationship/body aura opt-in for both
+	# fresh installs and profiles created by builds that persisted Aura=true.
+	# Migrate only once so a user who explicitly re-enables Aura afterwards keeps
+	# that preference on every subsequent launch.
+	var version := int(migrated.get("presentation_defaults_version", 0))
+	if version < PRESENTATION_DEFAULTS_VERSION:
+		migrated["progression_aura_enabled"] = false
+		migrated["presentation_defaults_version"] = PRESENTATION_DEFAULTS_VERSION
+	return migrated
+
+
+func normalize_shell_contract_settings(values: Dictionary) -> Dictionary:
+	var normalized := values.duplicate(true)
+	var theme := str(normalized.get("theme_preset", "solid")).strip_edges().to_lower()
+	if theme not in SHELL_THEME_PRESETS:
+		theme = "solid"
+	normalized["theme_preset"] = theme
+	var language := str(normalized.get("language", "en")).strip_edges().to_lower()
+	normalized["language"] = "th" if language.begins_with("th") else "en"
+	return normalized
 
 
 func save_settings(values: Dictionary) -> bool:
 	var current: Dictionary = context.settings.duplicate(true)
 	current.merge(values, true)
+	current = normalize_shell_contract_settings(current)
 	if not _write_json(SETTINGS_FILE, current):
 		return false
 	context.update_settings(current)

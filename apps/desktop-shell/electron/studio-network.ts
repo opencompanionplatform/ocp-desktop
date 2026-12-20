@@ -1,5 +1,6 @@
 import {
   MAX_STUDIO_PACKAGE_BYTES,
+  type StudioAuthRequestInput,
   type StudioCloudMethod,
   type StudioCloudRequestInput,
   type StudioPresignedUploadInput,
@@ -7,11 +8,13 @@ import {
 
 export const DEFAULT_OCP_STUDIO_CLOUD_API_URL =
   "https://cpetxqbqyrtpppbicdbw.supabase.co/functions/v1/cloud-api";
+export const DEFAULT_OCP_STUDIO_SUPABASE_URL =
+  "https://cpetxqbqyrtpppbicdbw.supabase.co";
 
 const MAX_CLOUD_REQUEST_BODY_CHARS = 512_000;
 const MAX_CLOUD_RESPONSE_BODY_CHARS = 2_000_000;
 const MAX_ACCESS_TOKEN_CHARS = 16_384;
-const PACKAGE_ID_PATTERN = /^character\.[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const PACKAGE_ID_PATTERN = /^(?:character|effect|skill)\.[a-z0-9]+(?:[.-][a-z0-9]+)*$/;
 const PUBLISHER_ID_PATTERN = /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -112,6 +115,104 @@ export function resolveStudioCloudApiBase(value: unknown): URL {
   }
   url.pathname = "/functions/v1/cloud-api";
   return url;
+}
+
+export function resolveStudioSupabaseAuthBase(value: unknown): URL {
+  const raw = typeof value === "string" && value.trim().length > 0
+    ? value.trim()
+    : DEFAULT_OCP_STUDIO_SUPABASE_URL;
+  const url = new URL(raw);
+  if (
+    url.protocol !== "https:"
+    || url.username
+    || url.password
+    || url.search
+    || url.hash
+    || (url.pathname !== "/" && url.pathname !== "")
+  ) {
+    throw new Error("OCP Studio Supabase URL is invalid");
+  }
+  url.pathname = "/";
+  return url;
+}
+
+function allowedStudioAuthRoute(method: "GET" | "POST", url: URL): boolean {
+  if (method === "GET" && url.pathname === "/auth/v1/settings" && url.search === "") return true;
+  if (method === "GET" && url.pathname === "/auth/v1/user" && url.search === "") return true;
+
+  if (method === "POST" && url.pathname === "/auth/v1/token") {
+    const keys = [...url.searchParams.keys()];
+    if (keys.length !== 1 || keys[0] !== "grant_type") return false;
+    const grantType = url.searchParams.get("grant_type") ?? "";
+    return grantType === "pkce" || grantType === "refresh_token" || grantType === "password";
+  }
+
+  if (method === "POST" && url.pathname === "/auth/v1/verify" && url.search === "") {
+    return true;
+  }
+
+  if (method === "POST" && url.pathname === "/auth/v1/logout") {
+    const keys = [...url.searchParams.keys()];
+    if (keys.length === 0) return true;
+    if (keys.length !== 1 || keys[0] !== "scope") return false;
+    const scope = url.searchParams.get("scope") ?? "";
+    return scope === "global" || scope === "local" || scope === "others";
+  }
+
+  return false;
+}
+
+export function sanitizeStudioAuthRequest(
+  value: unknown,
+  allowedBase: URL,
+): StudioAuthRequestInput | null {
+  const source = record(value);
+  if (!source || !exactKeys(source, ["url", "method", "apiKey", "authorization", "contentType", "xClientInfo", "body"])) return null;
+  if (typeof source.url !== "string" || source.url.length > 4_096) return null;
+  if (source.method !== "GET" && source.method !== "POST") return null;
+  if (typeof source.apiKey !== "string" || source.apiKey.length < 16 || source.apiKey.length > 4_096) return null;
+  if (source.authorization !== null && (
+    typeof source.authorization !== "string"
+    || source.authorization.length > MAX_ACCESS_TOKEN_CHARS + 16
+    || !source.authorization.startsWith("Bearer ")
+  )) return null;
+  if (source.contentType !== null && (
+    typeof source.contentType !== "string"
+    || !/^application\/json(?:\s*;.*)?$/i.test(source.contentType)
+  )) return null;
+  if (source.xClientInfo !== null && (
+    typeof source.xClientInfo !== "string"
+    || source.xClientInfo.length > 256
+    || /[\r\n]/.test(source.xClientInfo)
+  )) return null;
+  if (source.body !== null && typeof source.body !== "string") return null;
+  if (typeof source.body === "string" && source.body.length > MAX_CLOUD_REQUEST_BODY_CHARS) return null;
+  if (source.method === "GET" && source.body !== null) return null;
+
+  let url: URL;
+  try {
+    url = new URL(source.url);
+  } catch {
+    return null;
+  }
+  if (
+    url.protocol !== "https:"
+    || url.origin !== allowedBase.origin
+    || url.username
+    || url.password
+    || url.hash
+    || !allowedStudioAuthRoute(source.method, url)
+  ) return null;
+
+  return {
+    url: url.toString(),
+    method: source.method,
+    apiKey: source.apiKey,
+    authorization: source.authorization,
+    contentType: source.contentType,
+    xClientInfo: source.xClientInfo,
+    body: source.body,
+  };
 }
 
 export function sanitizeStudioCloudRequest(

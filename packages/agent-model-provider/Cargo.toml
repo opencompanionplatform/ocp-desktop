@@ -1,0 +1,14 @@
+[package]
+name = "ocp-agent-model-provider"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sprint 1 OcpModelProvider adapter over existing OCP AI Router, default-deny Cloud and tool effects"
+
+[dependencies]
+ocp-llm-router = { path = "../llm-router" }
+uuid.workspace = true
+
+[dev-dependencies]
+ocp-event-bus = { path = "../event-bus" }

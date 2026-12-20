@@ -13,6 +13,7 @@ test("Auto Soul derives bounded traits and runtime behavior from localized descr
 
   assert.equal(profile.schema, "soul/1");
   assert.equal(profile.mode, "auto");
+  assert.equal(profile.relationshipArchetype, "companion");
   assert.equal(profile.identity.name, "Nene");
   assert.match(profile.identity.descriptions.en, /playful/);
   assert.match(profile.identity.descriptions.th, /อบอุ่น/);
@@ -45,6 +46,19 @@ test("Auto Soul stays deterministic and produces a canonical SOUL.md", () => {
   assert.match(markdown, /### ไทย/);
   assert.match(markdown, /## Runtime behavior/);
   assert.match(markdown, /Runtime parses the structured profile once/);
+});
+
+test("Relationship archetype is deterministic, migrated safely, and only changes bounded behavior", () => {
+  const base = buildSoulProfile({ name: "Legacy", relationshipArchetype: "unknown-value" });
+  const mentor = buildSoulProfile({ name: "Mentor", relationshipArchetype: "mentor", soulMode: "guided", soulTraits: { energy: 0.5, initiative: 0.5, movement: 0.5 } });
+  const mascot = buildSoulProfile({ name: "Mascot", relationshipArchetype: "mascot", soulMode: "guided", soulTraits: { energy: 0.5, initiative: 0.5, movement: 0.5 } });
+  assert.equal(base.relationshipArchetype, "companion");
+  assert.equal(mentor.relationshipArchetype, "mentor");
+  assert.equal(mascot.relationshipArchetype, "mascot");
+  assert.equal(mentor.behavior.relationshipArchetype, "mentor");
+  assert.ok(mentor.behavior.restSeconds > mascot.behavior.restSeconds);
+  assert.ok(mentor.behavior.walkSeconds < mascot.behavior.walkSeconds);
+  assert.match(renderSoulMarkdown(mentor), /Relationship archetype: mentor/);
 });
 
 test("Guided and Custom Soul modes override structured traits without changing source descriptions", () => {

@@ -15,10 +15,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aec;
 pub mod vad;
+pub mod wake_word;
+pub use aec::{AcousticEchoCanceller, AecMetrics, AEC_SAMPLE_RATE};
 pub use vad::{
     pcm16_energy, VadConfig, VadDecision, VadState, VadTransition, VoiceActivityDetector,
 };
+pub use wake_word::{WakeWordConfig, WakeWordDetector, WakeWordHit, WAKE_WORD_SAMPLE_RATE};
 
 use ocp_audio_store::AudioStore;
 use ocp_llm_router::types::{

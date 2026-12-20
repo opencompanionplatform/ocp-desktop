@@ -45,14 +45,120 @@ impl PhysicalRect {
     }
 }
 
-/// Runtime contract for primary Hover-menu rows. Only the first three rows
-/// own a flyout; every other row is a direct Runtime command.
+/// The first primary row accepts a pending suggestion. The next three rows
+/// own flyouts; every other row is a direct Runtime command.
 #[must_use]
 pub const fn hover_menu_submenu_mode(row: i32) -> Option<i32> {
     match row {
-        0..=2 => Some(row),
+        1..=3 => Some(row - 1),
         _ => None,
     }
+}
+
+/// Phase 8 compact Pet Mini dock. The native surface owns presentation only;
+/// every action is routed back to Runtime using the existing authenticated
+/// native event channel.
+#[must_use]
+pub const fn pet_mini_dock_action(segment: i32) -> Option<&'static str> {
+    match segment {
+        0 => Some("chat"),
+        1 => Some("voice-toggle"),
+        2 => Some("more"),
+        _ => None,
+    }
+}
+
+/// Permission recovery is an explicit Runtime action. The native Pet never
+/// launches an OS URI directly and only substitutes this allowlisted command
+/// after Runtime has acknowledged a permission-required microphone state.
+#[must_use]
+pub fn route_pet_voice_action<'a>(action: &'a str, permission_required: bool) -> &'a str {
+    if action == "voice-toggle" && permission_required {
+        "voice-permission-settings"
+    } else {
+        action
+    }
+}
+
+/// Presentation-only voice lifecycle used by the compact Pet Mini dock.
+/// Runtime events remain authoritative; this enum never starts/stops capture.
+#[repr(usize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PetVoicePresentationState {
+    Off = 0,
+    Starting = 1,
+    Listening = 2,
+    UserSpeaking = 3,
+    Thinking = 4,
+    CompanionSpeaking = 5,
+    BargeIn = 6,
+    PermissionRequired = 7,
+    Error = 8,
+    NoSignal = 9,
+}
+
+#[must_use]
+pub fn pet_voice_presentation_state(
+    state: &str,
+    capture_active: bool,
+) -> PetVoicePresentationState {
+    match state {
+        "starting" => PetVoicePresentationState::Starting,
+        "listening" | "waiting-wake-word" => PetVoicePresentationState::Listening,
+        "user-speaking" | "speaking" => PetVoicePresentationState::UserSpeaking,
+        "thinking" => PetVoicePresentationState::Thinking,
+        "companion-speaking" => PetVoicePresentationState::CompanionSpeaking,
+        "barge-in" => PetVoicePresentationState::BargeIn,
+        "permission-required" => PetVoicePresentationState::PermissionRequired,
+        "no-signal" => PetVoicePresentationState::NoSignal,
+        "error" | "degraded" | "unavailable" => PetVoicePresentationState::Error,
+        "off" | "stopped" => PetVoicePresentationState::Off,
+        _ if capture_active => PetVoicePresentationState::Listening,
+        _ => PetVoicePresentationState::Off,
+    }
+}
+
+/// Normalizes a raw microphone peak into a compact 0..1000 UI meter. Near-field
+/// speech on laptop/array microphones is commonly well below full scale, so the
+/// visual meter intentionally reaches full travel at 8% PCM peak instead of
+/// making a healthy microphone look motionless.
+#[must_use]
+pub fn pet_voice_meter_level(input_peak: f64) -> usize {
+    if !input_peak.is_finite() || input_peak <= 0.0 {
+        return 0;
+    }
+    ((input_peak.clamp(0.0, 0.08) / 0.08) * 1000.0).round() as usize
+}
+
+#[must_use]
+pub fn compact_voice_transcript(text: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 || normalized.is_empty() {
+        return String::new();
+    }
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let prefix: String = normalized.chars().take(max_chars - 1).collect();
+    format!("{prefix}…")
+}
+
+#[must_use]
+pub const fn pet_voice_caption_visible(
+    input_mode: usize,
+    capture_active: bool,
+    presentation_state: usize,
+    has_visible_transcript: bool,
+) -> bool {
+    input_mode == 0
+        && (capture_active
+            || has_visible_transcript
+            || presentation_state == PetVoicePresentationState::PermissionRequired as usize
+            || presentation_state == PetVoicePresentationState::Error as usize
+            || presentation_state == PetVoicePresentationState::NoSignal as usize)
 }
 
 /// Returns the Runtime command for a direct Hover-menu action. Provider and
@@ -61,11 +167,13 @@ pub const fn hover_menu_submenu_mode(row: i32) -> Option<i32> {
 #[must_use]
 pub const fn hover_menu_primary_action(row: i32) -> Option<&'static str> {
     match row {
-        3 => Some("chat"),
-        4 => Some("settings"),
-        5 => Some("change-character"),
-        6 => Some("hide-to-tray"),
-        7 => Some("exit"),
+        0 => Some("proactive-accept"),
+        4 => Some("voice-toggle"),
+        5 => Some("chat"),
+        6 => Some("settings"),
+        7 => Some("change-character"),
+        8 => Some("hide-to-tray"),
+        9 => Some("exit"),
         _ => None,
     }
 }
@@ -135,6 +243,17 @@ pub fn localized_hover_label<'a>(language: &str, label: &'a str) -> &'a str {
         "Visual scale" => "ขนาดตัวละคร",
         "Sound" => "เสียง",
         "Runtime audio" => "การตั้งค่าเสียง",
+        "Voice" => "เสียงพูด",
+        "Start Voice" => "เริ่มคุยด้วยเสียง",
+        "Switch to Voice Chat" => "สลับไปคุยด้วยเสียง",
+        "Stop Voice" => "หยุดไมโครโฟน",
+        "Checking Microphone…" => "กำลังตรวจไมโครโฟน…",
+        "Voice · Listening" => "ไมโครโฟนพร้อม · กำลังฟัง",
+        "Voice · Hearing you" => "ได้ยินเสียงคุณแล้ว",
+        "Mic on · No signal" => "ไมค์เปิด · ไม่พบสัญญาณเสียง",
+        "Microphone issue" => "ไมโครโฟนมีปัญหา",
+        "Microphone Settings" => "ตั้งค่าไมโครโฟน",
+        "More" => "เพิ่มเติม",
         "Chat" => "แชต",
         "Settings" => "การตั้งค่า",
         "Change Character" => "เปลี่ยนตัวละคร",
@@ -150,6 +269,7 @@ pub fn localized_hover_label<'a>(language: &str, label: &'a str) -> &'a str {
         "Wave" => "โบกมือ",
         "Think" => "คิด",
         "Sit" => "นั่ง",
+        "Accept suggestion" => "รับข้อเสนอ",
         "Close" => "ปิด",
         _ => label,
     }
@@ -175,6 +295,25 @@ pub struct NativePlacement {
 #[must_use]
 pub fn render_surface_needs_sync(controller: PhysicalRect, render: PhysicalRect) -> bool {
     controller != render
+}
+
+/// The embedded character's physical geometry is owned by canonical Runtime
+/// placement, not by the independent Win32 DPI auto-size suggestion. On
+/// Windows-on-ARM, applying that suggestion could temporarily expand an
+/// otherwise 384px Godot surface to 768px during a movement transition,
+/// exposing a large compositing surface before the next canonical move.
+/// Non-embedded diagnostic windows retain regular WM_DPICHANGED sizing.
+#[must_use]
+pub fn native_dpi_suggested_size(
+    embedded: bool,
+    canonical_size: (i32, i32),
+    suggested_size: (i32, i32),
+) -> (i32, i32) {
+    if embedded && canonical_size.0 > 0 && canonical_size.1 > 0 {
+        canonical_size
+    } else {
+        suggested_size
+    }
 }
 
 /// G7 render-host contract. The native window owns the physical outer bounds;
@@ -280,6 +419,88 @@ pub struct AuxiliaryBounds {
 pub struct AuxiliaryGroupBounds {
     pub bubble: AuxiliaryBounds,
     pub menu: AuxiliaryBounds,
+}
+
+/// Returns the logical corner-ellipse diameter expected by Win32
+/// `CreateRoundRectRgn`. The Win32 API takes an ellipse width/height, not a
+/// radius; keeping that distinction here prevents a requested 18 px radius
+/// from being rendered as an almost-square 9 px radius.
+#[must_use]
+pub fn bubble_corner_ellipse_logical(style: &str) -> i32 {
+    match style.to_ascii_lowercase().as_str() {
+        "compact" => 28,
+        "soft" => 72,
+        // Win32 receives an ellipse diameter. 60 logical pixels produces a
+        // visible 30-pixel radius for the common 60–80px status bubble rather
+        // than an edge that reads as a rectangle on a high-DPI display.
+        _ => 60,
+    }
+}
+
+/// Identifies the Runtime-originated bubble sources that are allowed to appear
+/// without an explicit user action. Native presentation uses this narrow list
+/// for OS interruption suppression so an active user chat is never mistaken
+/// for a proactive notification.
+#[must_use]
+pub fn is_autonomous_bubble_source(source: &str) -> bool {
+    matches!(
+        source,
+        "offline-presence" | "proactive-companion-v1" | "semantic-presenter"
+    )
+}
+
+/// Estimates a compact native Bubble surface from visible text rather than the
+/// character render-window width. Thai combining marks do not consume an
+/// extra horizontal cell, which keeps short Thai replies compact while still
+/// reserving enough height for DrawText's Unicode line breaking.
+#[must_use]
+pub fn bubble_surface_size_logical(text: &str, style: &str) -> (i32, i32) {
+    let (min_width, max_width, horizontal_padding, vertical_padding, glyph_width, line_height) =
+        match style.to_ascii_lowercase().as_str() {
+            "compact" => (150_i32, 320_i32, 20_i32, 14_i32, 7_i32, 22_i32),
+            "soft" => (190_i32, 420_i32, 36_i32, 22_i32, 9_i32, 28_i32),
+            _ => (170_i32, 380_i32, 32_i32, 18_i32, 8_i32, 25_i32),
+        };
+
+    let visible_units = |line: &str| -> i32 {
+        line.chars()
+            .filter(|ch| {
+                let code = *ch as u32;
+                !matches!(
+                    code,
+                    0x0300..=0x036F
+                        | 0x0E31
+                        | 0x0E34..=0x0E3A
+                        | 0x0E47..=0x0E4E
+                        | 0xFE00..=0xFE0F
+                )
+            })
+            .count() as i32
+    };
+
+    let longest_line_units = text.lines().map(visible_units).max().unwrap_or(0).max(1);
+    let natural_width = horizontal_padding + longest_line_units * glyph_width;
+    let width = natural_width.clamp(min_width, max_width);
+    let content_width = (width - horizontal_padding).max(glyph_width);
+    let units_per_line = (content_width / glyph_width).max(1);
+    let estimated_lines: i32 = text
+        .lines()
+        .map(|line| ((visible_units(line).max(1) + units_per_line - 1) / units_per_line).max(1))
+        .sum::<i32>()
+        .max(1);
+    let height = (vertical_padding + estimated_lines * line_height).clamp(
+        if style.eq_ignore_ascii_case("compact") {
+            50
+        } else {
+            58
+        },
+        if style.eq_ignore_ascii_case("soft") {
+            220
+        } else {
+            190
+        },
+    );
+    (width, height)
 }
 
 #[must_use]
@@ -859,10 +1080,22 @@ pub fn native_bounds_to_canonical_anchor(
     monitors: &[MonitorDescriptor],
 ) -> Option<(usize, DesktopLogicalPoint)> {
     let center = bounds.center();
+    // A user can drag the transparent 384px HWND partially beyond the top of
+    // the screen. Its centre can be off-monitor even though the character is
+    // visible. Never drop the final native drag-end event in that case: choose
+    // the nearest monitor and let canonical Physics resolve the release.
     let monitor = monitors
         .iter()
         .copied()
-        .find(|monitor| monitor.physical.contains(center))?;
+        .find(|monitor| monitor.physical.contains(center))
+        .or_else(|| {
+            monitors.iter().copied().min_by_key(|monitor| {
+                let rect = monitor.physical;
+                let dx = i64::from(center.0).saturating_sub(i64::from(center.0.clamp(rect.left, rect.left.saturating_add(rect.width).saturating_sub(1))));
+                let dy = i64::from(center.1).saturating_sub(i64::from(center.1.clamp(rect.top, rect.top.saturating_add(rect.height).saturating_sub(1))));
+                dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+            })
+        })?;
     let anchor_x = normalized_anchor.0.clamp(0.0, 1.0);
     let anchor_y = normalized_anchor.1.clamp(0.0, 1.0);
     let physical_feet_x = f64::from(bounds.left) + f64::from(bounds.width) * anchor_x;
@@ -1224,6 +1457,23 @@ mod tests {
     }
 
     #[test]
+    fn drag_release_near_top_preserves_anchor_even_when_hwnd_center_is_offscreen() {
+        let monitors = mixed_dpi_fixture();
+        for top in [-380, -320, -250] {
+            let bounds = PhysicalRect { left: 700, top, width: 384, height: 384 };
+            assert!(!monitors[0].physical.contains(bounds.center()));
+            let (owner, feet) = native_bounds_to_canonical_anchor(bounds, (0.5, 1.0), &monitors)
+                .expect("a top-edge drag-end must not disappear");
+            assert_eq!(owner, monitors[0].id);
+            assert!((feet.y - f64::from(top + 384) / 2.0).abs() < 0.01);
+        }
+        assert!(native_bounds_to_canonical_anchor(
+            PhysicalRect { left: 0, top: -300, width: 384, height: 384 },
+            (0.5, 1.0), &[]
+        ).is_none());
+    }
+
+    #[test]
     fn fixed_physical_surface_keeps_size_and_contact_across_mixed_dpi_monitors() {
         let monitors = mixed_dpi_fixture();
         for feet in [
@@ -1253,6 +1503,26 @@ mod tests {
     }
 
     #[test]
+    fn embedded_dpi_suggestion_never_enlarges_canonical_surface() {
+        // TSTHAI2870: Windows reports 192 DPI, but the Physics-authoritative
+        // render host is 384 physical px. A suggested 768px rect must not
+        // become a visible opaque GPU surface during movement.
+        assert_eq!(
+            native_dpi_suggested_size(true, (384, 384), (768, 768)),
+            (384, 384)
+        );
+        assert_eq!(
+            native_dpi_suggested_size(true, (384, 384), (384, 384)),
+            (384, 384)
+        );
+        // A true resize in a standalone diagnostic host follows Windows.
+        assert_eq!(
+            native_dpi_suggested_size(false, (384, 384), (768, 768)),
+            (768, 768)
+        );
+    }
+
+    #[test]
     fn delayed_render_dpi_resize_requires_controller_reconciliation() {
         let controller = PhysicalRect {
             left: 100,
@@ -1277,6 +1547,36 @@ mod tests {
                 ..controller
             }
         ));
+    }
+
+    #[test]
+    fn bubble_surface_tracks_thai_copy_without_full_width_sprawl() {
+        let short = bubble_surface_size_logical("สวัสดี", "Rounded");
+        let long = bubble_surface_size_logical(
+            "คุณเป็นตัวสักทดสอบสำหรับผู้ช่วยตัวอย่าง และพร้อมช่วยตอบคำถามภาษาไทยอย่างกระชับ",
+            "Rounded",
+        );
+        assert_eq!(short.0, 170);
+        assert!(short.1 <= 68);
+        assert!(long.0 > short.0);
+        assert!(long.0 <= 380);
+        assert!(long.1 > short.1);
+    }
+
+    #[test]
+    fn bubble_corner_ellipse_uses_win32_diameter_not_radius() {
+        assert_eq!(bubble_corner_ellipse_logical("Compact"), 28);
+        assert_eq!(bubble_corner_ellipse_logical("Rounded"), 60);
+        assert_eq!(bubble_corner_ellipse_logical("Soft"), 72);
+    }
+
+    #[test]
+    fn interruption_gate_is_limited_to_known_autonomous_sources() {
+        assert!(is_autonomous_bubble_source("offline-presence"));
+        assert!(is_autonomous_bubble_source("proactive-companion-v1"));
+        assert!(is_autonomous_bubble_source("semantic-presenter"));
+        assert!(!is_autonomous_bubble_source("chat"));
+        assert!(!is_autonomous_bubble_source("unknown"));
     }
 
     #[test]
@@ -1593,18 +1893,122 @@ mod tests {
     }
 
     #[test]
-    fn hover_menu_keeps_release_actions_and_excludes_developer_shortcuts() {
-        assert_eq!(hover_menu_submenu_mode(0), Some(0));
-        assert_eq!(hover_menu_submenu_mode(1), Some(1));
-        assert_eq!(hover_menu_submenu_mode(2), Some(2));
-        assert_eq!(hover_menu_submenu_mode(3), None);
+    fn pet_mini_dock_routes_only_chat_voice_and_more() {
+        assert_eq!(pet_mini_dock_action(0), Some("chat"));
+        assert_eq!(pet_mini_dock_action(1), Some("voice-toggle"));
+        assert_eq!(pet_mini_dock_action(2), Some("more"));
+        assert_eq!(pet_mini_dock_action(3), None);
+    }
 
-        assert_eq!(hover_menu_primary_action(3), Some("chat"));
-        assert_eq!(hover_menu_primary_action(4), Some("settings"));
-        assert_eq!(hover_menu_primary_action(5), Some("change-character"));
-        assert_eq!(hover_menu_primary_action(6), Some("hide-to-tray"));
-        assert_eq!(hover_menu_primary_action(7), Some("exit"));
-        assert_eq!(hover_menu_primary_action(8), None);
+    #[test]
+    fn pet_voice_permission_state_routes_to_os_settings_request() {
+        assert_eq!(
+            route_pet_voice_action("voice-toggle", false),
+            "voice-toggle"
+        );
+        assert_eq!(
+            route_pet_voice_action("voice-toggle", true),
+            "voice-permission-settings"
+        );
+        assert_eq!(route_pet_voice_action("chat", true), "chat");
+    }
+
+    #[test]
+    fn pet_voice_presentation_state_is_runtime_driven() {
+        assert_eq!(
+            pet_voice_presentation_state("starting", true),
+            PetVoicePresentationState::Starting
+        );
+        assert_eq!(
+            pet_voice_presentation_state("listening", true),
+            PetVoicePresentationState::Listening
+        );
+        assert_eq!(
+            pet_voice_presentation_state("user-speaking", true),
+            PetVoicePresentationState::UserSpeaking
+        );
+        assert_eq!(
+            pet_voice_presentation_state("thinking", true),
+            PetVoicePresentationState::Thinking
+        );
+        assert_eq!(
+            pet_voice_presentation_state("companion-speaking", true),
+            PetVoicePresentationState::CompanionSpeaking
+        );
+        assert_eq!(
+            pet_voice_presentation_state("barge-in", true),
+            PetVoicePresentationState::BargeIn
+        );
+        assert_eq!(
+            pet_voice_presentation_state("permission-required", false),
+            PetVoicePresentationState::PermissionRequired
+        );
+        assert_eq!(
+            pet_voice_presentation_state("error", false),
+            PetVoicePresentationState::Error
+        );
+        assert_eq!(
+            pet_voice_presentation_state("no-signal", true),
+            PetVoicePresentationState::NoSignal
+        );
+        assert_eq!(
+            pet_voice_presentation_state("unknown", true),
+            PetVoicePresentationState::Listening
+        );
+    }
+
+    #[test]
+    fn pet_voice_meter_makes_quiet_real_input_visible() {
+        assert_eq!(pet_voice_meter_level(0.0), 0);
+        assert!(pet_voice_meter_level(0.006) >= 70);
+        assert!(pet_voice_meter_level(0.048) >= 500);
+        assert_eq!(pet_voice_meter_level(0.5), 1000);
+    }
+
+    #[test]
+    fn pet_voice_caption_is_voice_only_and_unicode_safe() {
+        assert!(pet_voice_caption_visible(
+            0,
+            true,
+            PetVoicePresentationState::Listening as usize,
+            false,
+        ));
+        assert!(!pet_voice_caption_visible(
+            1,
+            true,
+            PetVoicePresentationState::UserSpeaking as usize,
+            true,
+        ));
+        assert!(pet_voice_caption_visible(
+            0,
+            false,
+            PetVoicePresentationState::Error as usize,
+            false,
+        ));
+        assert_eq!(
+            compact_voice_transcript("  สวัสดี   ทดสอบไมโครโฟน  ", 64),
+            "สวัสดี ทดสอบไมโครโฟน"
+        );
+        assert_eq!(compact_voice_transcript("สวัสดีครับ", 5).chars().count(), 5);
+        assert!(compact_voice_transcript("สวัสดีครับ", 5).ends_with('…'));
+    }
+
+    #[test]
+    fn hover_menu_keeps_release_actions_and_excludes_developer_shortcuts() {
+        assert_eq!(hover_menu_primary_action(0), Some("proactive-accept"));
+        assert_eq!(hover_menu_submenu_mode(0), None);
+        assert_eq!(hover_menu_submenu_mode(1), Some(0));
+        assert_eq!(hover_menu_submenu_mode(2), Some(1));
+        assert_eq!(hover_menu_submenu_mode(3), Some(2));
+
+        assert_eq!(hover_menu_primary_action(4), Some("voice-toggle"));
+        assert_eq!(hover_menu_primary_action(5), Some("chat"));
+        assert_eq!(hover_menu_primary_action(6), Some("settings"));
+        assert_eq!(hover_menu_primary_action(7), Some("change-character"));
+        assert_eq!(hover_menu_primary_action(8), Some("hide-to-tray"));
+        assert_eq!(hover_menu_primary_action(9), Some("exit"));
+        assert_eq!(hover_menu_primary_action(10), None);
+        assert_eq!(hover_menu_submenu_action(0, 4), None);
     }
 
     #[test]
@@ -1620,11 +2024,34 @@ mod tests {
             "เปลี่ยนตัวละคร"
         );
         assert_eq!(localized_hover_label("th", "Mute all"), "ปิดเสียงทั้งหมด");
+        assert_eq!(localized_hover_label("th", "Start Voice"), "เริ่มคุยด้วยเสียง");
+        assert_eq!(
+            localized_hover_label("th", "Switch to Voice Chat"),
+            "สลับไปคุยด้วยเสียง"
+        );
+        assert_eq!(localized_hover_label("th", "Stop Voice"), "หยุดไมโครโฟน");
+        assert_eq!(
+            localized_hover_label("th", "Checking Microphone…"),
+            "กำลังตรวจไมโครโฟน…"
+        );
+        assert_eq!(
+            localized_hover_label("th", "Voice · Hearing you"),
+            "ได้ยินเสียงคุณแล้ว"
+        );
+        assert_eq!(
+            localized_hover_label("th", "Mic on · No signal"),
+            "ไมค์เปิด · ไม่พบสัญญาณเสียง"
+        );
+        assert_eq!(
+            localized_hover_label("th", "Microphone Settings"),
+            "ตั้งค่าไมโครโฟน"
+        );
+        assert_eq!(localized_hover_label("th", "Accept suggestion"), "รับข้อเสนอ");
         assert_eq!(localized_hover_label("en", "Actions"), "Actions");
         assert_eq!(localized_hover_label("th", "Bible"), "Bible");
 
         // Localization is presentation-only; row/action IDs remain stable.
-        assert_eq!(hover_menu_primary_action(5), Some("change-character"));
+        assert_eq!(hover_menu_primary_action(7), Some("change-character"));
         assert_eq!(hover_menu_submenu_action(0, 1), Some("wave"));
     }
 

@@ -28,6 +28,7 @@ concurrency:
 
 jobs:
   build-windows-portable:
+    if: github.repository == 'opencompanionplatform/ocp-desktop'
     name: Unsigned Windows ${{ matrix.arch }}
     runs-on: windows-latest
     strategy:
@@ -83,7 +84,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '22.14.0'
+          node-version: '22.22.2'
           cache: npm
           cache-dependency-path: |
             apps/desktop-shell/package-lock.json
@@ -102,21 +103,31 @@ jobs:
           } else {
             $buildArchive
           }
-          Invoke-WebRequest "$base/SHA512-SUMS.txt" -OutFile SHA512-SUMS.txt
-          Invoke-WebRequest "$base/$buildArchive" -OutFile build-godot.zip
-          $expectedBuild = ((Select-String -Path SHA512-SUMS.txt -Pattern "\s$([regex]::Escape($buildArchive))$").Line -split '\s+')[0].ToLowerInvariant()
-          $actualBuild = (Get-FileHash build-godot.zip -Algorithm SHA512).Hash.ToLowerInvariant()
+          if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP) -or [string]::IsNullOrWhiteSpace($env:GITHUB_WORKSPACE)) { throw 'Runner temp and workspace paths are required.' }
+          $root = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'ocp-godot'))
+          $workspace = [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE).TrimEnd([char[]]@('\','/'))
+          if ($root.Equals($workspace,[StringComparison]::OrdinalIgnoreCase) -or $root.StartsWith($workspace + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)) { throw 'Godot toolchain must be staged outside the Git working tree.' }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $sums = Join-Path $root 'SHA512-SUMS.txt'
+          $buildZip = Join-Path $root 'build-godot.zip'
+          $runtimeZip = Join-Path $root 'runtime-godot.zip'
+          $buildDir = Join-Path $root 'build'
+          $runtimeDir = Join-Path $root 'runtime'
+          Invoke-WebRequest "$base/SHA512-SUMS.txt" -OutFile $sums
+          Invoke-WebRequest "$base/$buildArchive" -OutFile $buildZip
+          $expectedBuild = ((Select-String -LiteralPath $sums -Pattern "\s$([regex]::Escape($buildArchive))$").Line -split '\s+')[0].ToLowerInvariant()
+          $actualBuild = (Get-FileHash -LiteralPath $buildZip -Algorithm SHA512).Hash.ToLowerInvariant()
           if ($expectedBuild -ne $actualBuild) { throw 'Godot build editor SHA-512 mismatch' }
-          Expand-Archive build-godot.zip -DestinationPath tools/build-godot
+          Expand-Archive -LiteralPath $buildZip -DestinationPath $buildDir
           if ($runtimeArchive -eq $buildArchive) {
-            New-Item -ItemType Directory -Force tools/runtime-godot | Out-Null
-            Copy-Item tools/build-godot/* tools/runtime-godot/ -Force
+            New-Item -ItemType Directory -Path $runtimeDir | Out-Null
+            Copy-Item -Path (Join-Path $buildDir '*') -Destination $runtimeDir -Force
           } else {
-            Invoke-WebRequest "$base/$runtimeArchive" -OutFile runtime-godot.zip
-            $expectedRuntime = ((Select-String -Path SHA512-SUMS.txt -Pattern "\s$([regex]::Escape($runtimeArchive))$").Line -split '\s+')[0].ToLowerInvariant()
-            $actualRuntime = (Get-FileHash runtime-godot.zip -Algorithm SHA512).Hash.ToLowerInvariant()
+            Invoke-WebRequest "$base/$runtimeArchive" -OutFile $runtimeZip
+            $expectedRuntime = ((Select-String -LiteralPath $sums -Pattern "\s$([regex]::Escape($runtimeArchive))$").Line -split '\s+')[0].ToLowerInvariant()
+            $actualRuntime = (Get-FileHash -LiteralPath $runtimeZip -Algorithm SHA512).Hash.ToLowerInvariant()
             if ($expectedRuntime -ne $actualRuntime) { throw 'Godot runtime SHA-512 mismatch' }
-            Expand-Archive runtime-godot.zip -DestinationPath tools/runtime-godot
+            Expand-Archive -LiteralPath $runtimeZip -DestinationPath $runtimeDir
           }
 
       - name: Fetch pinned embedded starter artifacts
@@ -127,12 +138,21 @@ jobs:
             -ManifestPath release/starter-artifacts.json `
             -OutputDirectory release/out/starter-input
 
+      - name: Assert source remains clean after toolchain staging
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $changes = @(git status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) {
+            throw 'Publishable release requires a clean Git working tree after toolchain staging.'
+          }
+
       - name: Build unsigned portable bundle
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $buildGodot = Get-ChildItem tools/build-godot -Filter '*_console.exe' | Select-Object -First 1 -ExpandProperty FullName
-          $runtimeGodot = Get-ChildItem tools/runtime-godot -Filter '*.exe' |
+          $buildGodot = Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'ocp-godot/build') -Filter '*_console.exe' | Select-Object -First 1 -ExpandProperty FullName
+          $runtimeGodot = Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'ocp-godot/runtime') -Filter '*.exe' |
             Where-Object { $_.Name -notmatch '_console\.exe$' } |
             Select-Object -First 1 -ExpandProperty FullName
           if ([string]::IsNullOrWhiteSpace($buildGodot)) { throw 'Godot x64 console build host was not found.' }
@@ -155,7 +175,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $bundle = Get-ChildItem release/out -Directory -Filter 'ocp-windows-*' | Select-Object -First 1
           if ($null -eq $bundle) { throw 'Portable bundle directory was not produced.' }
-          $buildGodot = Get-ChildItem tools/build-godot -Filter '*.exe' | Select-Object -First 1 -ExpandProperty FullName
+          $buildGodot = Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'ocp-godot/build') -Filter '*_console.exe' | Select-Object -First 1 -ExpandProperty FullName
           powershell -NoProfile -ExecutionPolicy Bypass `
             -File release/Test-OcpPublishableRelease.ps1 `
             -BundleDirectory $bundle.FullName `

@@ -1,0 +1,12 @@
+[package]
+name = "ocp-skill-network-broker"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ocp-skill-capability = { path = "../skill-capability" }
+ocp-skill-broker = { path = "../skill-broker" }
+ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
+url = "2"

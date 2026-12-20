@@ -9,6 +9,7 @@ import {
   resolveFirstRunProbeResult,
   shouldMigrateExistingLibrary,
   shouldShowFirstRunWizard,
+  shouldRenderFirstRunWizard,
   BUILTIN_CHARACTER_ID,
   STARTER_CHARACTER_ID,
   STARTER_CHARACTER_VERSION,
@@ -36,6 +37,14 @@ const firstRunRuntime = (overrides: Partial<RuntimeSnapshot> = {}): RuntimeSnaps
       startWithWindows: false,
       offlinePresenceEnabled: true,
       llmCompanionModeEnabled: false,
+      proactiveCompanionEnabled: false,
+      proactiveAllowedSkillIds: [],
+      proactiveQuietHoursEnabled: false,
+      proactiveQuietStartMinute: 1320,
+      proactiveQuietEndMinute: 420,
+      proactiveCooldownMinutes: 30,
+      proactiveSuppressWhenDoNotDisturb: true,
+      proactiveSuppressWhenSessionLocked: true,
       updateChannel: "stable",
       automaticUpdateChecks: true,
       reduceMotion: false,
@@ -53,6 +62,12 @@ describe("first run policy", () => {
     expect(shouldShowFirstRunWizard(DEFAULT_ONBOARDING_STATE, runtime([{ packageId: STARTER_CHARACTER_ID }]))).toBe(true);
     expect(shouldShowFirstRunWizard(DEFAULT_ONBOARDING_STATE, null)).toBe(false);
     expect(shouldShowFirstRunWizard(completeOnboarding("completed"), runtime([]))).toBe(false);
+  });
+
+  it("keeps First Run visible regardless of route while onboarding is incomplete", () => {
+    expect(shouldRenderFirstRunWizard(false, DEFAULT_ONBOARDING_STATE, runtime([]))).toBe(true);
+    expect(shouldRenderFirstRunWizard(false, completeOnboarding("skipped"), runtime([]))).toBe(false);
+    expect(shouldRenderFirstRunWizard(true, completeOnboarding("skipped"), runtime([]))).toBe(true);
   });
 
   it("silently migrates existing user libraries but does not treat built-in Bible as prior onboarding", () => {

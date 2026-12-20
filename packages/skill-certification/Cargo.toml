@@ -1,0 +1,24 @@
+[package]
+name = "ocp-skill-certification"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OCP Phase 6.13 Store certification and signed package flow for Agent Skills."
+
+[dependencies]
+ed25519-dalek = "3.0.0"
+ocp-package-builder = { path = "../package-builder" }
+ocp-package-loader = { path = "../package-loader" }
+ocp-skill-capability = { path = "../skill-capability" }
+ocp-skill-importer = { path = "../skill-importer" }
+ocp-skill-loader = { path = "../skill-loader" }
+ocp-skill-provenance = { path = "../skill-provenance" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+
+[dev-dependencies]
+ocp-package-install = { path = "../package-install" }
+ocp-package-registry = { path = "../package-registry" }
+tempfile = "3"

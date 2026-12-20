@@ -17,7 +17,10 @@ class FakeBus:
 	func publish(topic: StringName, payload: Dictionary) -> void:
 		events.append({"topic": topic, "payload": payload.duplicate(true)})
 
-func _init() -> void:
+func _initialize() -> void:
+	call_deferred("_run")
+
+func _run() -> void:
 	var starter_path := OS.get_environment("OCP_EMBEDDED_STARTER_PACKAGE").strip_edges()
 	if starter_path.is_empty() or not FileAccess.file_exists(starter_path):
 		push_error("embedded starter test requires OCP_EMBEDDED_STARTER_PACKAGE")
@@ -32,7 +35,7 @@ func _init() -> void:
 	root.add_child(service)
 	service.configure(context, bus)
 
-	var result: Dictionary = service.ensure_embedded_starter()
+	var result: Dictionary = await service.ensure_embedded_starter()
 	if not bool(result.get("ok", false)):
 		push_error("embedded starter install failed: %s" % str(result.get("error", "unknown")))
 		quit(3)
@@ -49,7 +52,7 @@ func _init() -> void:
 		quit(5)
 		return
 
-	var second: Dictionary = service.ensure_embedded_starter()
+	var second: Dictionary = await service.ensure_embedded_starter()
 	if not bool(second.get("ok", false)) or str(second.get("status", "")) != "active-preserved":
 		push_error("embedded starter bootstrap is not idempotent: %s" % str(second))
 		quit(6)
@@ -62,6 +65,16 @@ func _init() -> void:
 	var stale_version := "1.0.0"
 	var stale_dir := "user://packages/characters/%s/%s" % [stale_id, stale_version]
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(stale_dir))
+	# Candidate discovery requires a character manifest but does not authorize
+	# its contents. Deliberately omit the referenced entry and assets, so this
+	# fixture represents an existing but invalid character, not a missing folder.
+	var stale_manifest := FileAccess.open(stale_dir.path_join("manifest.json"), FileAccess.WRITE)
+	if stale_manifest == null:
+		push_error("could not write stale manifest fixture")
+		quit(7)
+		return
+	stale_manifest.store_string(JSON.stringify({"type":"character","packageId":stale_id,"version":stale_version,"entry":"assets/missing-character.json"}))
+	stale_manifest.close()
 	var state_file := FileAccess.open("user://runtime/state.json", FileAccess.WRITE)
 	if state_file == null:
 		push_error("could not write stale activeCharacter test state")
@@ -77,7 +90,7 @@ func _init() -> void:
 		quit(8)
 		return
 
-	var recovered: Dictionary = service.recover_to_embedded_starter()
+	var recovered: Dictionary = await service.recover_to_embedded_starter()
 	var recovered_active: Dictionary = service.get_active_candidate()
 	if not bool(recovered.get("ok", false)) \
 	or str(recovered_active.get("packageId", "")) != "character.bible" \
@@ -89,6 +102,7 @@ func _init() -> void:
 		push_error("startup trust recovery must not recursively publish character.changed")
 		quit(10)
 		return
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(stale_dir.path_join("manifest.json")))
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(stale_dir))
 
 	print("[EMBEDDED-STARTER] PASS package=character.bible@1.0.0 first=%s second=%s recovery=%s" % [

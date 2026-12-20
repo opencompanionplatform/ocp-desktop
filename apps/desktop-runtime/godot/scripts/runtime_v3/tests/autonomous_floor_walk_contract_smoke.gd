@@ -354,11 +354,60 @@ func _run() -> void:
 	var post_drag_waits: bool = controller.movement_phase == "drag-edge-hold" and bridge.requests.size() == post_drag_request_count
 	controller._process(0.2)
 	var post_drag_climbs: bool = controller.movement_phase == "climb-requested" and bridge.requests.back() == "climb-up"
+	# Regression for the physical log ordering where presentation suppression
+	# lands between drag-finished and Kernel's authoritative climb-ready commit.
+	# The controller may lose its drag-edge handshake in that race, but it must
+	# never leave the canonical body attached forever in the one-frame
+	# climb_ready pose: suppression recovers by detaching back into gravity.
+	bus.publish(&"character.physics_moved", {"companionId": "default", "movementState": "stationary", "surfaceKind": "desktop_floor"})
+	controller.movement_phase = "idle"
+	controller.awaiting_post_drag_edge = false
+	bus.publish(&"character.drag_started", {"source": "smoke-suppressed-edge"})
+	bus.publish(&"character.drag_finished", {"source": "smoke-suppressed-edge"})
+	var suppressed_edge_wait_started: bool = controller.movement_phase == "drag-edge-await" and controller.awaiting_post_drag_edge
+	context.runtime_config["pet_mini_chat_active"] = true
+	controller._sync_chat_focus()
+	var suppressed_edge_wait_cancelled: bool = controller.movement_phase == "idle" and not controller.awaiting_post_drag_edge
+	var suppressed_edge_request_count := bridge.requests.size()
+	bus.publish(&"character.presentation_state", {"companionId": "default", "bodyId": "same-body", "movementState": "climb-ready", "surfaceKind": "monitor_edge"})
+	var suppressed_edge_detaches: bool = bridge.requests.size() == suppressed_edge_request_count + 1 \
+		and bridge.requests.back() == "detach" \
+		and controller.suppressed_edge_detach_pending \
+		and controller.movement_phase == "idle" \
+		and controller.policy_state == "FallRecovery"
+	# Simulate a dropped detach acknowledgement. Suppression must retry the
+	# canonical detach request instead of pinning forever at the screen corner.
+	var requests_before_suppressed_retry := bridge.requests.size()
+	controller._process(controller.SUPPRESSED_EDGE_DETACH_RETRY_SECONDS + 0.1)
+	var suppressed_edge_detach_retries: bool = bridge.requests.size() == requests_before_suppressed_retry + 1 \
+		and bridge.requests.back() == "detach" \
+		and controller.suppressed_edge_detach_pending
+	bus.publish(&"character.physics_moved", {"companionId": "default", "movementState": "airborne-falling", "surfaceKind": "monitor_edge"})
+	var suppressed_edge_detach_clears: bool = not controller.suppressed_edge_detach_pending \
+		and is_zero_approx(controller.suppressed_edge_detach_retry_seconds)
+	context.runtime_config["pet_mini_chat_active"] = false
+	controller._sync_chat_focus()
+	bus.publish(&"character.physics_moved", {"companionId": "default", "movementState": "stationary", "surfaceKind": "desktop_floor"})
 	controller.action_cycle_index = 2
 	bus.publish(&"character.physics_moved", {"companionId": "default", "movementState": "stationary", "surfaceKind": "desktop_floor"})
 	controller.movement_phase = "idle"
 	controller.cooldown_remaining_seconds = 0.0
 	teleport_character_controller.start()
+	# Default patrol must not warp the companion across the screen. Preserve
+	# opt-in coverage of the legacy fade/teleport sequence below.
+	controller.autonomous_teleport_enabled = false
+	var requests_before_regular_patrol := bridge.requests.size()
+	var ordinary_patrol_no_warp: bool = controller._start_next_action() \
+		and controller.walking \
+		and controller.active_profile_id == "patrol-left-recovery" \
+		and bridge.requests.size() == requests_before_regular_patrol + 1 \
+		and bridge.requests.back() == "walk-left" \
+		and teleport_probe.order.is_empty()
+	controller._stop_walk("ordinary-patrol-no-warp")
+	controller.movement_phase = "idle"
+	controller.cooldown_remaining_seconds = 0.0
+	controller.action_cycle_index = 2
+	controller.autonomous_teleport_enabled = true
 	var requests_before_teleport := bridge.requests.size()
 	var teleport_fade_requested: bool = controller._start_next_action() \
 		and controller.movement_phase == "teleport-fade-out" \
@@ -413,6 +462,35 @@ func _run() -> void:
 		and not controller._start_walk()
 	controller.cooldown_remaining_seconds = 0.0
 	controller._set_policy_state("Rest", "smoke-reset")
+	# Regression: a restored/corrected body can arrive at a monitor edge already
+	# stationary while AutonomousSurface has no active route. This used to stay
+	# idle forever because patrol starts only from desktop_floor.
+	var requests_before_orphan_recovery := bridge.requests.size()
+	bus.publish(&"character.physics_moved", {"companionId": "default", "movementState": "stationary", "surfaceKind": "monitor_edge"})
+	controller._process(0.01)
+	var orphan_edge_detaches: bool = bridge.requests.size() == requests_before_orphan_recovery + 1 \
+		and bridge.requests.back() == "detach" \
+		and controller.movement_phase == "detaching" \
+		and controller.policy_state == "FallRecovery"
+	bus.publish(&"character.physics_moved", {"companionId": "default", "movementState": "airborne-falling", "surfaceKind": "monitor_edge"})
+	bus.publish(&"character.physics_moved", {"companionId": "default", "movementState": "stationary", "surfaceKind": "desktop_floor"})
+	var orphan_edge_lands: bool = controller.movement_phase == "idle" \
+		and controller.policy_state == "Cooldown" \
+		and controller.last_surface_kind == "desktop_floor"
+	controller.cooldown_remaining_seconds = 0.0
+	controller._set_policy_state("Rest", "orphan-recovery-smoke-reset")
+	# A missed climb-ready transition can leave the Physics body attached at
+	# the monitor corner while the autonomy state machine has already gone idle.
+	var requests_before_idle_climb_ready := bridge.requests.size()
+	bus.publish(&"character.physics_moved", {"companionId": "default", "movementState": "climb-ready", "surfaceKind": "monitor_edge"})
+	controller._process(0.01)
+	var orphan_climb_ready_detaches: bool = bridge.requests.size() == requests_before_idle_climb_ready + 1 \
+		and bridge.requests.back() == "detach" \
+		and controller.movement_phase == "detaching"
+	bus.publish(&"character.physics_moved", {"companionId": "default", "movementState": "airborne-falling", "surfaceKind": "monitor_edge"})
+	bus.publish(&"character.physics_moved", {"companionId": "default", "movementState": "stationary", "surfaceKind": "desktop_floor"})
+	var orphan_climb_ready_lands: bool = controller.movement_phase == "idle" and controller.last_surface_kind == "desktop_floor"
+	controller.cooldown_remaining_seconds = 0.0
 	context.set_enabled(false)
 	var disable_stops: bool = not controller.walking and controller.movement_phase == "idle"
 	var disabled_suppressed: bool = not controller._start_walk()
@@ -432,9 +510,11 @@ func _run() -> void:
 		and long_hang_route_requested and long_hang_route_survives_fixed_timeout and long_hang_route_arrives and stalled_hang_route_requested and stalled_hang_route_stops \
 		and hover_preserves_walk and hover_exit_preserves_walk and hover_preserves_climb and hover_preserves_hang and middle_fall_route_requested and edge_fall_route_requested \
 		and pre_drag_hover_active and drag_clears_stale_hover and post_drag_waits_for_commit and post_drag_hold and post_drag_hover_preserves_hold and post_drag_waits and post_drag_climbs \
-		and teleport_fade_requested and teleport_requested_after_fade and teleport_canonical_applied and teleport_fade_completed and teleport_cancel_started and teleport_cancelled_safely and window_surface_suppressed and manual_window_cooldown \
+		and suppressed_edge_wait_started and suppressed_edge_wait_cancelled and suppressed_edge_detaches and suppressed_edge_detach_retries and suppressed_edge_detach_clears \
+		and ordinary_patrol_no_warp and teleport_fade_requested and teleport_requested_after_fade and teleport_canonical_applied and teleport_fade_completed and teleport_cancel_started and teleport_cancelled_safely and window_surface_suppressed and manual_window_cooldown \
+		and orphan_edge_detaches and orphan_edge_lands and orphan_climb_ready_detaches and orphan_climb_ready_lands \
 		and disable_stops and disabled_suppressed and drag_stops
-	print("[G15.7] profiles=", deterministic_profiles and no_adjacent_profile_repeat and profile_bounds and profile_patrol_requested, " walk=", starts_left and starts_right, " animation_playback=", physics_animation_visible, " climb=", climb_requested and post_drag_climbs, " climb_watchdog=", tall_climb_requested and tall_climb_survives_fixed_timeout and tall_climb_reaches_hang and stalled_climb_requested and stalled_climb_stops and tall_climb_down_requested and tall_climb_down_survives_fixed_timeout and tall_climb_down_lands, " hang_watchdog=", long_hang_route_requested and long_hang_route_survives_fixed_timeout and long_hang_route_arrives and stalled_hang_route_requested and stalled_hang_route_stops, " hang_random=", random_hang_plans and random_route_requested and random_exit_requested, " plans=", middle_fall_route_requested and edge_fall_route_requested, " cooldown=", landed and landing_cooldown_completed and manual_window_cooldown, " teleport_visual=", teleport_fade_requested and teleport_requested_after_fade and teleport_canonical_applied and teleport_fade_completed and teleport_cancelled_safely, " current_monitor_only=", window_surface_suppressed, " suppression=", ok)
+	print("[G15.7] profiles=", deterministic_profiles and no_adjacent_profile_repeat and profile_bounds and profile_patrol_requested, " walk=", starts_left and starts_right, " animation_playback=", physics_animation_visible, " climb=", climb_requested and post_drag_climbs, " climb_watchdog=", tall_climb_requested and tall_climb_survives_fixed_timeout and tall_climb_reaches_hang and stalled_climb_requested and stalled_climb_stops and tall_climb_down_requested and tall_climb_down_survives_fixed_timeout and tall_climb_down_lands, " hang_watchdog=", long_hang_route_requested and long_hang_route_survives_fixed_timeout and long_hang_route_arrives and stalled_hang_route_requested and stalled_hang_route_stops, " hang_random=", random_hang_plans and random_route_requested and random_exit_requested, " plans=", middle_fall_route_requested and edge_fall_route_requested, " cooldown=", landed and landing_cooldown_completed and manual_window_cooldown, " no_autonomous_warp=", ordinary_patrol_no_warp, " teleport_visual=", teleport_fade_requested and teleport_requested_after_fade and teleport_canonical_applied and teleport_fade_completed and teleport_cancelled_safely, " current_monitor_only=", window_surface_suppressed, " orphan_edge_recovery=", orphan_edge_detaches and orphan_edge_lands, " suppression=", ok)
 	animation_controller.stop()
 	teleport_character_controller.stop()
 	controller.stop()

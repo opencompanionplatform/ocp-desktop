@@ -120,17 +120,24 @@ if ($needsRefresh) {
 
     $mtOutput = ''
     $mtExitCode = 1
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
+    # Windows Defender may briefly hold a freshly copied/signtool-mutated
+    # Godot executable, particularly on ARM64 when using x64 SDK mt.exe.
+    # Retry only the transient access-denied code, without weakening the
+    # mandatory signed-manifest verification below.
+    $maxMtAttempts = 8
+    for ($attempt = 1; $attempt -le $maxMtAttempts; $attempt++) {
         $mtOutput = (& $mt -manifest $ManifestPath "-outputresource:$DestinationExecutable`;#1" 2>&1 | Out-String)
         $mtExitCode = $LASTEXITCODE
         if ($mtExitCode -eq 0) { break }
-        if ($attempt -lt 3) {
+        if ($attempt -lt $maxMtAttempts -and $mtExitCode -eq 31) {
             Write-Warning "PMv2 manifest embed attempt $attempt failed with exit code $mtExitCode; retrying after transient PE handle release."
-            Start-Sleep -Milliseconds (250 * $attempt)
+            Start-Sleep -Milliseconds ([Math]::Min(500 * $attempt, 3000))
         }
+        else { break }
     }
     if ($mtExitCode -ne 0) {
-        throw "Embedding the OCP PMv2 manifest failed with exit code $mtExitCode after 3 attempts`n$mtOutput"
+        $attemptCount = [Math]::Min($attempt, $maxMtAttempts)
+        throw "Embedding the OCP PMv2 manifest failed with exit code $mtExitCode after $attemptCount attempts`n$mtOutput"
     }
 }
 

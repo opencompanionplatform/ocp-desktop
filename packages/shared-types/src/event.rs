@@ -12,7 +12,7 @@ use uuid::Uuid;
 /// Existing contexts remain unchanged. Runtime V4 contexts are additive.
 /// Keep this list synchronized with EVENT_CATALOG and
 /// RUNTIME_EVENT_CATALOG.
-pub const CONTEXTS: [&str; 18] = [
+pub const CONTEXTS: [&str; 19] = [
     "companion",
     "behavior",
     "ai-routing",
@@ -31,6 +31,7 @@ pub const CONTEXTS: [&str; 18] = [
     "planner",
     "scheduler",
     "physics",
+    "voice",
 ];
 
 /// The transport-neutral event envelope (EVENT_API).

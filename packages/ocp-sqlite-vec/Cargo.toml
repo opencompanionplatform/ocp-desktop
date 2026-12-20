@@ -14,6 +14,6 @@ sqlite-vec = "0.1"
 # rusqlite provides `ffi::sqlite3_auto_extension`, the registration seam. Same
 # version + SQLCipher feature as ocp-memory so this spike proves sqlite-vec
 # coexists with the exact SQLite build the real backend uses (Cargo unifies the
-# one rusqlite across the workspace). sqlite-vec's own docs register against
-# rusqlite 0.32.1 specifically, so no version-alignment gap.
-rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
+# one rusqlite across the workspace). The FFI auto-extension registration
+# seam must remain ABI-compatible after upgrading rusqlite and SQLCipher.
+rusqlite = { version = "0.42", features = ["bundled-sqlcipher-vendored-openssl"] }

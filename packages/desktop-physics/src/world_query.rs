@@ -2,6 +2,7 @@ use ocp_desktop_world::DesktopWorldSnapshot;
 use ocp_shared_types::surface::SurfaceGeometry;
 use ocp_shared_types::{
     Orientation, Point2, SurfaceCapabilities, SurfaceDescriptor, SurfaceId, SurfaceKind, Vector2,
+    WorldEntityId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -17,6 +18,10 @@ pub struct PhysicsSurface {
 
 pub trait PhysicsWorldQuery {
     fn surface(&self, id: SurfaceId) -> Option<PhysicsSurface>;
+    /// Production descriptors retain their desktop entity identity.
+    fn surface_owner(&self, _id: SurfaceId) -> Option<WorldEntityId> {
+        None
+    }
 
     fn candidate_surfaces(&self, from: Point2, to: Point2) -> Vec<PhysicsSurface>;
 }
@@ -35,6 +40,12 @@ impl<'a> DesktopWorldPhysicsQuery<'a> {
 impl PhysicsWorldQuery for DesktopWorldPhysicsQuery<'_> {
     fn surface(&self, id: SurfaceId) -> Option<PhysicsSurface> {
         self.world.surface(id).and_then(surface_to_physics)
+    }
+
+    fn surface_owner(&self, id: SurfaceId) -> Option<WorldEntityId> {
+        self.world
+            .surface(id)
+            .and_then(|surface| surface.owner_entity_id)
     }
 
     fn candidate_surfaces(&self, from: Point2, to: Point2) -> Vec<PhysicsSurface> {

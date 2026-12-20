@@ -49,6 +49,19 @@ func _initialize() -> void:
 	controller.cooldown_remaining_seconds = 0.0
 	controller.last_surface_kind = "desktop_floor"
 	var restarted := controller._start_walk()
+	context.update_runtime_config({"pet_mini_chat_active": true})
+	var pet_mini_stopped := controller.pet_mini_chat_active \
+		and not controller.chat_focus_active \
+		and not controller._is_allowed() \
+		and not controller.walking \
+		and bridge.requests.has("stop")
+	context.update_runtime_config({"pet_mini_chat_active": false})
+	var pet_mini_release := not controller.pet_mini_chat_active \
+		and controller._is_allowed() \
+		and controller.cooldown_remaining_seconds >= 3.0
+	controller.cooldown_remaining_seconds = 0.0
+	controller.last_surface_kind = "desktop_floor"
+	var restarted_after_mini := controller._start_walk()
 	var requests_before_hover := bridge.requests.size()
 	bus.publish(&"character.hover_entered", {"source": "native-host"})
 	# Hover is intentionally passive: it blocks starting a new autonomous
@@ -64,8 +77,9 @@ func _initialize() -> void:
 		and controller.walking \
 		and controller.cooldown_remaining_seconds < controller.HOVER_RELEASE_COOLDOWN_SECONDS
 	var ok: bool = initially_allowed and started and focus_stopped and release_cooldown \
-		and restarted and hover_passive and hover_release_active_route
-	print("[CHAT-FOCUS-AUTONOMY] initially_allowed=", initially_allowed, " focus_stopped=", focus_stopped, " release_cooldown=", release_cooldown, " hover_passive=", hover_passive, " hover_release_active_route=", hover_release_active_route)
+		and restarted and pet_mini_stopped and pet_mini_release and restarted_after_mini \
+		and hover_passive and hover_release_active_route
+	print("[CHAT-FOCUS-AUTONOMY] initially_allowed=", initially_allowed, " focus_stopped=", focus_stopped, " release_cooldown=", release_cooldown, " pet_mini_stopped=", pet_mini_stopped, " pet_mini_release=", pet_mini_release, " hover_passive=", hover_passive, " hover_release_active_route=", hover_release_active_route)
 	controller.stop()
 	holder.free()
 	quit(0 if ok else 1)

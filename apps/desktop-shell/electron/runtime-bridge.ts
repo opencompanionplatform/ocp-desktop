@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { schedulerRequest, schedulerReply, type SchedulerRequest, type SchedulerReply } from "../src/contracts/agent-scheduler";
 
 import { sanitizeShellAppearance, type ShellAppearance } from "../src/contracts/appearance";
 import { sanitizeAIControlSettings, sanitizeControlCenterSettings, sanitizeControlCenterSnapshot, type AIControlSettings, type ControlCenterSettings, type ControlCenterSnapshot } from "../src/contracts/control-center";
 
 const TOKEN_PATTERN = /^[a-f0-9]{64}$/;
+const PREPARATION_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const PACKAGE_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const VERSION_PATTERN = /^[0-9][0-9A-Za-z.+-]{0,63}$/;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -28,21 +30,24 @@ export const MAX_RUNTIME_SNAPSHOT_AGE_MS = 10_000;
 // commands must only target a Runtime heartbeat that is currently fresh.
 export const MAX_RUNTIME_COMMAND_SNAPSHOT_AGE_MS = 3_000;
 const COMMAND_TYPES = new Set([
-  "settings.update", "control.settings.update", "control.ai.update", "control.ai.test", "control.ai.discover", "control.voice.test", "character.activate", "character.uninstall", "character.effects.update", "character.effects.preview-level-up", "effect-pack.equip", "effect-pack.unequip", "effect-pack.slot-enabled", "effect-pack.preview", "effect-pack.preview-tune", "effect-pack.character-profile.save", "effect-pack.character-profile.reset", "effect-pack.preview-rank", "character.preview.open", "character.preview.select", "character.preview.thumbnail-page",
+  "chat.preparation.consume",
+  "settings.update", "control.settings.update", "control.ai.update", "control.ai.test", "control.ai.discover", "control.ai.install-voice-model", "control.voice.test", "character.activate", "character.uninstall", "character.effects.update", "character.effects.preview-level-up", "effect-pack.equip", "effect-pack.unequip", "effect-pack.slot-enabled", "effect-pack.preview", "effect-pack.preview-tune", "effect-pack.character-profile.save", "effect-pack.character-profile.reset", "effect-pack.preview-rank", "character.preview.open", "character.preview.select", "character.preview.thumbnail-page",
   "control.update.check", "control.update.apply", "control.update.install-on-restart",
   "character.preview.play", "character.preview.pause", "character.preview.set-loop",
   "character.preview.set-speed", "character.preview.close", "chat.submit", "chat.reconnect", "chat.session.clear",
-  "chat.turn.cancel", "chat.message.edit", "chat.message.regenerate", "chat.feedback.set", "chat.message.read-aloud", "chat.session.new", "account.sign-out",
-  "cloud.library.refresh", "cloud.library.install", "cloud.sync.now",
+  "chat.turn.cancel", "chat.message.edit", "chat.message.regenerate", "chat.feedback.set", "chat.message.read-aloud", "chat.session.new", "voice.input.start", "voice.input.stop", "account.sign-out", "account.agent-enable", "account.agent-disable", "agent.meeting-notes.prepare", "agent.email-mock.propose", "agent.delegation.preview",
+  "cloud.library.refresh", "cloud.library.install", "cloud.sync.now", "local.install-skill",
 ]);
+const COMMAND_RESULT_TYPES = new Set([...COMMAND_TYPES, "account.auth-handoff", "studio.auth-handoff-request", "agent.scheduler.dispatch"]);
 
 export type RuntimeBridgeLaunch = Readonly<{ directory: string; token: string }>;
 export type RuntimeNetworkTransferRequest = Readonly<{ id: string; url: string; outputPath: string; claimPath: string }>;
 export type RuntimeNetworkTransferResult = Readonly<{ status: "succeeded" | "failed"; bytes?: number; error?: string }>;
 export type RuntimeBridgeCommand =
+  | Readonly<{ type: "chat.preparation.consume"; preparationId: string; sessionId: string }>
   | Readonly<{ type: "settings.update"; appearance: ShellAppearance }>
   | Readonly<{ type: "control.settings.update"; settings: ControlCenterSettings }>
-  | Readonly<{ type: "control.ai.update" | "control.ai.test" | "control.ai.discover" | "control.voice.test"; settings: AIControlSettings }>
+  | Readonly<{ type: "control.ai.update" | "control.ai.test" | "control.ai.discover" | "control.ai.install-voice-model" | "control.voice.test"; settings: AIControlSettings }>
   | Readonly<{ type: "control.update.check" | "control.update.apply" }>
   | Readonly<{ type: "control.update.install-on-restart"; enabled: boolean }>
   | Readonly<{ type: "character.activate" | "character.uninstall" | "character.effects.preview-level-up" | "character.preview.open" | "character.preview.play" | "character.preview.pause" | "character.preview.close"; packageId: string; version: string }>
@@ -60,19 +65,38 @@ export type RuntimeBridgeCommand =
   | Readonly<{ type: "character.preview.set-loop"; packageId: string; version: string; enabled: boolean }>
   | Readonly<{ type: "character.preview.set-speed"; packageId: string; version: string; speed: (typeof PREVIEW_SPEEDS)[number] }>
   | Readonly<{ type: "chat.submit"; prompt: string }>
+  | Readonly<{ type: "agent.meeting-notes.prepare"; notes: string; useLocalModel?: boolean }>
+  | Readonly<{ type: "agent.email-mock.propose" }>
+  | Readonly<{ type: "agent.delegation.preview"; operation: "create" | "inspect" | "get" | "cancel"; taskId: string; childId: string }>
+  /** Electron-MAIN internal only. Never returned by sanitizeRuntimeBridgeCommand. */
+  | Readonly<{ type: "agent.meeting-notes.prepare-protected"; protectedNotes: string; accountBinding: string; useLocalModel?: boolean }>
   | Readonly<{ type: "chat.message.edit"; messageId: string; prompt: string; expectedRevision: number }>
   | Readonly<{ type: "chat.feedback.set"; messageId: string; feedback: "none" | "positive" | "negative"; expectedRevision: number }>
   | Readonly<{ type: "chat.message.regenerate" | "chat.message.read-aloud"; messageId: string; expectedRevision: number }>
   | Readonly<{ type: "chat.turn.cancel" | "chat.session.new"; expectedRevision: number }>
   | Readonly<{ type: "chat.reconnect" | "chat.session.clear" }>
-  | Readonly<{ type: "voice.input.start" | "voice.input.stop" }>
-  | Readonly<{ type: "account.sign-out" | "cloud.library.refresh" | "cloud.sync.now" }>
+  | Readonly<{ type: "voice.input.start"; mode?: "voice" | "dictation" }>
+  | Readonly<{ type: "voice.input.stop" }>
+  | Readonly<{ type: "account.sign-out" | "account.agent-enable" | "account.agent-disable" | "cloud.library.refresh" | "cloud.sync.now" }>
   | Readonly<{ type: "cloud.library.install"; packageId: string; version: string }>;
+export type PreviewOwner = "none" | "chat" | "characters";
+
+export function isOwnedPreviewCommand(type: string): boolean {
+  return ["character.preview.open", "character.preview.close", "character.preview.select", "character.preview.thumbnail-page", "character.preview.play", "character.preview.pause", "character.preview.set-loop", "character.preview.set-speed", "effect-pack.preview", "effect-pack.preview-tune", "effect-pack.preview-rank"].includes(type);
+}
+
 export type RuntimeSystemCommand =
+  | Readonly<{ type: "shell.preview-owner"; owner: PreviewOwner; generation: number }>
+  | Readonly<{ type: "shell.preview-command"; owner: Exclude<PreviewOwner, "none">; generation: number; command: RuntimeBridgeCommand }>
+  | Readonly<{ type: "agent.scheduler.dispatch"; request: SchedulerRequest; accountBinding: string; sessionGeneration: number; requestId: string }>
   | Readonly<{ type: "store.install-handoff"; packageId: string; version: string; grant: string }>
+  | Readonly<{ type: "store.uninstall-skill"; packageId: string; version: string }>
   | Readonly<{ type: "account.auth-handoff"; grant: string }>
+  | Readonly<{ type: "studio.auth-handoff-request" }>
   | Readonly<{ type: "local.install-package" | "local.install-effect"; path: string }>
+  | Readonly<{ type: "local.install-skill"; path: string; sha256: string; publisherId: string; keyId: string; publicKeyHex: string }>
   | Readonly<{ type: "shell.chat-focus" | "shell.chat-visibility"; active: boolean }>
+  | Readonly<{ type: "shell.pet-mini-chat"; active: boolean }>
   | Readonly<{ type: "shell.companion-suppression"; active: boolean }>;
 export type RuntimeBridgeMessage = Readonly<{ id: string; token: string; command: RuntimeBridgeCommand | RuntimeSystemCommand }>;
 export type RuntimeCharacter = Readonly<{
@@ -127,8 +151,10 @@ export type RuntimeEffectPacks = Readonly<{
   resolved: Readonly<Partial<Record<RuntimeEffectSlotName, RuntimeEffectPackResolved>>>;
   previewRank: "" | "stranger" | "friend" | "close-friend" | "partner" | "best-companion";
 }>;
+export type RuntimeInstalledSkillPackage = Readonly<{ packageId: string; version: string }>;
 
-export type RuntimeChatMessage = Readonly<{ id: string; role: "user" | "assistant"; text: string; status: "complete" | "streaming" | "failed"; feedback?: "none" | "positive" | "negative" }>;
+export type RuntimeChatMessage = Readonly<{ id: string; role: "user" | "assistant"; text: string; status: "complete" | "streaming" | "failed"; feedback?: "none" | "positive" | "negative"; usedSkill?: string; origin?: "live-voice"; transcriptStatus?: "unverified" }>;
+export type RuntimePreparationDraft = Readonly<{ id: string; source: "proactive-companion-v1"; skillId: "meeting-notes"; actionId: "prepare"; text: string; autoSubmit: false }>;
 export type RuntimePreview = Readonly<{
   status: "idle" | "loading" | "ready" | "playing" | "paused" | "failed";
   errorCode: string;
@@ -140,22 +166,53 @@ export type RuntimePreview = Readonly<{
   loop: boolean;
   speed: (typeof PREVIEW_SPEEDS)[number];
   clipThumbnailPngBase64?: Readonly<Record<string, string>>;
+  mediaGeneration?: number;
   framePngBase64: string;
   frameWidth: number;
   frameHeight: number;
 }>;
 export type RuntimeCommandResult = Readonly<{
+  taskId?: string;
+  schedulerReply?: SchedulerReply;
+  // QA-only, secret-free SQLCipher mock correlation. Not an approval grant.
+  qaAudit?: Readonly<{
+    schema: "ocp.sprint2.qa19.mock-ledger-attestation/1";
+    proposalId: string;
+    bindingSha256: string;
+    sqlcipherAuditSequenceVerified: true;
+    sqlcipherAuditEventCount: 4;
+    sqlcipherClaimCount: 1;
+    sqlcipherEffectCount: 1;
+    canResumeExecutionAfterRestart: false;
+    externalDelivery: false;
+  }>;
   id: string;
-  type: RuntimeBridgeCommand["type"];
+  type: RuntimeBridgeCommand["type"] | "account.auth-handoff" | "studio.auth-handoff-request" | "local.install-skill" | "agent.scheduler.dispatch";
   status: "accepted" | "succeeded" | "failed";
   errorCode: string;
   models?: readonly string[];
+  model?: string;
+  installed?: boolean;
+  loaded?: boolean;
+  localBypass?: boolean;
 }>;
 export type RuntimeVoiceHealth = Readonly<{
   status: "disabled" | "idle" | "synthesizing" | "playing" | "healthy" | "degraded" | "failed";
-  reasonCode: "" | "provider-credential-required" | "local-voice-not-installed" | "dns-unreachable" | "provider-auth-failed" | "provider-quota-exceeded" | "provider-rate-limited" | "tts-unavailable" | "playback-failed" | "interrupted";
+  reasonCode: "" | "provider-credential-required" | "local-voice-not-installed" | "dns-unreachable" | "provider-auth-failed" | "provider-quota-exceeded" | "provider-rate-limited" | "provider-invalid-request" | "provider-invalid-response" | "provider-service-error" | "tts-unavailable" | "playback-failed" | "interrupted";
   lastSuccessAtMs: number;
   retryAtMs: number;
+  inputState?: "idle" | "starting" | "stopped" | "listening" | "waiting-wake-word" | "speaking" | "transcribing" | "permission-required" | "no-signal" | "unavailable" | "error" | "degraded";
+  inputReason?: string;
+  captureActive?: boolean;
+  inputLevel?: number;
+  inputPeak?: number;
+  inputDevice?: string;
+  inputMode?: "voice" | "dictation";
+  inputTranscript?: string;
+  liveInputTranscript?: string;
+  liveOutputTranscript?: string;
+  inputTranscriptFinal?: boolean;
+  inputTranscriptSequence?: number;
 }>;
 export type RuntimeChatPresentationState = "idle" | "think" | "talk";
 export type RuntimeChatPresentation = Readonly<{
@@ -208,15 +265,17 @@ export type RuntimeCloudState = Readonly<{
   }>;
 }>;
 export type RuntimeSnapshot = Readonly<{
-  schemaVersion: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20;
+  schemaVersion: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23;
+  schedulerContext?: Readonly<{generation:number;status:"disabled"|"pending"|"live"|"unavailable"}>;
   status: "connected" | "unavailable";
   appearance: ShellAppearance;
   characters: readonly RuntimeCharacter[];
   progression?: RuntimeProgression;
   effectPacks?: RuntimeEffectPacks;
+  skills?: readonly RuntimeInstalledSkillPackage[];
   account?: RuntimeAccount;
   cloud?: RuntimeCloudState;
-  chat: Readonly<{ providerId: string; status: "ready" | "thinking" | "offline" | "failed"; messages: readonly RuntimeChatMessage[]; presentationState?: RuntimeChatPresentationState; sessionId?: string; revision?: number; activeMessageId?: string; presentation?: RuntimeChatPresentation }>;
+  chat: Readonly<{ providerId: string; status: "ready" | "thinking" | "offline" | "failed"; messages: readonly RuntimeChatMessage[]; presentationState?: RuntimeChatPresentationState; sessionId?: string; revision?: number; activeMessageId?: string; presentation?: RuntimeChatPresentation; preparationDraft?: RuntimePreparationDraft | null }>;
   preview: RuntimePreview;
   controlCenter: ControlCenterSnapshot | null;
   commandResults: readonly RuntimeCommandResult[];
@@ -227,6 +286,10 @@ export type RuntimeSnapshot = Readonly<{
  * windows still receive the complete authoritative Runtime state, but do not
  * retain duplicate base64 frame/thumbnail strings they never render. */
 export function projectRuntimeSnapshotForView(snapshot: RuntimeSnapshot | null, includePreviewMedia: boolean): RuntimeSnapshot | null {
+  // Deliver only to the originating generation-fenced invocation, never broadcast.
+  if (snapshot?.commandResults?.some(result => result.type === "agent.scheduler.dispatch")) {
+    snapshot = {...snapshot, commandResults:snapshot.commandResults.filter(result => result.type !== "agent.scheduler.dispatch")};
+  }
   if (!snapshot || includePreviewMedia || (snapshot.preview.framePngBase64.length === 0 && Object.keys(snapshot.preview.clipThumbnailPngBase64 ?? {}).length === 0)) return snapshot;
   return {
     ...snapshot,
@@ -297,6 +360,10 @@ export function resolveRuntimeBridgeLaunch(args: readonly string[], additionalDa
 
 export function sanitizeRuntimeBridgeCommand(value: unknown): RuntimeBridgeCommand | null {
   if (!isRecord(value) || typeof value.type !== "string" || !COMMAND_TYPES.has(value.type)) return null;
+  if (value.type === "chat.preparation.consume") {
+    if (!hasOnlyKeys(value, ["type", "preparationId", "sessionId"]) || Object.keys(value).length !== 3 || typeof value.preparationId !== "string" || !PREPARATION_ID_PATTERN.test(value.preparationId) || !validText(value.sessionId, 128)) return null;
+    return { type: value.type, preparationId: value.preparationId, sessionId: value.sessionId };
+  }
   if (value.type === "settings.update" && hasOnlyKeys(value, ["type", "appearance"])) {
     const appearance = sanitizeShellAppearance(value.appearance);
     return appearance ? { type: "settings.update", appearance } : null;
@@ -305,7 +372,7 @@ export function sanitizeRuntimeBridgeCommand(value: unknown): RuntimeBridgeComma
     const settings = sanitizeControlCenterSettings(value.settings);
     return settings ? { type: "control.settings.update", settings } : null;
   }
-  if ((value.type === "control.ai.update" || value.type === "control.ai.test" || value.type === "control.ai.discover" || value.type === "control.voice.test") && hasOnlyKeys(value, ["type", "settings"])) {
+  if ((value.type === "control.ai.update" || value.type === "control.ai.test" || value.type === "control.ai.discover" || value.type === "control.ai.install-voice-model" || value.type === "control.voice.test") && hasOnlyKeys(value, ["type", "settings"])) {
     const settings = sanitizeAIControlSettings(value.settings);
     return settings ? { type: value.type, settings } : null;
   }
@@ -379,6 +446,30 @@ export function sanitizeRuntimeBridgeCommand(value: unknown): RuntimeBridgeComma
   if (value.type === "character.preview.set-speed" && hasOnlyKeys(value, ["type", "packageId", "version", "speed"]) && validIdentity(value) && typeof value.speed === "number" && PREVIEW_SPEEDS.includes(value.speed as (typeof PREVIEW_SPEEDS)[number])) {
     return { type: "character.preview.set-speed", packageId: value.packageId, version: value.version, speed: value.speed as (typeof PREVIEW_SPEEDS)[number] };
   }
+  // Only an explicit, parameter-free native mock action is allowed. No
+  // recipient, payload, permission, or approval can be smuggled via JSON.
+  // S7 preview only: IDs are selectors, never owner/credential/capability grants.
+  if (value.type === "agent.delegation.preview"
+      && hasOnlyKeys(value, ["type", "operation", "taskId", "childId"])
+      && ["create", "inspect", "get", "cancel"].includes(String(value.operation))
+      && typeof value.taskId === "string" && typeof value.childId === "string"
+      && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.taskId)
+      && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.childId)) {
+    return {type:"agent.delegation.preview",operation:value.operation as "create"|"inspect"|"get"|"cancel",taskId:value.taskId.toLowerCase(),childId:value.childId.toLowerCase()};
+  }
+  if (value.type === "agent.email-mock.propose" && hasOnlyKeys(value, ["type"])) {
+    return { type: "agent.email-mock.propose" };
+  }
+  // This command contains user-supplied notes, NEVER Cloud credentials.
+  // Keep below the Runtime's 16KiB command file cap including UTF-8.
+  if (value.type === "agent.meeting-notes.prepare"
+      && hasOnlyKeys(value, ["type", "notes", "useLocalModel"])
+      && (value.useLocalModel === undefined || typeof value.useLocalModel === "boolean")
+      && validText(value.notes, 6000)
+      && Buffer.byteLength(value.notes, "utf8") <= 6000
+      && !value.notes.includes("\0")) {
+    return { type: "agent.meeting-notes.prepare", notes: value.notes.trim(), useLocalModel: value.useLocalModel === true };
+  }
   if (value.type === "chat.submit" && hasOnlyKeys(value, ["type", "prompt"]) && validText(value.prompt, MAX_PROMPT_LENGTH)) {
     return { type: "chat.submit", prompt: value.prompt.trim() };
   }
@@ -396,7 +487,10 @@ export function sanitizeRuntimeBridgeCommand(value: unknown): RuntimeBridgeComma
   if ((value.type === "chat.turn.cancel" || value.type === "chat.session.new") && hasOnlyKeys(value, ["type", "expectedRevision"]) && validRevision) {
     return { type: value.type, expectedRevision };
   }
-  if ((value.type === "chat.reconnect" || value.type === "chat.session.clear" || value.type === "account.sign-out" || value.type === "cloud.library.refresh" || value.type === "cloud.sync.now") && hasOnlyKeys(value, ["type"]) && Object.keys(value).length === 1) {
+  if (value.type === "voice.input.start" && hasOnlyKeys(value, ["type", "mode"]) && (value.mode === undefined || value.mode === "voice" || value.mode === "dictation")) {
+    return value.mode === undefined ? { type: "voice.input.start" } : { type: "voice.input.start", mode: value.mode };
+  }
+  if ((value.type === "chat.reconnect" || value.type === "chat.session.clear" || value.type === "voice.input.stop" || value.type === "account.sign-out" || value.type === "account.agent-enable" || value.type === "account.agent-disable" || value.type === "cloud.library.refresh" || value.type === "cloud.sync.now") && hasOnlyKeys(value, ["type"]) && Object.keys(value).length === 1) {
     return { type: value.type } as RuntimeBridgeCommand;
   }
   if (value.type === "cloud.library.install" && hasOnlyKeys(value, ["type", "packageId", "version"]) && validIdentity(value)) {
@@ -514,12 +608,31 @@ function sanitizeEffectPacks(value: unknown): RuntimeEffectPacks | null {
 }
 
 
+function sanitizeInstalledSkillPackages(value: unknown): readonly RuntimeInstalledSkillPackage[] | null {
+  if (!Array.isArray(value) || value.length > 128) return null;
+  const result: RuntimeInstalledSkillPackage[] = [];
+  for (const item of value) {
+    if (!isRecord(item) || !hasOnlyKeys(item, ["packageId", "version"]) || Object.keys(item).length !== 2) return null;
+    if (!validText(item.packageId, 160) || !PACKAGE_ID_PATTERN.test(item.packageId as string) || !(item.packageId as string).startsWith("skill.") || !validText(item.version, 96) || !VERSION_PATTERN.test(item.version as string)) return null;
+    result.push({ packageId: item.packageId as string, version: item.version as string });
+  }
+  return result;
+}
+
 function sanitizeChatMessage(value: unknown, schemaVersion: RuntimeSnapshot["schemaVersion"]): RuntimeChatMessage | null {
   const expectedKeys = schemaVersion >= 9 ? ["id", "role", "text", "status", "feedback"] : ["id", "role", "text", "status"];
-  if (!isRecord(value) || !hasOnlyKeys(value, expectedKeys) || Object.keys(value).length !== expectedKeys.length) return null;
+  const hasUsedSkill = Object.prototype.hasOwnProperty.call(value ?? {}, "usedSkill");
+  const hasOrigin = Object.prototype.hasOwnProperty.call(value ?? {}, "origin");
+  const hasTranscriptStatus = Object.prototype.hasOwnProperty.call(value ?? {}, "transcriptStatus");
+  const allowed = [...expectedKeys, ...(hasUsedSkill ? ["usedSkill"] : []), ...(hasOrigin ? ["origin"] : []), ...(hasTranscriptStatus ? ["transcriptStatus"] : [])];
+  if (!isRecord(value) || !hasOnlyKeys(value, allowed) || Object.keys(value).length !== allowed.length) return null;
+  // A model-generated transcript is only a caption, never a verified typed message.
+  if (hasOrigin !== hasTranscriptStatus || (hasOrigin && (value.origin !== "live-voice" || value.transcriptStatus !== "unverified"))) return null;
   if (!validText(value.id, 128) || (value.role !== "user" && value.role !== "assistant") || !validText(value.text, 16_000) || (value.status !== "complete" && value.status !== "streaming" && value.status !== "failed")) return null;
   if (schemaVersion >= 9 && !["none", "positive", "negative"].includes(String(value.feedback))) return null;
-  return { id: value.id, role: value.role, text: value.text, status: value.status, ...(schemaVersion >= 9 ? { feedback: value.feedback as RuntimeChatMessage["feedback"] } : {}) };
+  // Only assistant completion may carry this Kernel-issued provenance token.
+  if (hasUsedSkill && (value.role !== "assistant" || value.status !== "complete" || typeof value.usedSkill !== "string" || !/^[a-z][a-z0-9_-]{0,79}$/.test(value.usedSkill))) return null;
+  return { id: value.id, role: value.role, text: value.text, status: value.status, ...(schemaVersion >= 9 ? { feedback: value.feedback as RuntimeChatMessage["feedback"] } : {}), ...(hasUsedSkill ? { usedSkill: value.usedSkill as string } : {}), ...(hasOrigin ? { origin: "live-voice" as const, transcriptStatus: "unverified" as const } : {}) };
 }
 
 function sanitizeChatPresentation(value: unknown): RuntimeChatPresentation | null {
@@ -536,10 +649,11 @@ function sanitizeChatPresentation(value: unknown): RuntimeChatPresentation | nul
 
 function sanitizePreview(value: unknown, schemaVersion: RuntimeSnapshot["schemaVersion"]): RuntimePreview | null {
   const previewKeys = schemaVersion >= 12
-    ? ["status", "errorCode", "packageId", "version", "clips", "selectedAnimation", "isPlaying", "loop", "speed", "clipThumbnailPngBase64", "framePngBase64", "frameWidth", "frameHeight"]
-    : ["status", "errorCode", "packageId", "version", "clips", "selectedAnimation", "isPlaying", "loop", "speed", "framePngBase64", "frameWidth", "frameHeight"];
+    ? ["status", "errorCode", "packageId", "version", "clips", "selectedAnimation", "isPlaying", "loop", "speed", "clipThumbnailPngBase64", "framePngBase64", "frameWidth", "frameHeight", "mediaGeneration"]
+    : ["status", "errorCode", "packageId", "version", "clips", "selectedAnimation", "isPlaying", "loop", "speed", "framePngBase64", "frameWidth", "frameHeight", "mediaGeneration"];
   if (!isRecord(value) || !hasOnlyKeys(value, previewKeys)) return null;
   const status = value.status;
+  if (value.mediaGeneration !== undefined && (typeof value.mediaGeneration !== "number" || !Number.isSafeInteger(value.mediaGeneration) || value.mediaGeneration < 0)) return null;
   const frameWidth = value.frameWidth;
   const frameHeight = value.frameHeight;
   if (!["idle", "loading", "ready", "playing", "paused", "failed"].includes(String(status)) || !validOptionalText(value.errorCode, 80) || !validOptionalText(value.packageId, 128) || !validOptionalText(value.version, 64) || !Array.isArray(value.clips) || value.clips.length > 256 || !value.clips.every((clip) => validText(clip, 80)) || !validOptionalText(value.selectedAnimation, 80) || typeof value.isPlaying !== "boolean" || typeof value.loop !== "boolean" || typeof value.speed !== "number" || !PREVIEW_SPEEDS.includes(value.speed as (typeof PREVIEW_SPEEDS)[number]) || !validOptionalText(value.framePngBase64, MAX_PREVIEW_FRAME_BASE64_LENGTH) || typeof frameWidth !== "number" || !Number.isInteger(frameWidth) || typeof frameHeight !== "number" || !Number.isInteger(frameHeight) || frameWidth < 0 || frameWidth > 512 || frameHeight < 0 || frameHeight > 512) return null;
@@ -563,26 +677,91 @@ function sanitizePreview(value: unknown, schemaVersion: RuntimeSnapshot["schemaV
     clips: value.clips, selectedAnimation: value.selectedAnimation, isPlaying: value.isPlaying, loop: value.loop,
     speed: value.speed as RuntimePreview["speed"], ...(clipThumbnailPngBase64 ? { clipThumbnailPngBase64 } : {}),
     framePngBase64: value.framePngBase64, frameWidth, frameHeight,
+    ...(typeof value.mediaGeneration === "number" ? { mediaGeneration: value.mediaGeneration } : {}),
   };
 }
 
-function sanitizeCommandResult(value: unknown, schemaVersion: RuntimeSnapshot["schemaVersion"]): RuntimeCommandResult | null {
-  if (!isRecord(value) || !validText(value.id, 128) || typeof value.type !== "string" || !COMMAND_TYPES.has(value.type)) return null;
+/** Pure schema boundary, also exercised with actual headless Godot command results. */
+export function sanitizeCommandResult(value: unknown, schemaVersion: RuntimeSnapshot["schemaVersion"]): RuntimeCommandResult | null {
+  if (!isRecord(value) || !validText(value.id, 128) || typeof value.type !== "string" || !COMMAND_RESULT_TYPES.has(value.type)) return null;
   if (value.status !== "accepted" && value.status !== "succeeded" && value.status !== "failed") return null;
   if (!validOptionalText(value.errorCode, 80)) return null;
+  if (value.type === "agent.scheduler.dispatch") {
+    if (schemaVersion < 23) return null;
+    const fields=value.status==="succeeded" ? ["id","type","status","errorCode","schedulerReply"] : ["id","type","status","errorCode"];
+    if (!hasOnlyKeys(value,fields) || Object.keys(value).length!==fields.length) return null;
+    const reply=value.status==="succeeded" ? schedulerReply(value.schedulerReply) : null;
+    if (value.status==="succeeded" && !reply) return null;
+    return {id:value.id,type:value.type,status:value.status,errorCode:value.errorCode,...(reply?{schedulerReply:reply}:{})};
+  }
+  if(value.type === "agent.delegation.preview" && value.status === "succeeded" && "taskId" in value) {
+    if(!hasOnlyKeys(value,["id","type","status","errorCode","taskId"]) || typeof value.taskId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.taskId)) return null;
+    return {id:value.id,type:value.type,status:value.status,errorCode:value.errorCode,taskId:value.taskId};
+  }
   const allowsModels = schemaVersion >= 18 && value.type === "control.ai.discover";
-  const allowedKeys = allowsModels ? ["id", "type", "status", "errorCode", "models"] : ["id", "type", "status", "errorCode"];
+  const allowsVoiceModelResult = schemaVersion >= 21 && value.type === "control.ai.install-voice-model";
+  // The QA-only Native/Kernel mock result carries a fixed, non-secret
+  // SQLCipher attestation. An unrecognized field must never make the entire
+  // signed-in runtime snapshot disappear; validate this shape explicitly.
+  const allowsMockAudit = schemaVersion >= 21 && value.type === "agent.email-mock.propose" && value.status === "succeeded";
+  const allowedKeys = allowsModels
+    ? ["id", "type", "status", "errorCode", "models"]
+    : allowsVoiceModelResult
+      ? ["id", "type", "status", "errorCode", "model", "installed", "loaded", "localBypass"]
+      : allowsMockAudit
+        ? ["id", "type", "status", "errorCode", "qaAudit"]
+        : ["id", "type", "status", "errorCode"];
   if (!hasOnlyKeys(value, allowedKeys)) return null;
-  if (!allowsModels && Object.keys(value).length !== 4) return null;
+  if (!allowsModels && !allowsVoiceModelResult && !allowsMockAudit && Object.keys(value).length !== 4) return null;
+  if (allowsMockAudit && value.qaAudit !== undefined) {
+    const a = value.qaAudit;
+    const fields = ["schema", "proposalId", "bindingSha256", "sqlcipherAuditSequenceVerified",
+      "sqlcipherAuditEventCount", "sqlcipherClaimCount", "sqlcipherEffectCount",
+      "canResumeExecutionAfterRestart", "externalDelivery"];
+    if (!isRecord(a) || !hasOnlyKeys(a, fields) || Object.keys(a).length !== fields.length
+      || a.schema !== "ocp.sprint2.qa19.mock-ledger-attestation/1"
+      || typeof a.proposalId !== "string"
+      || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(a.proposalId)
+      || typeof a.bindingSha256 !== "string" || !/^[a-f0-9]{64}$/.test(a.bindingSha256)
+      || a.sqlcipherAuditSequenceVerified !== true || a.sqlcipherAuditEventCount !== 4
+      || a.sqlcipherClaimCount !== 1 || a.sqlcipherEffectCount !== 1
+      || a.canResumeExecutionAfterRestart !== false || a.externalDelivery !== false) return null;
+    return {
+      id: value.id, type: value.type as RuntimeCommandResult["type"],
+      status: value.status, errorCode: value.errorCode,
+      qaAudit: {
+        schema: a.schema, proposalId: a.proposalId, bindingSha256: a.bindingSha256,
+        sqlcipherAuditSequenceVerified: true, sqlcipherAuditEventCount: 4,
+        sqlcipherClaimCount: 1, sqlcipherEffectCount: 1,
+        canResumeExecutionAfterRestart: false, externalDelivery: false,
+      },
+    };
+  }
   if (allowsModels && value.models !== undefined) {
     if (!Array.isArray(value.models) || value.models.length > 16) return null;
     const models = value.models.map((model) => typeof model === "string" && validText(model, 160) ? model : null);
     if (models.some((model) => model === null)) return null;
     const safeModels = models as string[];
     if (new Set(safeModels).size !== safeModels.length) return null;
-    return { id: value.id, type: value.type as RuntimeBridgeCommand["type"], status: value.status, errorCode: value.errorCode, models: safeModels };
+    return { id: value.id, type: value.type as RuntimeCommandResult["type"], status: value.status, errorCode: value.errorCode, models: safeModels };
   }
-  return { id: value.id, type: value.type as RuntimeBridgeCommand["type"], status: value.status, errorCode: value.errorCode };
+  if (allowsVoiceModelResult && (value.model !== undefined || value.installed !== undefined || value.loaded !== undefined || value.localBypass !== undefined)) {
+    if (!validOptionalText(value.model, 160)) return null;
+    if (value.installed !== undefined && typeof value.installed !== "boolean") return null;
+    if (value.loaded !== undefined && typeof value.loaded !== "boolean") return null;
+    if (value.localBypass !== undefined && typeof value.localBypass !== "boolean") return null;
+    return {
+      id: value.id,
+      type: value.type as RuntimeCommandResult["type"],
+      status: value.status,
+      errorCode: value.errorCode,
+      ...(value.model !== undefined ? { model: value.model as string } : {}),
+      ...(value.installed !== undefined ? { installed: value.installed as boolean } : {}),
+      ...(value.loaded !== undefined ? { loaded: value.loaded as boolean } : {}),
+      ...(value.localBypass !== undefined ? { localBypass: value.localBypass as boolean } : {}),
+    };
+  }
+  return { id: value.id, type: value.type as RuntimeCommandResult["type"], status: value.status, errorCode: value.errorCode };
 }
 
 function sanitizeAccount(value: unknown): RuntimeAccount | null {
@@ -641,21 +820,46 @@ function sanitizeCloudState(value: unknown, schemaVersion: number): RuntimeCloud
 }
 
 function sanitizeVoiceHealth(value: unknown): RuntimeVoiceHealth | null {
-  if (!isRecord(value) || !hasOnlyKeys(value, ["status", "reasonCode", "lastSuccessAtMs", "retryAtMs"]) || Object.keys(value).length !== 4) return null;
+  const keys = ["status", "reasonCode", "lastSuccessAtMs", "retryAtMs", "inputState", "inputReason", "captureActive", "inputLevel", "inputPeak", "inputDevice", "inputMode", "inputTranscript", "liveInputTranscript", "liveOutputTranscript", "inputTranscriptFinal", "inputTranscriptSequence"];
+  if (!isRecord(value) || !hasOnlyKeys(value, keys)) return null;
+  const required = ["status", "reasonCode", "lastSuccessAtMs", "retryAtMs"];
+  if (!required.every((key) => Object.prototype.hasOwnProperty.call(value, key))) return null;
   const statuses: readonly RuntimeVoiceHealth["status"][] = ["disabled", "idle", "synthesizing", "playing", "healthy", "degraded", "failed"];
-  const reasons: readonly RuntimeVoiceHealth["reasonCode"][] = ["", "provider-credential-required", "local-voice-not-installed", "dns-unreachable", "provider-auth-failed", "provider-quota-exceeded", "provider-rate-limited", "tts-unavailable", "playback-failed", "interrupted"];
+  const reasons: readonly RuntimeVoiceHealth["reasonCode"][] = ["", "provider-credential-required", "local-voice-not-installed", "dns-unreachable", "provider-auth-failed", "provider-quota-exceeded", "provider-rate-limited", "provider-invalid-request", "provider-invalid-response", "provider-service-error", "tts-unavailable", "playback-failed", "interrupted"];
   if (!statuses.includes(value.status as RuntimeVoiceHealth["status"]) || !reasons.includes(value.reasonCode as RuntimeVoiceHealth["reasonCode"])) return null;
   if (typeof value.lastSuccessAtMs !== "number" || !Number.isSafeInteger(value.lastSuccessAtMs) || value.lastSuccessAtMs < 0) return null;
   if (typeof value.retryAtMs !== "number" || !Number.isSafeInteger(value.retryAtMs) || value.retryAtMs < 0) return null;
+  if (value.inputState !== undefined) {
+    const inputStates: readonly NonNullable<RuntimeVoiceHealth["inputState"]>[] = ["idle", "starting", "stopped", "listening", "waiting-wake-word", "speaking", "transcribing", "permission-required", "no-signal", "unavailable", "error", "degraded"];
+    if (!inputStates.includes(value.inputState as NonNullable<RuntimeVoiceHealth["inputState"]>)) return null;
+  }
+  if (value.inputReason !== undefined && !validOptionalText(value.inputReason, 512)) return null;
+  if (value.captureActive !== undefined && typeof value.captureActive !== "boolean") return null;
+  if (value.inputLevel !== undefined && (typeof value.inputLevel !== "number" || !Number.isFinite(value.inputLevel) || value.inputLevel < 0 || value.inputLevel > 1)) return null;
+  if (value.inputPeak !== undefined && (typeof value.inputPeak !== "number" || !Number.isFinite(value.inputPeak) || value.inputPeak < 0 || value.inputPeak > 1)) return null;
+  if (value.inputDevice !== undefined && !validOptionalText(value.inputDevice, 256)) return null;
+  if (value.inputMode !== undefined && value.inputMode !== "voice" && value.inputMode !== "dictation") return null;
+  if (value.inputTranscript !== undefined && !validOptionalText(value.inputTranscript, 4096)) return null;
+  if (value.liveInputTranscript !== undefined && !validOptionalText(value.liveInputTranscript, 4096)) return null;
+  if (value.liveOutputTranscript !== undefined && !validOptionalText(value.liveOutputTranscript, 4096)) return null;
+  if (value.inputTranscriptFinal !== undefined && typeof value.inputTranscriptFinal !== "boolean") return null;
+  if (value.inputTranscriptSequence !== undefined && (typeof value.inputTranscriptSequence !== "number" || !Number.isSafeInteger(value.inputTranscriptSequence) || value.inputTranscriptSequence < 0)) return null;
   return value as RuntimeVoiceHealth;
 }
 
+export function sanitizePreparationDraft(value: unknown): RuntimePreparationDraft | null {
+  if (!isRecord(value) || !hasOnlyKeys(value, ["id", "source", "skillId", "actionId", "text", "autoSubmit"]) || Object.keys(value).length !== 6 || typeof value.id !== "string" || !PREPARATION_ID_PATTERN.test(value.id) || value.source !== "proactive-companion-v1" || value.skillId !== "meeting-notes" || value.actionId !== "prepare" || value.autoSubmit !== false || !validText(value.text, MAX_PROMPT_LENGTH)) return null;
+  return { id: value.id, source: value.source, skillId: value.skillId, actionId: value.actionId, text: value.text, autoSubmit: false };
+}
+
 export function sanitizeRuntimeSnapshot(value: unknown): RuntimeSnapshot | null {
-  if (!isRecord(value) || ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20].includes(value.schemaVersion as number) || (value.status !== "connected" && value.status !== "unavailable")) return null;
+  if (!isRecord(value) || ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23].includes(value.schemaVersion as number) || (value.status !== "connected" && value.status !== "unavailable")) return null;
   const schemaVersion = value.schemaVersion as RuntimeSnapshot["schemaVersion"];
   const runtimeStatus = value.status as RuntimeSnapshot["status"];
   const expectedKeys = value.schemaVersion === 1
     ? ["schemaVersion", "status", "appearance", "characters", "chat", "preview"]
+    : schemaVersion >= 21
+      ? ["schemaVersion", "status", "appearance", "characters", "progression", "effectPacks", "skills", "account", "cloud", "chat", "preview", "controlCenter", "commandResults", "voice"]
     : schemaVersion >= 20
       ? ["schemaVersion", "status", "appearance", "characters", "progression", "effectPacks", "account", "cloud", "chat", "preview", "controlCenter", "commandResults", "voice"]
     : schemaVersion >= 16
@@ -667,9 +871,24 @@ export function sanitizeRuntimeSnapshot(value: unknown): RuntimeSnapshot | null 
         : schemaVersion >= 7
           ? ["schemaVersion", "status", "appearance", "characters", "chat", "preview", "controlCenter", "commandResults", "voice"]
           : ["schemaVersion", "status", "appearance", "characters", "chat", "preview", "controlCenter", "commandResults"];
+  if (schemaVersion>=23) expectedKeys.push("schedulerContext");
+  // Optional transport-level freshness metadata, never projected to the UI.
+  // The bridge checks its age before granting command authority.
+  if (Object.prototype.hasOwnProperty.call(value, "producerUtcMs")) {
+    if (typeof value.producerUtcMs !== "number" || !Number.isSafeInteger(value.producerUtcMs) || value.producerUtcMs <= 0) return null;
+    expectedKeys.push("producerUtcMs");
+  }
   if (!hasOnlyKeys(value, expectedKeys) || Object.keys(value).length !== expectedKeys.length) return null;
+  let schedulerContext:RuntimeSnapshot["schedulerContext"];
+  if (schemaVersion>=23) {
+    const context=value.schedulerContext;
+    if (!isRecord(context) || !hasOnlyKeys(context,["generation","status"]) || Object.keys(context).length!==2 || !Number.isSafeInteger(context.generation) || Number(context.generation)<0 || !["disabled","pending","live","unavailable"].includes(String(context.status))) return null;
+    schedulerContext={generation:context.generation as number,status:context.status as NonNullable<RuntimeSnapshot["schedulerContext"]>["status"]};
+  }
   const appearance = sanitizeShellAppearance(value.appearance);
-  const chatKeys = schemaVersion >= 10
+  const chatKeys = schemaVersion >= 22
+    ? ["providerId", "status", "messages", "presentationState", "sessionId", "revision", "activeMessageId", "presentation", "preparationDraft"]
+    : schemaVersion >= 10
     ? ["providerId", "status", "messages", "presentationState", "sessionId", "revision", "activeMessageId", "presentation"]
     : schemaVersion === 9
     ? ["providerId", "status", "messages", "presentationState", "sessionId", "revision", "activeMessageId"]
@@ -679,14 +898,17 @@ export function sanitizeRuntimeSnapshot(value: unknown): RuntimeSnapshot | null 
   if (schemaVersion >= 9 && (!validText(value.chat.sessionId, 128) || typeof value.chat.revision !== "number" || !Number.isSafeInteger(value.chat.revision) || value.chat.revision < 0 || !validOptionalText(value.chat.activeMessageId, 128))) return null;
   const presentation = schemaVersion >= 10 ? sanitizeChatPresentation(value.chat.presentation) : null;
   if (schemaVersion >= 10 && !presentation) return null;
+  const preparationDraft = schemaVersion >= 22 && value.chat.preparationDraft !== null ? sanitizePreparationDraft(value.chat.preparationDraft) : null;
+  if (schemaVersion >= 22 && value.chat.preparationDraft !== null && !preparationDraft) return null;
   const characters = value.characters.map((character) => sanitizeCharacter(character, schemaVersion));
   const messages = value.chat.messages.map((message) => sanitizeChatMessage(message, schemaVersion));
   const preview = sanitizePreview(value.preview, schemaVersion);
   const progression = schemaVersion >= 13 ? sanitizeProgression(value.progression, schemaVersion) : null;
   const effectPacks = schemaVersion >= 20 ? sanitizeEffectPacks(value.effectPacks) : null;
+  const skills = schemaVersion >= 21 ? sanitizeInstalledSkillPackages(value.skills) : null;
   const account = schemaVersion >= 15 ? sanitizeAccount(value.account) : null;
   const cloud = schemaVersion >= 16 ? sanitizeCloudState(value.cloud, schemaVersion) : null;
-  if (characters.some((character) => character === null) || messages.some((message) => message === null) || !preview || (schemaVersion >= 13 && !progression) || (schemaVersion >= 20 && !effectPacks) || (schemaVersion >= 15 && !account) || (schemaVersion >= 16 && !cloud)) return null;
+  if (characters.some((character) => character === null) || messages.some((message) => message === null) || !preview || (schemaVersion >= 13 && !progression) || (schemaVersion >= 20 && !effectPacks) || (schemaVersion >= 21 && !skills) || (schemaVersion >= 15 && !account) || (schemaVersion >= 16 && !cloud)) return null;
   let controlCenter: ControlCenterSnapshot | null = null;
   let commandResults: RuntimeCommandResult[] = [];
   if (schemaVersion !== 1) {
@@ -705,14 +927,16 @@ export function sanitizeRuntimeSnapshot(value: unknown): RuntimeSnapshot | null 
     ...(schemaVersion >= 8 ? { presentationState: value.chat.presentationState as RuntimeChatPresentationState } : {}),
     ...(schemaVersion >= 9 ? { sessionId: value.chat.sessionId as string, revision: value.chat.revision as number, activeMessageId: value.chat.activeMessageId as string } : {}),
     ...(presentation ? { presentation } : {}),
+    ...(schemaVersion >= 22 ? { preparationDraft } : {}),
   };
-  const base: RuntimeSnapshot = { schemaVersion, status: runtimeStatus, appearance, characters: characters as RuntimeCharacter[], ...(progression ? { progression } : {}), ...(effectPacks ? { effectPacks } : {}), ...(account ? { account } : {}), ...(cloud ? { cloud } : {}), chat, preview, controlCenter, commandResults };
+  const base: RuntimeSnapshot = { schemaVersion, status: runtimeStatus, appearance, characters: characters as RuntimeCharacter[], ...(progression ? { progression } : {}), ...(effectPacks ? { effectPacks } : {}), ...(skills ? { skills } : {}), ...(account ? { account } : {}), ...(cloud ? { cloud } : {}), ...(schedulerContext ? { schedulerContext } : {}), chat, preview, controlCenter, commandResults };
   return voice ? { ...base, voice } : base;
 }
 
 type RuntimePreviewMedia = Readonly<{
   schemaVersion: 1;
   revision: number;
+  generation?: number;
   packageId: string;
   version: string;
   selectedAnimation: string;
@@ -723,8 +947,10 @@ type RuntimePreviewMedia = Readonly<{
 }>;
 
 function sanitizePreviewMedia(value: unknown, preview: RuntimePreview): RuntimePreviewMedia | null {
-  if (!isRecord(value) || !hasOnlyKeys(value, ["schemaVersion", "revision", "packageId", "version", "selectedAnimation", "clipThumbnailPngBase64", "framePngBase64", "frameWidth", "frameHeight"])) return null;
+  if (!isRecord(value) || !hasOnlyKeys(value, ["schemaVersion", "revision", "packageId", "version", "selectedAnimation", "clipThumbnailPngBase64", "framePngBase64", "frameWidth", "frameHeight", "generation"])) return null;
   if (value.schemaVersion !== PREVIEW_MEDIA_SCHEMA_VERSION || typeof value.revision !== "number" || !Number.isSafeInteger(value.revision) || value.revision < 0) return null;
+  if (value.generation !== undefined && (typeof value.generation !== "number" || !Number.isSafeInteger(value.generation) || value.generation < 0)) return null;
+  if (value.generation !== preview.mediaGeneration) return null;
   if (value.packageId !== preview.packageId || value.version !== preview.version) return null;
   if (!validText(value.selectedAnimation, 80) || !preview.clips.includes(value.selectedAnimation)) return null;
   if (!isRecord(value.clipThumbnailPngBase64)) return null;
@@ -738,6 +964,7 @@ function sanitizePreviewMedia(value: unknown, preview: RuntimePreview): RuntimeP
   return {
     schemaVersion: 1,
     revision: value.revision,
+    ...(typeof value.generation === "number" ? { generation: value.generation } : {}),
     packageId: value.packageId,
     version: value.version,
     selectedAnimation: value.selectedAnimation,
@@ -764,53 +991,184 @@ function mergePreviewMedia(snapshot: RuntimeSnapshot, media: RuntimePreviewMedia
   };
 }
 
+// Async disk publication must not extend the lease of an old owner snapshot.
+// Older sync-only bundles remain compatible; the pinned async profile requires
+// an owner timestamp on every snapshot. Never substitute cached UI authority.
+function producerLeaseFresh(raw: unknown, maxAgeMs: number): boolean {
+  if (raw === null || typeof raw !== "object") return false;
+  const record = raw as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(record, "producerUtcMs")) {
+    return process.env.OCP_SNAPSHOT_PRODUCER_LEASE !== "1";
+  }
+  const timestamp = record.producerUtcMs;
+  if (typeof timestamp !== "number" || !Number.isSafeInteger(timestamp) || timestamp <= 0) return false;
+  const age = Date.now() - timestamp;
+  return Number.isFinite(age) && age >= 0 && age <= maxAgeMs;
+}
+
 export class FileRuntimeBridge {
   readonly #launch: RuntimeBridgeLaunch;
   #lastGoodSnapshot: RuntimeSnapshot | null = null;
   #lastGoodObservedAtMs = 0;
+  #lastSnapshotDiagnostic = "";
   #commandSequence = 0;
 
   constructor(launch: RuntimeBridgeLaunch) { this.#launch = launch; }
 
+  /** Scheduler-only acquisition of a CURRENT heartbeat, never UI cache.
+   * Godot's Windows replace fallback briefly removes the destination. Wait
+   * only for file availability; this neither sends nor repeats a command.
+   */
+  async readSchedulerSnapshot(): Promise<RuntimeSnapshot | null> {
+    const filePath = path.join(this.#launch.directory, "state.json");
+    const deadline = performance.now() + 100;
+    do {
+      let descriptor: number | undefined;
+      try {
+        descriptor = openSync(filePath, "r");
+        // Content and mtime must describe the same revision, even if the path
+        // is replaced between calls. No exists/stat/read TOCTOU or UI fallback.
+        const modified = fstatSync(descriptor).mtimeMs;
+        const raw: unknown = JSON.parse(readFileSync(descriptor, "utf8"));
+        if (!producerLeaseFresh(raw, MAX_RUNTIME_COMMAND_SNAPSHOT_AGE_MS)) return null;
+        const snapshot = sanitizeRuntimeSnapshot(raw);
+        const age = Date.now() - modified;
+        if (performance.now() >= deadline || !Number.isFinite(age) || age < 0
+          || age > MAX_RUNTIME_COMMAND_SNAPSHOT_AGE_MS || snapshot?.status !== "connected") return null;
+        return snapshot;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        // Malformed, forbidden and explicitly stopped snapshots fail closed.
+        if (code !== "ENOENT" && code !== "EBUSY") return null;
+      } finally {
+        if (descriptor !== undefined) closeSync(descriptor);
+      }
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) return null;
+      await new Promise(resolve => setTimeout(resolve, Math.min(10, remaining)));
+    } while (performance.now() < deadline);
+    return null;
+  }
+
   isCommandChannelLive(): boolean {
     const filePath = path.join(this.#launch.directory, "state.json");
+    let descriptor: number | undefined;
     try {
-      if (!existsSync(filePath)) return false;
-      const fileStat = statSync(filePath);
-      const ageMs = Date.now() - fileStat.mtimeMs;
+      // A Windows fallback replacement briefly unlinks state.json. More
+      // importantly, stat(path) followed by read(path) could observe two
+      // different heartbeat generations. A single handle binds both fields.
+      // Never use the UI's last-good cache as command authority.
+      descriptor = openSync(filePath, "r");
+      const ageMs = Date.now() - fstatSync(descriptor).mtimeMs;
       if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > MAX_RUNTIME_COMMAND_SNAPSHOT_AGE_MS) return false;
-      const snapshot = sanitizeRuntimeSnapshot(JSON.parse(readFileSync(filePath, "utf8")));
+      const raw: unknown = JSON.parse(readFileSync(descriptor, "utf8"));
+      if (!producerLeaseFresh(raw, MAX_RUNTIME_COMMAND_SNAPSHOT_AGE_MS)) return false;
+      const snapshot = sanitizeRuntimeSnapshot(raw);
       return snapshot?.status === "connected";
     } catch {
       return false;
+    } finally {
+      if (descriptor !== undefined) closeSync(descriptor);
     }
   }
 
   readSnapshot(): RuntimeSnapshot | null {
     const filePath = path.join(this.#launch.directory, "state.json");
-    try {
-      if (!existsSync(filePath)) return this.#transientFallback();
-      const fileStat = statSync(filePath);
-      const ageMs = Date.now() - fileStat.mtimeMs;
-      if (!Number.isFinite(ageMs) || ageMs > MAX_RUNTIME_SNAPSHOT_AGE_MS) {
-        this.#clearLastGood();
-        return null;
+    // One immediate retry for an OS-level read conflict, never a sleep on
+    // Electron's event loop. Each attempt uses a fresh descriptor and lease.
+    let retryDetail: string | undefined;
+    let retryAccessConflict = false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let descriptor: number | undefined;
+      let stage = "open";
+      try {
+        descriptor = openSync(filePath, "r");
+        stage = "stat";
+        const ageMs = Date.now() - fstatSync(descriptor).mtimeMs;
+        if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > MAX_RUNTIME_SNAPSHOT_AGE_MS) {
+          this.#diagnoseSnapshotIssue("stale-heartbeat");
+          this.#clearLastGood();
+          return null;
+        }
+        stage = "read";
+        const serialized = readFileSync(descriptor, "utf8");
+        stage = "parse";
+        const raw: unknown = JSON.parse(serialized);
+        stage = "validate";
+        if (!producerLeaseFresh(raw, MAX_RUNTIME_SNAPSHOT_AGE_MS)) {
+          this.#diagnoseSnapshotIssue("stale-heartbeat");
+          this.#clearLastGood();
+          return null;
+        }
+        const snapshot = sanitizeRuntimeSnapshot(raw);
+        if (!snapshot || snapshot.status !== "connected") {
+          if (snapshot?.status === "unavailable") {
+            this.#diagnoseSnapshotIssue("explicit-stop");
+            this.#clearLastGood();
+          } else {
+            this.#diagnoseSnapshotIssue("invalid-snapshot");
+          }
+          return snapshot ? null : this.#transientFallback();
+        }
+        stage = "preview";
+        const snapshotWithMedia = this.#mergePreviewMedia(snapshot);
+        if (retryDetail) this.#traceSnapshotDiagnostic("snapshot-retry-recovered " + retryDetail);
+        this.#diagnoseSnapshotIssue("connected");
+        this.#lastGoodSnapshot = snapshotWithMedia;
+        this.#lastGoodObservedAtMs = Date.now();
+        return snapshotWithMedia;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        const fileStage = stage === "open" || stage === "stat" || stage === "read";
+        const transient = fileStage && (code === "ENOENT" || code === "EBUSY");
+        const accessConflict = fileStage && (code === "EACCES" || code === "EPERM");
+        // Only emit allowlisted diagnostics: no exception messages, paths,
+        // tokens, raw JSON, or arbitrary error-code strings.
+        const safeCode = code === "ENOENT" || code === "EBUSY" || code === "EACCES" ||
+          code === "EPERM" || code === "EIO" || code === "EISDIR" || code === "EBADF"
+          ? code : stage === "parse" ? "JSON_PARSE" : "OTHER";
+        const detail = "stage=" + stage + " code=" + safeCode;
+        if (attempt === 0 && (transient || accessConflict)) {
+          retryDetail = detail;
+          retryAccessConflict = accessConflict;
+          continue;
+        }
+        // A permission conflict is not silently reclassified as a transient
+        // missing file unless a fresh validated snapshot was actually read.
+        const benignReplacement = transient && !retryAccessConflict;
+        this.#diagnoseSnapshotIssue(benignReplacement
+          ? "transient-file-replacement" : "read-or-parse-error",
+          benignReplacement ? undefined : retryAccessConflict ? retryDetail + " final_" + detail : detail);
+        return this.#transientFallback();
+      } finally {
+        if (descriptor !== undefined) closeSync(descriptor);
       }
-      // Electron now polls at a modest rate, so always read the current atomic
-      // state.json revision. Do not trust mtime equality as a cache key: Windows
-      // can coalesce very fast rewrites and an explicit Runtime stop marker must
-      // never be hidden behind a cached connected snapshot.
-      const snapshot = sanitizeRuntimeSnapshot(JSON.parse(readFileSync(filePath, "utf8")));
-      if (!snapshot || snapshot.status !== "connected") {
-        if (snapshot?.status === "unavailable") this.#clearLastGood();
-        return snapshot ? null : this.#transientFallback();
-      }
-      const snapshotWithMedia = this.#mergePreviewMedia(snapshot);
-      this.#lastGoodSnapshot = snapshotWithMedia;
-      this.#lastGoodObservedAtMs = Date.now();
-      return snapshotWithMedia;
     }
-    catch { return this.#transientFallback(); }
+    return null;
+  }
+
+  #diagnoseSnapshotIssue(reason: string, detail?: string): void {
+    if (process.env.OCP_QA_BRIDGE_TRACE !== "1" || reason === this.#lastSnapshotDiagnostic) return;
+    this.#lastSnapshotDiagnostic = reason;
+    this.#traceSnapshotDiagnostic("snapshot-read=" + reason);
+    if (detail) this.#traceSnapshotDiagnostic("snapshot-error " + detail);
+  }
+
+  #traceSnapshotDiagnostic(message: string): void {
+    // Callers supply only fixed labels and allowlisted codes, never user data.
+    if (process.env.OCP_QA_BRIDGE_TRACE !== "1") return;
+    console.info(`[RuntimeBridgeQA] ${message}`);
+    const dataRoot = process.env.OCP_DATA_ROOT;
+    if (dataRoot && path.isAbsolute(dataRoot)) {
+      try {
+        const logDir = path.join(dataRoot, "logs");
+        mkdirSync(logDir, { recursive: true });
+        appendFileSync(path.join(logDir, "desktop-bridge-qa.log"),
+          `${new Date().toISOString()} ${message}\n`, "utf8");
+      } catch {
+        // Logging is not command authority.
+      }
+    }
   }
 
   #mergePreviewMedia(snapshot: RuntimeSnapshot): RuntimeSnapshot {
@@ -830,7 +1188,8 @@ export class FileRuntimeBridge {
     const previous = this.#lastGoodSnapshot?.preview;
     if (previous
       && previous.packageId === preview.packageId
-      && previous.version === preview.version) {
+      && previous.version === preview.version
+      && previous.mediaGeneration === preview.mediaGeneration) {
       const frameMatchesSelection = previous.selectedAnimation === preview.selectedAnimation;
       return {
         ...snapshot,
@@ -927,6 +1286,12 @@ export class FileRuntimeBridge {
     return this.#submitCommand(command);
   }
 
+  submitSystemScheduler(input: {request:SchedulerRequest;accountBinding:string;sessionGeneration:number;requestId:string}):string {
+    const request=schedulerRequest(input.request);
+    if (!request || !/^[a-f0-9]{64}$/.test(input.accountBinding) || !Number.isSafeInteger(input.sessionGeneration) || input.sessionGeneration<=0 || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(input.requestId)) throw new Error("Scheduler unavailable");
+    return this.#submitCommand({type:"agent.scheduler.dispatch",...input,request});
+  }
+
   submitSystemInstallHandoff(input: { packageId: string; version: string; grant: string }): string {
     if (!PACKAGE_ID_PATTERN.test(input.packageId) || !VERSION_PATTERN.test(input.version) || !INSTALL_GRANT_PATTERN.test(input.grant)) {
       throw new Error("invalid system install handoff");
@@ -939,6 +1304,13 @@ export class FileRuntimeBridge {
     });
   }
 
+  submitSystemSkillUninstall(input: { packageId: string; version: string }): string {
+    if (!input.packageId.startsWith("skill.") || !PACKAGE_ID_PATTERN.test(input.packageId) || !VERSION_PATTERN.test(input.version)) {
+      throw new Error("invalid system Skill uninstall");
+    }
+    return this.#submitCommand({ type: "store.uninstall-skill", packageId: input.packageId, version: input.version });
+  }
+
   submitSystemAuthHandoff(input: { grant: string }): string {
     if (!AUTH_GRANT_PATTERN.test(input.grant)) {
       throw new Error("invalid system auth handoff");
@@ -946,9 +1318,55 @@ export class FileRuntimeBridge {
     return this.#submitCommand({ type: "account.auth-handoff", grant: input.grant });
   }
 
+  submitSystemStudioAuthHandoffRequest(): string {
+    return this.#submitCommand({ type: "studio.auth-handoff-request" });
+  }
+
+  takeSystemStudioAuthHandoffResult(id: string): Readonly<{ status: "succeeded"; grant: string }> | null {
+    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error("invalid Studio auth handoff request id");
+    const resultDirectory = path.join(this.#launch.directory, "system-results");
+    const resultPath = path.join(resultDirectory, `${id}.json`);
+    if (!existsSync(resultPath)) return null;
+    try {
+      const value = JSON.parse(readFileSync(resultPath, "utf8")) as Record<string, unknown>;
+      if (
+        value.schemaVersion !== 1
+        || value.id !== id
+        || value.token !== this.#launch.token
+        || value.status !== "succeeded"
+        || typeof value.grant !== "string"
+        || !AUTH_GRANT_PATTERN.test(value.grant)
+        || Object.keys(value).sort().join(",") !== "grant,id,schemaVersion,status,token"
+      ) {
+        return null;
+      }
+      return { status: "succeeded", grant: value.grant };
+    } finally {
+      rmSync(resultPath, { force: true });
+    }
+  }
+
   submitSystemLocalInstall(packagePath: string): string {
     const normalized = this.#validatedLocalPackagePath(packagePath);
     return this.#submitCommand({ type: "local.install-package", path: normalized });
+  }
+
+  submitSystemLocalSkillInstall(input: { packagePath: string; sha256: string; publisherId: string; keyId: string; publicKeyHex: string }): string {
+    const normalized = this.#validatedLocalPackagePath(input.packagePath);
+    if (!/^[0-9a-f]{64}$/i.test(input.sha256)
+      || !PACKAGE_ID_PATTERN.test(input.publisherId)
+      || !/^ed25519:[A-Za-z0-9._-]{1,240}$/.test(input.keyId)
+      || !/^[0-9a-f]{64}$/i.test(input.publicKeyHex)) {
+      throw new Error("invalid local Skill install trust metadata");
+    }
+    return this.#submitCommand({
+      type: "local.install-skill",
+      path: normalized,
+      sha256: input.sha256.toLowerCase(),
+      publisherId: input.publisherId,
+      keyId: input.keyId,
+      publicKeyHex: input.publicKeyHex.toLowerCase(),
+    });
   }
 
   submitSystemLocalEffectInstall(packagePath: string): string {
@@ -964,8 +1382,24 @@ export class FileRuntimeBridge {
     return normalized;
   }
 
+  submitSystemPreviewOwner(owner: PreviewOwner, generation: number): string {
+    if (!["none", "chat", "characters"].includes(owner) || !Number.isSafeInteger(generation) || generation < 1) throw new Error("invalid preview owner lease");
+    return this.#submitCommand({ type: "shell.preview-owner", owner, generation });
+  }
+
+  submitSystemPreviewCommand(owner: Exclude<PreviewOwner, "none">, generation: number, command: RuntimeBridgeCommand): string {
+    if (!["chat", "characters"].includes(owner) || !Number.isSafeInteger(generation) || generation < 1 || !isOwnedPreviewCommand(command.type)) throw new Error("invalid preview command lease");
+    const sanitized = sanitizeRuntimeBridgeCommand(command);
+    if (!sanitized || !isOwnedPreviewCommand(sanitized.type)) throw new Error("invalid preview command");
+    return this.#submitCommand({ type: "shell.preview-command", owner, generation, command: sanitized });
+  }
+
   submitSystemChatVisibility(active: boolean): string {
     return this.#submitCommand({ type: "shell.chat-visibility", active });
+  }
+
+  submitSystemPetMiniChat(active: boolean): string {
+    return this.#submitCommand({ type: "shell.pet-mini-chat", active });
   }
 
   submitSystemCompanionSuppression(active: boolean): string {

@@ -12,7 +12,7 @@ class FakeAIService:
 
 	func request(payload: Dictionary) -> void:
 		var message_id := str(payload.get("message_id", ""))
-		var text := "First sentence. Second sentence."
+		var text := "First sentence. Second sentence. Third sentence."
 		bus.publish(&"ai.stream_started", {
 			"message_id": message_id,
 			"provider_id": "fake",
@@ -68,29 +68,44 @@ func _run() -> void:
 	# synthesis dispatch. Let the idle queue run before asserting TTS state.
 	await process_frame
 	var chat_final_before_tts := _topic_before(&"chat.assistant_message_received", &"tts.requested")
-	var queued_ok := tts_requests.size() == 2 \
+	var queued_ok := tts_requests.size() == 3 \
 		and str(tts_requests[0].get("text", "")) == "First sentence." \
 		and str(tts_requests[1].get("text", "")) == "Second sentence." \
+		and str(tts_requests[2].get("text", "")) == "Third sentence." \
 		and int(tts_requests[0].get("chunk_index", -1)) == 0 \
 		and int(tts_requests[1].get("chunk_index", -1)) == 1 \
+		and int(tts_requests[2].get("chunk_index", -1)) == 2 \
 		and _animation_count("idle") == 0 and chat_final_before_tts
+	var no_mid_idle := true
+	var no_mid_think := true
+	var speaking_latched_until_drain := true
 	for index in range(tts_requests.size()):
 		var request: Dictionary = tts_requests[index].duplicate(true)
 		bus.publish(&"tts.started", request)
-		if index == tts_requests.size() - 1:
-			request["outcome"] = "interrupted"
-			bus.publish(&"tts.interrupted", request)
-		else:
-			bus.publish(&"tts.finished", request)
-	var no_mid_idle := _animation_count("idle") == 1
-	var no_mid_think := _animation_count("think") == 1
+		bus.publish(&"tts.finished", request)
+		if index < tts_requests.size() - 1:
+			no_mid_idle = no_mid_idle and _animation_count("idle") == 0
+			no_mid_think = no_mid_think and _animation_count("think") == 1
+			speaking_latched_until_drain = speaking_latched_until_drain and _animation_count("speak") == 1
 	var final_idle_once := _animation_count("idle") == 1
 	var speak_count := _animation_count("speak")
 	var message_ids_ok := true
 	for request in tts_requests:
 		message_ids_ok = message_ids_ok and str(request.get("message_id", "")) == "msg-multi-tts"
-	var ok := queued_ok and no_mid_idle and no_mid_think and final_idle_once and speak_count == 1 and message_ids_ok
-	print("[CHAT-TTS-LIFECYCLE] chunks=", tts_requests.size(), " no_mid_idle=", no_mid_idle, " no_mid_think=", no_mid_think, " final_idle_once=", final_idle_once, " speak_count=", speak_count, " ok=", ok)
+	var ok := queued_ok \
+		and no_mid_idle \
+		and no_mid_think \
+		and speaking_latched_until_drain \
+		and final_idle_once \
+		and speak_count == 1 \
+		and message_ids_ok
+	print("[CHAT-TTS-LIFECYCLE] chunks=", tts_requests.size(),
+		" no_mid_idle=", no_mid_idle,
+		" no_mid_think=", no_mid_think,
+		" speaking_until_drain=", speaking_latched_until_drain,
+		" final_idle_once=", final_idle_once,
+		" speak_count=", speak_count,
+		" ok=", ok)
 	orchestrator.stop()
 	holder.free()
 	await process_frame

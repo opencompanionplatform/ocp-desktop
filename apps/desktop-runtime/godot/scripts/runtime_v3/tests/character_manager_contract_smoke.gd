@@ -217,6 +217,16 @@ func _run() -> void:
 			ok = ok and bus.published.size() == 3
 			ok = ok and bus.published[2].topic == &"character.display_name_changed"
 
+	# Startup must not construct the package browser or probe mapped drives.
+	var lazy_panel := PanelContainer.new()
+	var lazy_picker = PickerControllerScript.new()
+	holder.add_child(lazy_panel)
+	holder.add_child(lazy_picker)
+	lazy_picker.services = services
+	lazy_picker.context = context
+	lazy_picker.event_bus = bus
+	lazy_picker.bind_picker(lazy_panel, list, null, preview_status)
+	ok = ok and not is_instance_valid(lazy_picker.package_browser_overlay)
 	# The lifecycle contract above is headless-safe. Native Window/FileDialog
 	# behavior below requires a real windowing backend; running it under
 	# --headless can keep Godot alive indefinitely on newer engine builds.
@@ -258,6 +268,7 @@ func _run() -> void:
 	owner_window.show()
 	var original_position := owner_window.position
 	var original_size := owner_window.size
+	ok = ok and not is_instance_valid(owner_controller.package_browser_overlay)
 	owner_controller.open_install_dialog()
 	ok = ok and is_instance_valid(owner_controller.package_browser_overlay)
 	ok = ok and owner_controller.package_browser_overlay.visible

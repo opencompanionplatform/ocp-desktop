@@ -215,8 +215,57 @@ func _initialize() -> void:
 	var fit_ok := not base_preview.is_empty() \
 		and int(base_preview.get("width", 0)) > 0 \
 		and int(base_preview.get("height", 0)) > 0 \
-		and absf(base_display_rect.size.y - 220.0) <= 2.5 \
-		and absf(base_display_rect.end.y - 246.0) <= 2.5
+		and base_display_rect.position.x >= 20.0 \
+		and base_display_rect.position.y >= 18.0 \
+		and base_display_rect.end.x <= 492.0 \
+		and base_display_rect.end.y <= 300.0
+
+	# Synthetic large Body Aura: fully opaque alpha extends above and below
+	# the standard 320px canvas, so a fixed camera would irreversibly clip it.
+	var oversized_aura := Image.create(320, 510, false, Image.FORMAT_RGBA8)
+	oversized_aura.fill(Color.WHITE)
+	var oversized_aura_layer: Array[Dictionary] = [{
+		"image": oversized_aura, "position": Vector2i(30, -140), "z": -10,
+	}]
+	var oversized_transform := adapter._fit_preview_display_transform(base_reference, oversized_aura_layer)
+	var oversized_scene: Rect2 = oversized_transform.get("frameBounds", Rect2())
+	var oversized_scale: float = float(oversized_transform.get("scale", 0.0))
+	var oversized_origin: Vector2 = oversized_transform.get("origin", Vector2.ZERO)
+	var oversized_projected := Rect2(
+		oversized_origin + oversized_scene.position * oversized_scale,
+		oversized_scene.size * oversized_scale
+	)
+	var oversized_fit_ok := oversized_scale < base_scale \
+		and oversized_projected.position.x >= 20.0 \
+		and oversized_projected.position.y >= 18.0 \
+		and oversized_projected.end.x <= 492.0 \
+		and oversized_projected.end.y <= 300.0
+
+	# An actual 512x320 canvas can contain only a narrow, tall FX scene.
+	# Cropping transparent padding must keep every opaque pixel, but produce a
+	# portrait aspect image so object-fit:contain uses available Preview height.
+	var padded_canvas := Image.create(512, 320, false, Image.FORMAT_RGBA8)
+	padded_canvas.fill(Color.TRANSPARENT)
+	padded_canvas.fill_rect(Rect2i(182, 38, 147, 249), Color(0.0, 1.0, 1.0, 1.0))
+	var content_transform := {
+		"frameBounds": Rect2(182, 38, 147, 249),
+		"origin": Vector2.ZERO,
+		"scale": 1.0,
+	}
+	var content_cropped: Image = adapter._crop_preview_content(padded_canvas, content_transform)
+	var visible_after_crop := content_cropped.get_used_rect()
+	var content_crop_ok := content_cropped.get_width() < 220 \
+		and content_cropped.get_height() < 300 \
+		and content_cropped.get_height() > content_cropped.get_width() \
+		and visible_after_crop.size == Vector2i(147, 249) \
+		and content_cropped.get_pixel(12, 12).a > 0.99
+	var fx_preview_png := Marshalls.base64_to_raw(str(base_preview.get("encoded", "")))
+	var fx_preview_image := Image.new()
+	var actual_crop_ok := fx_preview_image.load_png_from_buffer(fx_preview_png) == OK \
+		and fx_preview_image.get_width() < 512 \
+		and fx_preview_image.get_height() <= 320 \
+		and fx_preview_image.get_used_rect().size.x > 0 \
+		and fx_preview_image.get_used_rect().size.y > 0
 
 	adapter.effect_preview_mode = "bodyAura"
 	var composite: Dictionary = adapter._compose_effect_preview_frame(character_encoded)
@@ -352,7 +401,57 @@ func _initialize() -> void:
 		and int(procedural_aura.get("z", 0)) == -10 \
 		and int(procedural_rune.get("z", 0)) == -20 \
 		and int(procedural_burst.get("z", 0)) >= 0
+	# Repeated procedural previews must reuse bounded resized rasters without
+	# sharing a mutable image with the caller.
+	var cache_before := adapter.procedural_preview_resized_cache.size()
+	var cache_repeat := adapter._effect_preview_layer("bodyAura", runtime_character_rect, Vector2(384, 384), 1.0)
+	var repeat_image: Image = cache_repeat.get("image", null) as Image
+	if repeat_image != null:
+		repeat_image.fill(Color.RED)
+	var cache_after_mutation := adapter._effect_preview_layer("bodyAura", runtime_character_rect, Vector2(384, 384), 1.0)
+	var restored_image: Image = cache_after_mutation.get("image", null) as Image
+	var original_image: Image = procedural_aura.get("image", null) as Image
+	for i in range(90):
+		adapter.effect_preview_elapsed = float(i) * 0.13
+		adapter._effect_preview_layer("bodyAura", runtime_character_rect, Vector2(384, 384), 1.0)
+	var resized_cache_ok := cache_before > 0 \
+		and original_image != null and restored_image != null \
+		and restored_image.get_data() == original_image.get_data() \
+		and adapter.procedural_preview_resized_cache.size() <= adapter.PROCEDURAL_PREVIEW_RESIZED_CACHE_LIMIT
+	print("[ProceduralPreviewResizedCache] warm=%d bounded=%d ok=%s" % [
+		cache_before, adapter.procedural_preview_resized_cache.size(), resized_cache_ok
+	])
+	adapter.effect_preview_elapsed = 0.0
 	adapter.effect_preview_mode = "all"
+	var all_effects_preview: Dictionary = adapter._compose_preview_frame(character_encoded, 0)
+	# Verify the same detached compositor produces identical FX-on output
+	# after moving PNG decode/compositing/encoding to the worker.
+	var image_worker := AdapterScript.PreviewImageWorker.new()
+	var worker_parity := false
+	if image_worker.start():
+		var image_job: Dictionary = adapter._prepare_preview_composition(character_encoded, 0, true)
+		image_job["token"] = 1
+		image_job["generation"] = 1
+		image_job["animation"] = "idle"
+		image_job["frame_index"] = 0
+		image_job["mode"] = "all"
+		image_job["fallback_encoded"] = character_encoded
+		image_job["fallback_width"] = character.get_width()
+		image_job["fallback_height"] = character.get_height()
+		if image_worker.submit(image_job):
+			var deadline := Time.get_ticks_msec() + 3000
+			while Time.get_ticks_msec() < deadline:
+				var result: Dictionary = image_worker.take()
+				if not result.is_empty():
+					worker_parity = result.get("encoded") == all_effects_preview.get("encoded") and result.get("width") == all_effects_preview.get("width") and result.get("height") == all_effects_preview.get("height")
+					break
+				await process_frame
+		image_worker.stop()
+	print("[PreviewFXWorkerParity] exact=", worker_parity)
+	var all_effects_image := Image.new()
+	var all_effects_png: PackedByteArray = Marshalls.base64_to_raw(str(all_effects_preview.get("encoded", "")))
+	if all_effects_image.load_png_from_buffer(all_effects_png) == OK:
+		print("[FX-PREVIEW-BOUNDS] used=", all_effects_image.get_used_rect(), " image=", all_effects_image.get_size())
 	var disable_result := adapter._set_effect_pack_slot_enabled({"type": "effect-pack.slot-enabled", "slot": "bodyAura", "enabled": false})
 	var disabled_aura := adapter._effect_preview_layer("bodyAura", runtime_character_rect, Vector2(384, 384), 1.0)
 	adapter.effect_preview_mode = "bodyAura"
@@ -387,9 +486,12 @@ func _initialize() -> void:
 	var stopped: Dictionary = adapter._preview_effect_pack({"type": "effect-pack.preview", "mode": "off"})
 	var stop_ok := str(stopped.get("status", "")) == "succeeded" 		and adapter.effect_preview_mode.is_empty() 		and int(adapter.preview_state.get("frameWidth", 0)) > 0 		and int(adapter.preview_state.get("frameHeight", 0)) > 0
 
-	print("[DESKTOP-SHELL-EFFECT-PREVIEW] composite=%s fit=%s camera_invariant=%s camera_lock=%s legacy_bounds=%s offset=%s effect_scale=%s runtime_geometry=%s runtime_character_geometry=%s live_node=%s procedural=%s toggle=%s colorize=%s active=%s tune=%s invalid_tune=%s stop=%s" % [
+	print("[DESKTOP-SHELL-EFFECT-PREVIEW] composite=%s fit=%s oversized_fx_fit=%s crop=%s actual_crop=%s camera_invariant=%s camera_lock=%s legacy_bounds=%s offset=%s effect_scale=%s runtime_geometry=%s runtime_character_geometry=%s live_node=%s procedural=%s toggle=%s colorize=%s active=%s tune=%s invalid_tune=%s stop=%s" % [
 		str(composite_ok).to_lower(),
 		str(fit_ok).to_lower(),
+		str(oversized_fit_ok).to_lower(),
+		str(content_crop_ok).to_lower(),
+		str(actual_crop_ok).to_lower(),
 		str(camera_invariant_ok).to_lower(),
 		str(camera_lock_ok).to_lower(),
 		str(legacy_bounds_ok).to_lower(),
@@ -408,4 +510,4 @@ func _initialize() -> void:
 	])
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(aura_path))
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(package_root))
-	quit(0 if composite_ok and fit_ok and camera_invariant_ok and camera_lock_ok and legacy_bounds_ok and offset_ok and effect_scale_ok and runtime_geometry_ok and runtime_character_geometry_ok and live_node_ok and procedural_ok and toggle_ok and colorize_ok and active_ok and tune_ok and invalid_tune_ok and stop_ok else 1)
+	quit(0 if composite_ok and fit_ok and oversized_fit_ok and content_crop_ok and actual_crop_ok and camera_invariant_ok and camera_lock_ok and legacy_bounds_ok and offset_ok and effect_scale_ok and runtime_geometry_ok and runtime_character_geometry_ok and live_node_ok and procedural_ok and resized_cache_ok and toggle_ok and colorize_ok and active_ok and tune_ok and invalid_tune_ok and stop_ok and worker_parity else 1)

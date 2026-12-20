@@ -1,0 +1,11 @@
+[package]
+name = "ocp-skill-provenance"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "OCP Phase 6 provenance and conservative license-policy model for imported Agent Skills and plugins."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"

@@ -712,12 +712,58 @@ fn autonomous_hang_routes_to_connected_corner_then_climbs_down() {
     loop_owner.shutdown().expect("shutdown");
 }
 
+fn landing_event(presentation: &std::sync::mpsc::Receiver<Envelope>) -> Envelope {
+    // Bound the wait by elapsed time so queued motion cannot hide a landing.
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .expect("grounded presentation deadline");
+        let event = presentation
+            .recv_timeout(remaining)
+            .expect("grounded presentation after detach");
+        if event.data["grounded"] == true {
+            return event;
+        }
+    }
+}
+
+#[test]
+fn landing_correction_survives_presentation_backlog() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for kind in std::iter::repeat_n("motion", 250).chain(["correction"]) {
+        tx.send(
+            Envelope::new(
+                COMPANION_PRESENTATION_STATE,
+                "test",
+                json!({"updateKind":kind, "grounded":kind == "correction"}),
+            )
+            .expect("presentation"),
+        )
+        .expect("send");
+    }
+    assert_eq!(landing_event(&rx).data["updateKind"], "correction");
+}
+
 #[test]
 fn autonomous_hang_traverses_current_monitor_top_then_detach_resumes_gravity() {
+    assert_monitor_drop(1_000.0, "continuous");
+}
+
+#[test]
+fn autonomous_drop_outside_floor_span_corrects_intervening_taskbar_landing() {
+    // No desktop floor directly below the hanging body. The taskbar catches
+    // it first and the kernel must correct it onto the owning monitor floor.
+    assert_monitor_drop(500.0, "correction");
+}
+
+fn assert_monitor_drop(floor_end: f32, expected_update: &str) {
     let bus = InProcessBus::new();
-    let presentation = bus.subscribe(COMPANION_PRESENTATION_STATE);
     let monitor_owner = WorldEntityId::new();
-    let floor = owned(floor_surface(), monitor_owner);
+    let floor = owned(
+        horizontal_surface(0.0, floor_end, 700.0, "test-floor"),
+        monitor_owner,
+    );
     let floor_id = floor.id;
     let mut window_top =
         horizontal_surface_with_kind(100.0, 900.0, 0.0, "window-top", SurfaceKind::WindowTop);
@@ -756,7 +802,8 @@ fn autonomous_hang_traverses_current_monitor_top_then_detach_resumes_gravity() {
     )
     .expect("physics loop");
     let handle = loop_owner.handle();
-    let bindings = CompanionPhysicsBindings::new(bus, CompanionPhysicsBodyConfig::default());
+    let bindings =
+        CompanionPhysicsBindings::new(bus.clone(), CompanionPhysicsBodyConfig::default());
     let _bridge = bindings.start_motion_bridge(handle.clone());
     let binding = bindings.bind("aiko", None, &handle).expect("bind");
     let mut hanging = handle.body(binding.body_id).expect("body");
@@ -810,6 +857,7 @@ fn autonomous_hang_traverses_current_monitor_top_then_detach_resumes_gravity() {
     );
     assert!(right.velocity.x > 0.0);
 
+    let presentation = bus.subscribe(COMPANION_PRESENTATION_STATE);
     bindings
         .enqueue_autonomous_surface_action("aiko", CompanionMovementCommand::Detach, &handle)
         .expect("detach");
@@ -843,12 +891,13 @@ fn autonomous_hang_traverses_current_monitor_top_then_detach_resumes_gravity() {
         Some(floor_id),
         "autonomous fall skips application surfaces and returns to current floor"
     );
-    let corrected = (0..200)
-        .filter_map(|_| presentation.recv_timeout(Duration::from_millis(20)).ok())
-        .find(|event| event.data["updateKind"] == "correction")
-        .expect("authoritative landing correction");
-    assert_eq!(corrected.data["movementState"], "stationary");
-    assert_eq!(corrected.data["surfaceKind"], "desktop_floor");
+    assert!(landed.position.x <= floor_end);
+    let event = landing_event(&presentation);
+    assert_eq!(event.data["bodyId"], json!(binding.body_id));
+    assert_eq!(event.data["updateKind"], expected_update);
+    assert_eq!(event.data["movementState"], "stationary");
+    assert_eq!(event.data["surfaceKind"], "desktop_floor");
+    assert_eq!(event.data["desktopFeet"]["y"], 700.0);
 
     loop_owner.shutdown().expect("shutdown");
 }

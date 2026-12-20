@@ -1,0 +1,16 @@
+[package]
+name = "ocp-trigger-registry"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OCP Sprint 0.5 metadata-only event-to-Skill trigger registry."
+
+[dependencies]
+ocp-shared-types = { path = "../shared-types" }
+serde.workspace = true
+
+[dev-dependencies]
+ocp-event-bus = { path = "../event-bus" }
+ocp-watcher-api = { path = "../watcher-api" }
+serde_json.workspace = true

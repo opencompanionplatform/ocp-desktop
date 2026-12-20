@@ -32,7 +32,13 @@ var ground_rune_signature := ""
 var ground_rune_config: Dictionary = {}
 var level_up_burst: Node2D
 var resource_pressure := "normal"
+var equipped_effect_progression_key: Array = []
+var effect_reduce_motion := false
 var presentation_suppressed := false
+var restore_generation := 0
+var restore_pending := false
+var effect_stopped := false
+var restore_verification_thread: Thread = null
 var ground_effects_layer: Node2D
 var back_body_effects_layer: Node2D
 var front_effects_layer: Node2D
@@ -84,6 +90,7 @@ func _effect_parent(slot_name: String) -> Node:
 
 
 func start() -> void:
+	effect_stopped = false
 	event_bus.subscribe(&"effect.requested", Callable(self, "_on_effect_requested"))
 	event_bus.subscribe(&"character.loaded", Callable(self, "_on_character_loaded"))
 	event_bus.subscribe(&"cloud.progression.updated", Callable(self, "_on_progression_updated"))
@@ -101,6 +108,10 @@ func start() -> void:
 
 
 func stop() -> void:
+	effect_stopped = true
+	restore_generation += 1
+	restore_pending = false
+	_join_restore_verification()
 	event_bus.unsubscribe(&"effect.requested", Callable(self, "_on_effect_requested"))
 	event_bus.unsubscribe(&"character.loaded", Callable(self, "_on_character_loaded"))
 	event_bus.unsubscribe(&"cloud.progression.updated", Callable(self, "_on_progression_updated"))
@@ -118,6 +129,9 @@ func stop() -> void:
 
 
 func _on_character_loaded(_payload: Dictionary = {}) -> void:
+	restore_generation += 1
+	restore_pending = false
+	equipped_effect_progression_key.clear()
 	_clear_all_effects()
 	_clear_runtime_portal()
 	_clear_relationship_aura()
@@ -157,15 +171,24 @@ func _process(delta: float) -> void:
 			if _aura_motion_allowed():
 				ground_rune_time += delta
 				var rune_speed := maxf(0.1, float(ground_rune_config.get("speedPermille", 500)) / 1000.0)
-				ground_rune.rotation = ground_rune_time * 0.22 * rune_speed
+				# A ground-plane rune must stay horizontally aligned with the
+				# desktop floor. Rotating the flattened ellipse Node2D itself
+				# makes the whole floor plane visibly tilt in screen space.
+				# Animate the spokes/glyphs around the ellipse instead.
+				ground_rune.rotation = 0.0
+				_update_procedural_ground_rune_phase(ground_rune, -ground_rune_time * 0.22 * rune_speed)
 				var rune_pulse := 1.0 + sin(ground_rune_time * 1.8 * rune_speed) * 0.025
 				ground_rune.scale = Vector2(rune_pulse, rune_pulse)
 			else:
 				ground_rune.rotation = 0.0
+				_update_procedural_ground_rune_phase(ground_rune, 0.0)
 				ground_rune.scale = Vector2.ONE
 
 
 func _on_progression_updated(_payload: Dictionary = {}) -> void:
+	var key := _equipped_progression_key()
+	if not key.is_empty() and key == equipped_effect_progression_key:
+		return
 	_refresh_equipped_effects()
 
 
@@ -193,22 +216,35 @@ func _on_presentation_suppressed_changed(payload: Dictionary) -> void:
 	if presentation_suppressed == suppressed:
 		return
 	presentation_suppressed = suppressed
+	restore_generation += 1
+	restore_pending = false
 	if suppressed:
-		# Focused shell surfaces hide the native companion. Release sprite-sheet
-		# GPU textures while hidden instead of keeping large atlases resident
-		# beside Chromium preview resources.
-		_clear_relationship_aura()
-		_clear_ground_rune()
+		# Procedural nodes have no sheet atlas. Keep only these lightweight
+		# nodes hidden; heavyweight sprite effects retain the old release policy.
+		if is_instance_valid(relationship_aura) and not relationship_aura is AnimatedSprite2D and str(relationship_aura_config.get("renderer", "")) == "procedural-rings-v1":
+			relationship_aura.hide()
+		else:
+			_clear_relationship_aura()
+		if is_instance_valid(ground_rune) and not ground_rune is AnimatedSprite2D and str(ground_rune_config.get("renderer", "")) == "procedural-rings-v1":
+			ground_rune.hide()
+		else:
+			_clear_ground_rune()
 		_clear_level_up_burst()
 		print("[EffectPack] presentation-suppressed=true heavy-textures-released")
 		return
 	print("[EffectPack] presentation-suppressed=false restoring-equipped-effects")
-	call_deferred("_refresh_equipped_effects")
+	restore_pending = true
+	_restore_equipped_effects_staged(restore_generation)
 
 
 func _on_resource_monitor_updated(payload: Dictionary) -> void:
 	var pressure := str(payload.get("pressure", "normal"))
-	resource_pressure = pressure if pressure in ["normal", "high"] else "normal"
+	var next_pressure := pressure if pressure in ["normal", "high"] else "normal"
+	var next_reduce_motion := bool(context.settings.get("reduce_motion", false)) if is_instance_valid(context) else false
+	if next_pressure == resource_pressure and next_reduce_motion == effect_reduce_motion:
+		return
+	resource_pressure = next_pressure
+	effect_reduce_motion = next_reduce_motion
 	_refresh_equipped_effects()
 
 
@@ -230,27 +266,128 @@ func _on_progression_celebration_shown(_payload: Dictionary = {}) -> void:
 	_play_equipped_level_up_burst()
 
 
-func _refresh_equipped_effects() -> void:
-	if presentation_suppressed:
+func _equipped_progression_key() -> Array:
+	var service := _effect_pack_service()
+	if not is_instance_valid(service) or not service.has_method("projection_progression_key") or not is_instance_valid(context):
+		return []
+	var character_id := str(context.character.get("id", ""))
+	var key: Variant = service.call("projection_progression_key", character_id)
+	return [service.get_instance_id(), character_id, key] if key is Array and key.size() == 2 else []
+
+
+func _restore_is_current(generation: int) -> bool:
+	return not effect_stopped and not presentation_suppressed and generation == restore_generation and is_instance_valid(host) and is_instance_valid(sprite) and is_instance_valid(context)
+
+
+func _resolve_equipped_batch() -> Variant:
+	var service := _effect_pack_service()
+	if is_instance_valid(service) and service.has_method("resolve_equipped_slots"):
+		return service.call("resolve_equipped_slots", ["bodyAura", "groundRune"])
+	return null
+
+
+func _join_restore_verification() -> void:
+	if restore_verification_thread != null:
+		restore_verification_thread.wait_to_finish()
+		restore_verification_thread = null
+
+
+func _restore_equipped_effects_staged(generation: int) -> void:
+	# Let the native host restore and the preview close finish first.
+	await get_tree().process_frame
+	if not _restore_is_current(generation):
 		return
-	_refresh_relationship_aura()
-	_refresh_ground_rune()
+	var started := Time.get_ticks_usec()
+	var batch: Variant = null
+	var worker_ms := 0.0
+	var service := _effect_pack_service()
+	if is_instance_valid(service) and service.has_method("capture_equipped_state") and service.has_method("resolve_equipped_slots_from_verified"):
+		# A previous canceled generation can finish independently. Never join
+		# an in-flight verification on the frame path.
+		while restore_verification_thread != null:
+			await get_tree().process_frame
+			if not _restore_is_current(generation):
+				return
+		var state: Dictionary = service.call("capture_equipped_state")
+		var names := ["bodyAura", "groundRune"]
+		var thread := Thread.new()
+		var worker_started := Time.get_ticks_usec()
+		var worker_script: Script = service.get_script()
+		if thread.start(Callable(worker_script, "prepare_equipped_packages").bind(state.duplicate(true), names), Thread.PRIORITY_LOW) == OK:
+			restore_verification_thread = thread
+			while restore_verification_thread == thread and thread.is_alive():
+				await get_tree().process_frame
+			if restore_verification_thread != thread:
+				return
+			var prepared: Variant = thread.wait_to_finish()
+			restore_verification_thread = null
+			worker_ms = (Time.get_ticks_usec() - worker_started) / 1000.0
+			if not _restore_is_current(generation) or not is_instance_valid(service) or service != _effect_pack_service():
+				return
+			var verified := {}
+			if prepared is Dictionary:
+				for key in prepared:
+					await get_tree().process_frame
+					if not _restore_is_current(generation) or not is_instance_valid(service) or service != _effect_pack_service():
+						return
+					var verify_started := Time.get_ticks_usec()
+					verified[key] = service.call("verify_package_candidate", prepared[key])
+					if OS.get_environment("OCP_QA_BRIDGE_TRACE") == "1":
+						print("[EffectTrustOwnerQA] timestamp_ms=%d source=restore verify_ms=%.3f" % [Time.get_ticks_msec(), (Time.get_ticks_usec()-verify_started)/1000.0])
+			started = Time.get_ticks_usec()
+			batch = service.call("resolve_equipped_slots_from_verified", names, state, verified)
+		else:
+			# Fail closed rather than apply unverified effects.
+			batch = {}
+	else:
+		batch = _resolve_equipped_batch()
+	var resolve_ms := (Time.get_ticks_usec() - started) / 1000.0
+	await get_tree().process_frame
+	if not _restore_is_current(generation):
+		return
+	started = Time.get_ticks_usec()
+	_refresh_relationship_aura(batch)
+	var aura_ms := (Time.get_ticks_usec() - started) / 1000.0
+	await get_tree().process_frame
+	if not _restore_is_current(generation):
+		return
+	started = Time.get_ticks_usec()
+	_refresh_ground_rune(batch)
+	var rune_ms := (Time.get_ticks_usec() - started) / 1000.0
+	equipped_effect_progression_key = _equipped_progression_key()
+	effect_reduce_motion = bool(context.settings.get("reduce_motion", false))
+	restore_pending = false
+	if OS.get_environment("OCP_QA_BRIDGE_TRACE") == "1":
+		print("[EffectRestoreQA] timestamp_ms=%d verify_worker_ms=%.3f resolve_ms=%.3f aura_ms=%.3f rune_ms=%.3f" % [Time.get_ticks_msec(), worker_ms, resolve_ms, aura_ms, rune_ms])
 
 
-func _refresh_relationship_aura() -> void:
+func _refresh_equipped_effects() -> void:
+	if effect_stopped or presentation_suppressed or not is_instance_valid(host) or not is_instance_valid(sprite) or not is_instance_valid(context):
+		return
+	# A newer explicit mutation must supersede a staged restore immediately.
+	restore_generation += 1
+	restore_pending = false
+	var batch: Variant = _resolve_equipped_batch()
+	_refresh_relationship_aura(batch)
+	_refresh_ground_rune(batch)
+	equipped_effect_progression_key = _equipped_progression_key()
+	effect_reduce_motion = bool(context.settings.get("reduce_motion", false))
+
+
+func _refresh_relationship_aura(batch: Variant = null) -> void:
 	if not is_instance_valid(host) or not is_instance_valid(sprite) or not is_instance_valid(context):
 		return
-	if not bool(context.settings.get("progression_aura_enabled", false)):
-		_clear_relationship_aura()
-		return
-
+	# Effect Pack slot state is the single authority for desktop Aura visibility.
+	# The legacy progression_aura_enabled preference is migrated into
+	# effectSlotEnabled.bodyAura by EffectPackService and must not gate rendering
+	# a second time or the Character Effects checkbox can show ON while Aura stays OFF.
 	var rank := _current_relationship_rank()
 	if rank.is_empty():
 		rank = "stranger"
 	var config := {}
 	var effect_pack_service := _effect_pack_service()
 	if is_instance_valid(effect_pack_service):
-		var resolved_value: Variant = effect_pack_service.resolve_slot("bodyAura")
+		var resolved_value: Variant = batch.get("bodyAura", {}) if batch is Dictionary else effect_pack_service.resolve_slot("bodyAura")
 		# An installed Effect Pack service is authoritative. An empty resolution
 		# means the slot is disabled/unequipped; do not resurrect the legacy aura
 		# fallback or the Character Manager checkbox can never turn Aura off.
@@ -293,13 +430,13 @@ func _refresh_relationship_aura() -> void:
 			relationship_aura.modulate.a = _aura_alpha_for_rank(rank)
 
 
-func _refresh_ground_rune() -> void:
+func _refresh_ground_rune(batch: Variant = null) -> void:
 	if not is_instance_valid(host) or not is_instance_valid(sprite):
 		return
 	var resolved := {}
 	var effect_pack_service := _effect_pack_service()
 	if is_instance_valid(effect_pack_service):
-		var value: Variant = effect_pack_service.resolve_slot("groundRune")
+		var value: Variant = batch.get("groundRune", {}) if batch is Dictionary else effect_pack_service.resolve_slot("groundRune")
 		if value is Dictionary:
 			resolved = value as Dictionary
 	if resolved.is_empty():
@@ -451,6 +588,7 @@ func _build_ground_rune(config: Dictionary) -> void:
 		var inner := Vector2(cos(angle) * 76.0, sin(angle) * 12.5)
 		var outer := Vector2(cos(angle) * 116.0, sin(angle) * 21.0)
 		var spoke := Line2D.new()
+		spoke.name = "RuneSpoke%02d" % index
 		spoke.width = 1.2
 		spoke.default_color = Color(color.lightened(0.22), 0.48 * intensity)
 		spoke.antialiased = true
@@ -458,6 +596,7 @@ func _build_ground_rune(config: Dictionary) -> void:
 		root.add_child(spoke)
 
 		var glyph := _rune_diamond(Color(color.lightened(0.36), 0.78 * intensity))
+		glyph.name = "RuneGlyph%02d" % index
 		glyph.position = Vector2(cos(angle) * 95.0, sin(angle) * 16.0)
 		glyph.scale = Vector2(0.70, 0.28)
 		root.add_child(glyph)
@@ -468,6 +607,21 @@ func _build_ground_rune(config: Dictionary) -> void:
 	ground_rune_time = 0.0
 	ground_rune_config = config.duplicate(true)
 	ground_rune_signature = JSON.stringify(config)
+
+
+func _update_procedural_ground_rune_phase(root: Node2D, phase: float) -> void:
+	if not is_instance_valid(root):
+		return
+	for index in range(12):
+		var angle := TAU * float(index) / 12.0 + phase
+		var inner := Vector2(cos(angle) * 76.0, sin(angle) * 12.5)
+		var outer := Vector2(cos(angle) * 116.0, sin(angle) * 21.0)
+		var spoke := root.get_node_or_null("RuneSpoke%02d" % index) as Line2D
+		if is_instance_valid(spoke):
+			spoke.points = PackedVector2Array([inner, outer])
+		var glyph := root.get_node_or_null("RuneGlyph%02d" % index) as Line2D
+		if is_instance_valid(glyph):
+			glyph.position = Vector2(cos(angle) * 95.0, sin(angle) * 16.0)
 
 
 func _ground_rune_position() -> Vector2:
@@ -679,6 +833,11 @@ func _build_effect_pack_sprite(slot_name: String, config: Dictionary) -> Animate
 		Vector2(runtime_content_authored.size.x * content_scale_x, runtime_content_authored.size.y * content_scale_y)
 	)
 	var texture := ImageTexture.create_from_image(image)
+	# Keep exactly the normalized CPU atlas used for this immutable texture.
+	# Texture lifetime owns the reference; no extra global cache or file reload.
+	# The existing per-atlas byte ceiling also bounds retained CPU memory.
+	if image.get_data_size() <= EFFECT_RUNTIME_ATLAS_BYTE_CAP:
+		texture.set_meta(&"ocp_preview_cpu_atlas", image)
 	var frames := SpriteFrames.new()
 	frames.remove_animation(&"default")
 	frames.add_animation(&"effect")
@@ -1056,13 +1215,35 @@ func capture_live_effect_preview_layer(slot_name: String, expected_character_id:
 	var texture := effect_sprite.sprite_frames.get_frame_texture(animation, frame_index)
 	if texture == null:
 		return {}
-	var image := texture.get_image()
+	var qa_capture := OS.get_environment("OCP_QA_BRIDGE_TRACE") == "1"
+	var capture_started := Time.get_ticks_usec() if qa_capture else 0
+	var image: Image = null
+	var capture_source := "gpu-readback"
+	# A runtime-owned AtlasTexture references the exact CPU source uploaded
+	# at sprite construction. Its region already encodes the chosen frame
+	# and startFrame offset, including normalized crop and downscale.
+	if texture is AtlasTexture:
+		var atlas_frame := texture as AtlasTexture
+		var atlas := atlas_frame.atlas
+		if atlas != null and atlas.has_meta(&"ocp_preview_cpu_atlas") and atlas_frame.margin == Rect2():
+			var cpu: Image = atlas.get_meta(&"ocp_preview_cpu_atlas") as Image
+			var region := Rect2i(atlas_frame.region)
+			if cpu != null and not cpu.is_empty() and region.size.x > 0 and region.size.y > 0 and Rect2i(Vector2i.ZERO, cpu.get_size()).encloses(region):
+				image = cpu.get_region(region)
+				capture_source = "cpu-atlas"
+	# Foreign textures (or a malformed/out-of-budget atlas) retain the old
+	# compatibility path, explicitly observable in QA logs.
+	if image == null:
+		image = texture.get_image()
 	if image == null or image.is_empty():
 		return {}
 	image.convert(Image.FORMAT_RGBA8)
+	if qa_capture:
+		print("[PreviewCaptureQA] timestamp_ms=%d slot=%s source=%s frame=%d capture_ms=%.3f" % [Time.get_ticks_msec(), slot_name, capture_source, frame_index, (Time.get_ticks_usec()-capture_started)/1000.0])
 	return {
 		"characterId": active_character_id,
 		"slot": slot_name,
+		"captureSource": capture_source,
 		"image": image,
 		"frameSize": texture.get_size(),
 		"position": effect_sprite.position,

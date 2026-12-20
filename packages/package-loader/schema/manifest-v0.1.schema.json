@@ -8,7 +8,7 @@
   "properties": {
     "manifestVersion": { "const": "0.1" },
     "id": { "type": "string", "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)*$", "maxLength": 128 },
-    "type": { "enum": ["character", "plugin", "voice", "effect-pack"] },
+    "type": { "enum": ["character", "plugin", "voice", "effect-pack", "skill"] },
     "version": { "type": "string", "pattern": "^(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)){2}(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$" },
     "publisher": {
       "type": "object", "additionalProperties": false, "required": ["id", "keyId"],

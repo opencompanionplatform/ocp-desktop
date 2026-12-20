@@ -361,6 +361,22 @@ impl ActivityContextEngine {
             return None; // structurally unreachable (see can_transition_to's doc)
         }
 
+        // A lower-confidence signal must not interrupt a stronger candidate
+        // that is already dwelling. The kernel sampler publishes foreground
+        // and mouse telemetry in the same tick; when the user has not moved
+        // the mouse, the `Away` interpreter would otherwise replace a
+        // high-confidence `Meeting`/`Coding` candidate on every tick and
+        // prevent any state from ever satisfying its dwell threshold.
+        if let Some(pending) = &self.pending {
+            if pending.state != winner_state && winner_confidence < pending.confidence {
+                self.audit.push(format!(
+                    "PENDING {} retained over {}: confidence {:.2} > {:.2}",
+                    pending.state, winner_id, pending.confidence, winner_confidence
+                ));
+                return None;
+            }
+        }
+
         // Update (or start) the pending candidate for this state. This is
         // deliberately a single unified step, not two -- a *newly created*
         // pending candidate must still be checked against its own dwell

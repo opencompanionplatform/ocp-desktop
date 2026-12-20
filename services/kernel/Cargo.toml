@@ -8,7 +8,44 @@ description = "OCP Native Core Service — I2 walking-skeleton binary: binds the
 # kernel the default so `cargo run -p ocp-kernel` is unambiguous.
 default-run = "ocp-kernel"
 
+[features]
+# S7 opt-in contract only; does not enable IPC, agents, or production execution.
+agent-delegation-experimental = ["dep:ocp-agent-delegation", "agent-task-preview", "ocp-ipc/agent-delegation-experimental", "ocp-agent-task-store/delegation-experimental"]
+# S1.1C: opt-in kernel library validation only; deliberately no live startup/IPC route.
+agent-task-experimental = ["dep:ocp-agent-runtime", "dep:ocp-agent-task-store", "ocp-ipc/agent-peer-async", "dep:ureq", "dep:zeroize"]
+# S1.1M opt-in private listener + fixed Cloud /v1/me proof; Task execution remains disabled.
+agent-host-bootstrap = ["ocp-ipc/agent-peer-async", "dep:tokio", "dep:ureq", "dep:zeroize", "dep:ocp-agent-runtime", "dep:ocp-agent-task-store", "dep:ocp-meeting-notes", "dep:ocp-skill-registry"]
+# Explicit preview-only typed Agent Task private IPC: never part of local65 build.
+agent-task-preview = ["agent-host-bootstrap", "ocp-ipc/agent-task-preview", "ocp-ipc/agent-native-approval", "dep:ocp-agent-model-provider", "dep:ocp-agent-action-review"]
+# Sprint 4 internal background host: explicit activation, no startup/public IPC route.
+agent-scheduler-experimental = ["agent-host-bootstrap", "dep:ocp-agent-scheduler", "ocp-agent-task-store/scheduler-experimental", "ocp-ipc/agent-scheduler-experimental"]
+# Gate 7 production MCP host integration. Explicit opt-in keeps MCP/process
+# transport code outside the baseline Kernel dependency/startup graph.
+skill-mcp-host = ["dep:ocp-skill-host-executor"]
+# Sprint 5 source-only Agent Pack -> leased Task dispatcher preview.
+# No live IPC, Store entitlement, user consent, or writer activation.
+agent-pack-preview = ["agent-host-bootstrap", "dep:ocp-agent-pack", "dep:ocp-skill-broker", "dep:ocp-skill-capability"]
+# Sprint 3 opt-in proactive host. Compiling the feature does not enable user
+# suggestions; the runtime policy remains fail-closed until explicit consent.
+proactive-companion-v1 = ["dep:ocp-proactive-engine", "dep:ocp-trigger-registry", "dep:ocp-windows-notification-context"]
+
 [dependencies]
+ocp-agent-delegation = { path = "../../packages/agent-delegation", optional = true }
+tokio = { version = "1.53", features = ["rt", "time", "net", "io-util", "macros"], optional = true }
+# Only loaded by explicit Agent experimental features; no baseline idle HTTP client.
+ureq = { version = "3", default-features = false, features = ["native-tls"], optional = true }
+zeroize = { version = "1.9", optional = true }
+ocp-agent-runtime = { path = "../../packages/agent-runtime", optional = true }
+ocp-agent-task-store = { path = "../../packages/agent-task-store", optional = true }
+ocp-agent-scheduler = { path = "../../packages/agent-scheduler", optional = true }
+ocp-meeting-notes = { path = "../../packages/meeting-notes", optional = true }
+ocp-agent-model-provider = { path = "../../packages/agent-model-provider", optional = true }
+ocp-agent-action-review = { path = "../../packages/agent-action-review", optional = true }
+sha2 = "0.10"
+ocp-skill-registry = { path = "../../packages/skill-registry", optional = true }
+ocp-agent-pack = { path = "../../packages/agent-pack", optional = true }
+ocp-skill-broker = { path = "../../packages/skill-broker", optional = true }
+ocp-skill-capability = { path = "../../packages/skill-capability", optional = true }
 ocp-shared-types = { path = "../../packages/shared-types" }
 ocp-ipc = { path = "../../packages/ipc" }
 ocp-behavior-api = { path = "../../packages/behavior-api" }
@@ -27,6 +64,14 @@ ocp-audio-store = { path = "../../packages/audio-store" }
 ocp-voice = { path = "../../packages/voice" }
 ocp-event-bus = { path = "../../packages/event-bus" }
 ocp-memory = { path = "../../packages/memory" }
+# Phase 6.14: production Character/Chat -> Skill composition. This dependency is
+# metadata/orchestration only; heavy WASM/MCP/network execution remains in lazy
+# external workers/brokers and does not enter the Kernel startup graph.
+ocp-skill-runtime = { path = "../../packages/skill-runtime" }
+ocp-skill-host-executor = { path = "../../packages/skill-host-executor", optional = true }
+ocp-proactive-engine = { path = "../../packages/proactive-engine", optional = true }
+ocp-windows-notification-context = { path = "../../packages/windows-notification-context", optional = true }
+ocp-trigger-registry = { path = "../../packages/trigger-registry", optional = true }
 # Phase 6.5.3H: Kernel-owned Desktop Physics host and event publisher.
 ocp-desktop-physics = { path = "../../packages/desktop-physics" }
 # Phase 6.5.2C: Kernel-owned Desktop World lifecycle.
@@ -42,15 +87,22 @@ base64 = "0.22"
 # Keep only OS-native sensor bindings in target-specific dependency sections.
 ocp-package-loader = { path = "../../packages/package-loader" }
 ocp-character-package = { path = "../../packages/character-package" }
-zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
-ed25519-dalek = "2"
+zip = { version = "9.0.0", default-features = false, features = ["deflate"] }
+ed25519-dalek = "3.0.0"
 uuid.workspace = true
 chrono.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 ocp-desktop-sensors-windows = { path = "../../packages/desktop-sensors-windows" }
+# S7 encrypted local chat history must be linked in release binaries, not just tests.
+rusqlite = { version = "0.42", features = ["bundled-sqlcipher-vendored-openssl"] }
+keyring = { version = "4", features = ["v1"] }
 
 [dev-dependencies]
+# Owned encrypted Scheduler fixtures use the release SQLCipher dependency.
+# Tests use the explicit Agent experimental features when invoking the HTTPS verifier.
+sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+tokio = { version = "1.53", features = ["rt", "rt-multi-thread", "time", "macros", "io-util"] }
 # The kernel voice-wiring test uses a real temp dir as the shared audio dir and
 # the deterministic reference synthesizer (no real OS voice in unit tests).
 tempfile = "3"

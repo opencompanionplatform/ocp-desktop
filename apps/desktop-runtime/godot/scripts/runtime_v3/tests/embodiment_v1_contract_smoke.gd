@@ -78,6 +78,15 @@ func _run() -> void:
 	var soul_scaling_ok := controller.arousal < high_energy_arousal \
 		and controller.ambient_interval_scale > 0.9
 
+	var before_position_revision := controller.revision
+	for i in range(240):
+		context.update_character({"desktop_position": Vector2(i, 200)})
+		bus.publish(&"character.presentation_state", {"companionId": "default", "movementState": "stationary", "surfaceKind": "desktop_floor"})
+	var position_quiet := controller.revision == before_position_revision
+	context.update_character({"soul_profile": {"traits": {"energy": 0.9}}})
+	var soul_change := controller.revision == before_position_revision + 1 and controller.arousal > 0.5
+	print("[EmbodimentMovementReuse] position_samples=240 no_duplicate_revision=", position_quiet, " soul_update=", soul_change)
+
 	var embodiment_events := events.filter(func(entry: Dictionary) -> bool:
 		return entry.get("topic") == &"embodiment.state_changed")
 	var revisions_ok := embodiment_events.size() >= 8
@@ -103,6 +112,7 @@ func _run() -> void:
 		and emotion_ok \
 		and reaction_settled \
 		and soul_scaling_ok \
+		and position_quiet and soul_change \
 		and revisions_ok \
 		and no_duplicate_animation_authority
 	print("[EMBODIMENT-V1] initial=", initial_ok,

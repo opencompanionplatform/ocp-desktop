@@ -6,6 +6,16 @@ const BASE_DIR := "user://packages/effects"
 
 func list_installed() -> Array:
 	var results: Array = []
+	for candidate in list_prepared_candidates():
+		var verified := verify_prepared_candidate(candidate)
+		if not verified.is_empty():
+			results.append(verified)
+	return results
+
+
+# CPU/disk discovery only. A prepared candidate is NOT a trust decision.
+func list_prepared_candidates() -> Array:
+	var results: Array = []
 	var root := DirAccess.open(BASE_DIR)
 	if root == null:
 		return results
@@ -19,7 +29,7 @@ func list_installed() -> Array:
 				var version := versions.get_next()
 				while not version.is_empty():
 					if versions.current_is_dir() and not version.begins_with("."):
-						var item := find_exact(package_id, version)
+						var item := prepare_candidate(package_id, version)
 						if not item.is_empty():
 							results.append(item)
 					version = versions.get_next()
@@ -33,6 +43,10 @@ func list_installed() -> Array:
 
 
 func find_exact(package_id: String, version: String) -> Dictionary:
+	return verify_prepared_candidate(prepare_candidate(package_id, version))
+
+
+func prepare_candidate(package_id: String, version: String) -> Dictionary:
 	if not _safe_segment(package_id) or not _safe_segment(version):
 		return {}
 	var path := BASE_DIR.path_join(package_id).path_join(version)
@@ -44,24 +58,39 @@ func find_exact(package_id: String, version: String) -> Dictionary:
 	var entry_path := str(manifest.get("entry", ""))
 	if entry_path.is_empty() or not FileAccess.file_exists(path.path_join(entry_path)):
 		return {}
+	var entry := _read_json(path.path_join(entry_path))
+	if entry.is_empty():
+		return {}
+	return {"packageId": package_id, "version": version, "path": path, "manifest": manifest, "entry": entry}
+
+
+# Call on the owner thread. Always invoke the canonical native classifier;
+# managed metadata comes from verified archive bytes, not untrusted JSON.
+func verify_prepared_candidate(candidate: Dictionary) -> Dictionary:
+	if candidate.is_empty():
+		return {}
+	var package_id := str(candidate.get("packageId", ""))
+	var version := str(candidate.get("version", ""))
+	if not _safe_segment(package_id) or not _safe_segment(version):
+		return {}
+	var path := BASE_DIR.path_join(package_id).path_join(version)
+	if str(candidate.get("path", "")) != path:
+		return {}
 	var verification := _verify_managed(path)
 	if not bool(verification.get("ok", false)):
 		return {}
+	var result := candidate.duplicate(true)
 	if bool(verification.get("managed", false)):
 		var trusted_manifest: Variant = JSON.parse_string(str(verification.get("manifest_json", "")))
-		if trusted_manifest is Dictionary:
-			manifest = trusted_manifest
-	var entry := _read_json(path.path_join(str(manifest.get("entry", entry_path))))
-	if entry.is_empty():
-		return {}
-	return {
-		"packageId": package_id,
-		"version": version,
-		"path": path,
-		"manifest": manifest,
-		"entry": entry,
-		"_verification": verification,
-	}
+		var trusted_entry: Variant = JSON.parse_string(str(verification.get("entry_json", "")))
+		if not trusted_manifest is Dictionary or not trusted_entry is Dictionary or trusted_entry.is_empty():
+			return {}
+		if str(trusted_manifest.get("type", "")) != "effect-pack":
+			return {}
+		result["manifest"] = trusted_manifest
+		result["entry"] = trusted_entry
+	result["_verification"] = verification
+	return result
 
 
 func uninstall(package_id: String, version: String) -> bool:
@@ -80,6 +109,7 @@ func _verify_managed(path: String) -> Dictionary:
 		)
 		if value is Dictionary:
 			return value
+		return {"ok": false, "error": "native-verifier-unavailable"}
 	# Local/manual starter packs are data-only and are validated again by the
 	# EffectPackService before use. Store-managed packs must pass native trust.
 	return {"ok": true, "managed": false}

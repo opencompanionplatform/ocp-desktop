@@ -528,6 +528,8 @@ func _build_ai_voice_page() -> void:
 	ai_provider_option.set_item_metadata(1, "ollama")
 	ai_provider_option.add_item("OpenAI-compatible · Cloud")
 	ai_provider_option.set_item_metadata(2, "openai-compatible")
+	ai_provider_option.add_item("ChatGPT plan · OAuth")
+	ai_provider_option.set_item_metadata(3, "chatgpt-plan")
 	ai_provider_option.item_selected.connect(_on_ai_provider_option_selected)
 	provider_column.add_child(ai_provider_option)
 	_style_option_popup(ai_provider_option)
@@ -855,14 +857,17 @@ func _on_ai_provider_selected(index: int) -> void:
 		provider_id = str(ai_provider_option.get_item_metadata(index))
 	var ollama_selected := provider_id == "ollama"
 	var cloud_selected := provider_id == "openai-compatible"
-	var configurable := ollama_selected or cloud_selected
+	var chatgpt_selected := provider_id == "chatgpt-plan"
+	var configurable := ollama_selected or cloud_selected or chatgpt_selected
 	if is_instance_valid(ai_base_url_input):
-		ai_base_url_input.editable = configurable
+		ai_base_url_input.editable = configurable and not chatgpt_selected
 		ai_base_url_input.placeholder_text = (
 			"https://api.openai.com/v1"
-			if cloud_selected
+			if cloud_selected or chatgpt_selected
 			else "http://127.0.0.1:11434"
 		)
+		if chatgpt_selected:
+			ai_base_url_input.text = "https://api.openai.com/v1"
 	if is_instance_valid(ai_model_input):
 		ai_model_input.editable = configurable
 		ai_model_input.placeholder_text = (
@@ -883,6 +888,8 @@ func _on_ai_provider_selected(index: int) -> void:
 			ai_connection_status.text = _localized("ai.status.ready_to_test", "Ready to test the local Ollama connection.")
 		elif cloud_selected:
 			ai_connection_status.text = _localized("ai.status.cloud_ready", "Configure Base URL, model and secure API key, then save settings.")
+		elif chatgpt_selected:
+			ai_connection_status.text = _localized("ai.status.chatgpt_plan_ready", "Connect ChatGPT from Desktop Shell, choose a model, then save settings.")
 		else:
 			ai_connection_status.text = _localized("ai.status.offline", "Offline mode — no network provider selected.")
 

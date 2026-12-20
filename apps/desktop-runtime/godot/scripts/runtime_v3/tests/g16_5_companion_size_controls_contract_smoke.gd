@@ -26,6 +26,7 @@ class FakeContext:
 		"overlay_enabled": false,
 	}
 	var settings: Dictionary = {}
+	var package: Dictionary = {}
 	var monitor: Dictionary = {"scales": []}
 
 	func update_character(values: Dictionary) -> void:
@@ -140,11 +141,11 @@ func _run() -> void:
 			scale_state_file.close()
 			if parsed is Dictionary:
 				scale_state = parsed
-	var geometry_hitbox: Array = scale_state.get("normalized_hitbox", [])
-	var geometry_anchor: Array = scale_state.get("normalized_anchor", [])
-	var active_feedback_ok: bool = str(scale_state.get("status", "")) == "presentation-geometry-state" \
-		and is_equal_approx(float(scale_state.get("scale", 0.0)), 1.25) \
-		and str(scale_state.get("token", "")) == "g16.5-smoke-token" \
+	var active_geometry := _snapshot_command(scale_state, "presentation-geometry-state")
+	var geometry_hitbox: Array = active_geometry.get("normalized_hitbox", [])
+	var geometry_anchor: Array = active_geometry.get("normalized_anchor", [])
+	var active_feedback_ok: bool = is_equal_approx(float(active_geometry.get("scale", 0.0)), 1.25) \
+		and str(active_geometry.get("token", "")) == "g16.5-smoke-token" \
 		and geometry_hitbox.size() == 4 \
 		and is_equal_approx(float(geometry_hitbox[2]), 0.80) \
 		and geometry_anchor.size() == 2 \
@@ -163,8 +164,14 @@ func _run() -> void:
 			hover_state_file.close()
 			if hover_parsed is Dictionary:
 				hover_state = hover_parsed
-	var hover_scale_replay_ok: bool = str(hover_state.get("status", "")) == "presentation-geometry-state" \
-		and is_equal_approx(float(hover_state.get("scale", 0.0)), 1.0)
+	var hover_geometry := _snapshot_command(hover_state, "presentation-geometry-state")
+	var hover_voice := _snapshot_command(hover_state, "voice-state")
+	var hover_scale_replay_ok: bool = is_equal_approx(float(hover_geometry.get("scale", 0.0)), 1.0) \
+		and str(hover_geometry.get("token", "")) == "g16.5-smoke-token" \
+		and str(hover_voice.get("status", "")) == "voice-state" \
+		and str(hover_voice.get("token", "")) == "g16.5-smoke-token" \
+		and int(hover_voice.get("sequence", -1)) > int(hover_geometry.get("sequence", -1)) \
+		and hover_state.get("commands", []).size() == 2
 	DirAccess.remove_absolute(scale_state_path)
 
 	var ok: bool = quarter_ok and animation_scale_ownership_ok and deferred_ok and applied_after_safe and invalid_rejected \
@@ -177,6 +184,13 @@ func _run() -> void:
 	await process_frame
 	await process_frame
 	quit(0 if ok else 1)
+
+
+func _snapshot_command(snapshot: Dictionary, status: String) -> Dictionary:
+	for command in snapshot.get("commands", []):
+		if command is Dictionary and str(command.get("status", "")) == status:
+			return command
+	return {}
 
 
 func _frames() -> SpriteFrames:

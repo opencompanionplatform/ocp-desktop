@@ -25,6 +25,12 @@ export function isChatPresentationActive(state: ChatWindowPresentationState, cha
   return !closing && !characterPreviewActive && state.view === "chat" && state.visible && !state.minimized;
 }
 
+export function isPetMiniChatActive(state: ChatWindowPresentationState, compact: boolean, closing = false): boolean {
+  // Pet Mini Chat keeps presentation ownership on the native companion. It only
+  // pauses autonomous locomotion while the compact conversation surface is open.
+  return compact && !closing && state.view === "chat" && state.visible && !state.minimized;
+}
+
 export function shouldSynchronizeChatPresentation(
   expectedActive: boolean,
   lastSubmittedActive: boolean | null,

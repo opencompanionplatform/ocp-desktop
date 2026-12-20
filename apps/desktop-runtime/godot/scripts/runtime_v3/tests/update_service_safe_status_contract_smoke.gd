@@ -40,7 +40,7 @@ func _run() -> void:
 	_write_text(updater_path, "test updater")
 	_write_text(artifact_path, "verified fixture")
 
-	var names := ["OCP_UPDATE_MANIFEST_URL", "OCP_UPDATE_KEY_ID", "OCP_UPDATE_PUBLIC_KEY_B64", "OCP_UPDATE_PREVIEW_MANIFEST_URL", "OCP_UPDATE_PREVIEW_KEY_ID", "OCP_UPDATE_PREVIEW_PUBLIC_KEY_B64", "OCP_UPDATE_STABLE_TRUST_READY", "OCP_UPDATER_EXE", "OCP_UPDATE_STATUS_FILE", "OCP_UPDATE_AUTOMATIC_CHECKS"]
+	var names := ["OCP_UPDATE_MANIFEST_URL", "OCP_UPDATE_KEY_ID", "OCP_UPDATE_PUBLIC_KEY_B64", "OCP_UPDATE_PREVIEW_MANIFEST_URL", "OCP_UPDATE_PREVIEW_KEY_ID", "OCP_UPDATE_PREVIEW_PUBLIC_KEY_B64", "OCP_UPDATE_STABLE_TRUST_READY", "OCP_UPDATER_EXE", "OCP_UPDATE_STATUS_FILE", "OCP_UPDATE_AUTOMATIC_CHECKS", "OCP_UPDATE_INSTALL_ROOT"]
 	var previous := {}
 	for name in names:
 		previous[name] = OS.get_environment(name)
@@ -54,6 +54,7 @@ func _run() -> void:
 	OS.set_environment("OCP_UPDATER_EXE", updater_path)
 	OS.set_environment("OCP_UPDATE_STATUS_FILE", status_path)
 	OS.set_environment("OCP_UPDATE_AUTOMATIC_CHECKS", "true")
+	OS.set_environment("OCP_UPDATE_INSTALL_ROOT", root)
 
 	var holder := Node.new()
 	get_root().add_child(holder)
@@ -69,7 +70,7 @@ func _run() -> void:
 		"state": "staged", "message": "verified at C:\\private\\must-not-project.zip",
 		"version": "0.2.0", "artifactPath": artifact_path,
 	}))
-	service._process(0.0)
+	await _wait_for_state(service, "staged")
 	var staged: Dictionary = service.safe_status()
 	var staged_ok: bool = staged.get("state", "") == "staged" \
 		and staged.get("channel", "") == "preview" \
@@ -84,6 +85,21 @@ func _run() -> void:
 		and not JSON.stringify(staged).contains("private") \
 		and not JSON.stringify(staged).contains("artifactPath")
 
+	# The owner heartbeat reads no files; the detached probe publishes bounded
+	# UI-only readiness. Actual command guards must still inspect live files.
+	var until_ms := Time.get_ticks_msec() + 4000
+	while Time.get_ticks_msec() < until_ms and not bool(service.presentation_status().get("canApply", false)):
+		await process_frame
+	var presentation_ready: bool = bool(service.presentation_status().get("canApply", false))
+	DirAccess.remove_absolute(artifact_path)
+	var live_apply_blocked: bool = not service.can_apply() and not bool(service.request_apply().get("ok", true))
+	until_ms = Time.get_ticks_msec() + 4000
+	while Time.get_ticks_msec() < until_ms and bool(service.presentation_status().get("canApply", true)):
+		await process_frame
+	var presentation_revoked: bool = not bool(service.presentation_status().get("canApply", true))
+	_write_text(artifact_path, "verified fixture")
+	var presentation_ok := presentation_ready and live_apply_blocked and presentation_revoked
+	print("[UpdateProjectionProbe] ready=", presentation_ready, " live_blocked=", live_apply_blocked, " removed_observed=", presentation_revoked)
 	# A background check must never replace a verified staged update.
 	var staged_event_count := bus.published.size()
 	service._next_automatic_check_msec = Time.get_ticks_msec()
@@ -106,6 +122,22 @@ func _run() -> void:
 			break
 	exit_hook_fail_closed = exit_hook_fail_closed and bool(service.safe_status().get("installOnRestart", false))
 
+	# A staged artifact must not permit apply or restart scheduling in Portable mode.
+	var portable_marker := root.path_join("portable.mode")
+	_write_text(portable_marker, "portable fixture")
+	service.refresh_policy()
+	var portable_status: Dictionary = service.safe_status()
+	var portable_blocked: bool = service.check_availability_code() == "portable-manual-update" \
+		and not bool(portable_status.get("canCheck", true)) \
+		and not bool(portable_status.get("canApply", true)) \
+		and not bool(portable_status.get("installOnRestart", true)) \
+		and not bool(portable_status.get("automaticChecksEnabled", true)) \
+		and not bool(service.request_check().get("ok", true)) \
+		and not bool(service.request_apply().get("ok", true)) \
+		and not bool(service.request_install_on_restart(true).get("ok", true))
+	DirAccess.remove_absolute(portable_marker)
+	service.refresh_policy()
+
 	context.settings["update_channel"] = "stable"
 	service.refresh_policy()
 	var stable_fail_closed: bool = service.check_availability_code() == "stable-trust-pending" \
@@ -117,7 +149,7 @@ func _run() -> void:
 		"state": "rolled_back", "message": "raw rollback exception and path must remain internal",
 		"version": "0.1.0", "previousVersion": "0.2.0",
 	}))
-	service._process(0.0)
+	await _wait_for_state(service, "rolled_back")
 	var rolled_back: Dictionary = service.safe_status()
 	var rollback_ok: bool = rolled_back.get("state", "") == "rolled_back" \
 		and not bool(rolled_back.get("canApply", true)) \
@@ -154,10 +186,16 @@ func _run() -> void:
 		if FileAccess.file_exists(path):
 			DirAccess.remove_absolute(path)
 	DirAccess.remove_absolute(root)
-	var ok: bool = staged_ok and staged_suppresses_auto_check and install_on_restart_scheduled and exit_hook_fail_closed and stable_fail_closed and rollback_ok and automatic_scheduler_ok
-	print("[G16.13C-SERVICE] staged=", staged_ok, " staged_auto_block=", staged_suppresses_auto_check, " restart_policy=", install_on_restart_scheduled, " exit_hook=", exit_hook_fail_closed, " stable_fail_closed=", stable_fail_closed, " rollback=", rollback_ok, " automatic=", automatic_scheduler_ok, " ok=", ok)
+	var ok: bool = presentation_ok and staged_ok and staged_suppresses_auto_check and install_on_restart_scheduled and exit_hook_fail_closed and stable_fail_closed and rollback_ok and automatic_scheduler_ok and portable_blocked
+	print("[G16.13C-SERVICE] staged=", staged_ok, " staged_auto_block=", staged_suppresses_auto_check, " restart_policy=", install_on_restart_scheduled, " exit_hook=", exit_hook_fail_closed, " stable_fail_closed=", stable_fail_closed, " rollback=", rollback_ok, " automatic=", automatic_scheduler_ok, " portable_blocked=", portable_blocked, " ok=", ok)
 	await process_frame
 	quit(0 if ok else 1)
+
+
+func _wait_for_state(service: Node, expected: String) -> void:
+	var deadline := Time.get_ticks_msec() + 4000
+	while Time.get_ticks_msec() < deadline and service._last_state != expected:
+		await process_frame
 
 
 func _write_text(path: String, content: String) -> void:

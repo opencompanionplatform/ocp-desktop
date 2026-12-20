@@ -1,6 +1,6 @@
 import { createClient } from "@supabase/supabase-js";
 
-import { createDesktopCreatorCloudFetch, getDesktopSigningIdentity, getDesktopStudioBridge, provisionDesktopSigningIdentity, signPackageWithDesktop } from "./desktop-bridge.js";
+import { createDesktopCreatorAuthFetch, createDesktopCreatorCloudFetch, getDesktopSigningIdentity, getDesktopStudioBridge, provisionDesktopSigningIdentity, signPackageWithDesktop } from "./desktop-bridge.js";
 
 const PACKAGE_ID_PATTERN = /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/;
 const SEMVER_PATTERN = /^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
@@ -93,13 +93,21 @@ export function createStudioCreatorIdentity(config, createClientImpl = createCli
   if (!config.supabaseUrl || !config.supabaseAnonKey) throw new Error("Creator Cloud authentication is not configured");
   const client = createClientImpl(config.supabaseUrl, config.supabaseAnonKey, {
     auth: { flowType: "pkce", persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+    global: { fetch: fetchImpl },
   });
   const providerError = (error) => { if (error) throw new Error(error.message || "Authentication failed"); };
   return {
     async getSession() {
       const { data, error } = await client.auth.getSession();
       providerError(error);
-      return projectSession(data?.session ?? null);
+      let session = data?.session ?? null;
+      const expiresAtMs = Number(session?.expires_at || 0) * 1000;
+      if (session && expiresAtMs > 0 && expiresAtMs <= Date.now() + 30_000 && typeof client.auth.refreshSession === "function") {
+        const refreshed = await client.auth.refreshSession();
+        providerError(refreshed?.error);
+        session = refreshed?.data?.session ?? session;
+      }
+      return projectSession(session);
     },
     onAuthStateChange(callback) {
       const { data } = client.auth.onAuthStateChange((event, session) => callback(event, projectSession(session)));
@@ -134,6 +142,16 @@ export function createStudioCreatorIdentity(config, createClientImpl = createCli
     async exchangeOAuthCode(code) {
       if (typeof code !== "string" || code.trim().length < 8) throw new TypeError("OAuth authorization code is invalid");
       const { data, error } = await client.auth.exchangeCodeForSession(code.trim());
+      providerError(error);
+      return projectSession(data?.session ?? null);
+    },
+    async redeemDesktopHandoff(grant) {
+      const tokenHash = typeof grant === "string" ? grant.trim() : "";
+      if (!/^[A-Za-z0-9_-]{32,256}$/.test(tokenHash)) throw new TypeError("Desktop auth handoff is invalid");
+      const { data, error } = await client.auth.verifyOtp({
+        type: "magiclink",
+        token_hash: tokenHash,
+      });
       providerError(error);
       return projectSession(data?.session ?? null);
     },
@@ -184,7 +202,10 @@ function projectSigningIdentity(value) {
 function normalizeMarketplaceIdentityInput(packageId, displayName) {
   const normalizedPackageId = publicText(packageId).toLowerCase();
   const normalizedDisplayName = publicText(displayName).replace(/\s+/g, " ");
-  if (!/^character\.[a-z0-9]+(?:-[a-z0-9]+)*$/.test(normalizedPackageId) || normalizedPackageId.length > 128) {
+  const supportedMarketplaceType = normalizedPackageId.startsWith("character.")
+    || normalizedPackageId.startsWith("effect.")
+    || normalizedPackageId.startsWith("skill.");
+  if (!supportedMarketplaceType || !PACKAGE_ID_PATTERN.test(normalizedPackageId) || normalizedPackageId.length > 128) {
     throw new TypeError("marketplace package id is invalid");
   }
   if (normalizedDisplayName.length < 2 || normalizedDisplayName.length > 80) {
@@ -317,7 +338,9 @@ export function createStudioCreatorCloud(config, fetchImpl = fetch, desktopBridg
         ? "character"
         : packageId.startsWith("effect.")
           ? "effect-pack"
-          : "";
+          : packageId.startsWith("skill.")
+            ? "skill"
+            : "";
       if (!packageType) throw new TypeError("package id does not map to a supported Creator package type");
       if (!SEMVER_PATTERN.test(version) || version.length > 128) throw new TypeError("version is invalid");
       onProgress({ stage: "hashing", percent: 8, message: "Hashing signed package locally..." });
@@ -413,7 +436,12 @@ export function createStudioCreatorCloud(config, fetchImpl = fetch, desktopBridg
 }
 
 const defaultCreatorConfig = readCreatorCloudConfig(import.meta.env ?? {});
-const defaultCreatorIdentity = defaultCreatorConfig.ready ? createStudioCreatorIdentity(defaultCreatorConfig) : null;
+const defaultCreatorIdentityFetch = defaultCreatorConfig.ready
+  ? createDesktopCreatorAuthFetch(defaultCreatorConfig.supabaseUrl)
+  : fetch;
+const defaultCreatorIdentity = defaultCreatorConfig.ready
+  ? createStudioCreatorIdentity(defaultCreatorConfig, createClient, defaultCreatorIdentityFetch)
+  : null;
 const defaultCreatorCloud = defaultCreatorConfig.ready ? createStudioCreatorCloud(defaultCreatorConfig) : null;
 
 export const creatorCloudReady = defaultCreatorConfig.ready;
@@ -425,6 +453,7 @@ export const creatorIdentity = defaultCreatorIdentity ? {
   signIn: (email, password) => defaultCreatorIdentity.signIn(email, password),
   signInWithOAuth: (provider, redirectTo) => defaultCreatorIdentity.signInWithOAuth(provider, redirectTo),
   exchangeOAuthCode: (code) => defaultCreatorIdentity.exchangeOAuthCode(code),
+  redeemDesktopHandoff: (grant) => defaultCreatorIdentity.redeemDesktopHandoff(grant),
   signOut: () => defaultCreatorIdentity.signOut(),
   onAuthStateChange(callback) {
     return defaultCreatorIdentity.onAuthStateChange((_event, session) => callback(session));
@@ -453,6 +482,40 @@ export async function findPendingCreatorCloudSubmission(accessToken, publisherId
   const items = await defaultCreatorCloud.listSubmissions(accessToken, publisherId);
   const resumable = new Set(["uploaded", "validated", "review-ready"]);
   return items.find((item) => item && resumable.has(item.status) && typeof item.submissionId === "string") ?? null;
+}
+
+export function resolveExactCreatorCloudSubmission(items, {
+  packageId,
+  version,
+  archiveSha256,
+  sizeBytes,
+}) {
+  const normalizedPackageId = publicText(packageId).toLowerCase();
+  const normalizedVersion = publicText(version);
+  const normalizedSha256 = publicText(archiveSha256).toLowerCase();
+  if (!PACKAGE_ID_PATTERN.test(normalizedPackageId) || normalizedPackageId.length > 128) throw new TypeError("package id is invalid");
+  if (!SEMVER_PATTERN.test(normalizedVersion)) throw new TypeError("version must be SemVer");
+  if (!/^[0-9a-f]{64}$/.test(normalizedSha256)) throw new TypeError("archive sha256 is invalid");
+  if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 1 || sizeBytes > MAX_PACKAGE_BYTES) throw new TypeError("package size is invalid");
+
+  const conflict = Array.isArray(items)
+    ? items.find((item) => item && item.packageId === normalizedPackageId && item.version === normalizedVersion) ?? null
+    : null;
+  if (!conflict) return { decision: "new", submission: null };
+
+  const exactBytes = publicText(conflict.archiveSha256).toLowerCase() === normalizedSha256
+    && Number(conflict.sizeBytes) === sizeBytes;
+  const resumable = new Set(["uploaded", "validated", "review-ready", "published"]);
+  if (exactBytes && resumable.has(publicText(conflict.status)) && typeof conflict.submissionId === "string") {
+    return { decision: "resume", submission: conflict };
+  }
+  return { decision: "conflict", submission: conflict };
+}
+
+export async function resolveCreatorCloudSubmission(accessToken, input, publisherId = "") {
+  if (!defaultCreatorCloud) throw new Error("Creator Cloud is not configured");
+  const items = await defaultCreatorCloud.listSubmissions(accessToken, publisherId);
+  return resolveExactCreatorCloudSubmission(items, input);
 }
 
 function stableSemverParts(value) {

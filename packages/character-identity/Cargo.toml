@@ -1,0 +1,11 @@
+[package]
+name = "ocp-character-identity"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OCP Sprint 0.5 identity-only Soul compiler and cached character persona context."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

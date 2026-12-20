@@ -87,6 +87,14 @@ func _run() -> void:
 		"requestToAudioStartMs": 218.0,
 		"totalMs": 0.0,
 	})
+	service._on_voice_input_latency_measured({
+		"mode": "gemini-live",
+		"milestone": "barge-in-provider-ack",
+		"pre_roll_ms": 80.0,
+		"first_transcript_ms": 146.0,
+		"barge_in_local_cancel_ms": 1.0,
+		"barge_in_provider_ack_ms": 34.0,
+	})
 	service._on_drag_edge_predicted({
 		"animation": "climb_ready_right",
 		"edge": "left",
@@ -122,6 +130,12 @@ func _run() -> void:
 		and is_equal_approx(float(performance.get("voice_stream_start_ms", 0.0)), 82.0) \
 		and is_equal_approx(float(performance.get("voice_first_pcm_ms", 0.0)), 104.0) \
 		and is_equal_approx(float(performance.get("voice_audio_start_ms", 0.0)), 218.0) \
+		and str(performance.get("voice_input_mode", "")) == "gemini-live" \
+		and str(performance.get("voice_input_latency_milestone", "")) == "barge-in-provider-ack" \
+		and is_equal_approx(float(performance.get("voice_input_pre_roll_ms", 0.0)), 80.0) \
+		and is_equal_approx(float(performance.get("voice_first_transcript_ms", 0.0)), 146.0) \
+		and is_equal_approx(float(performance.get("voice_barge_in_local_cancel_ms", 0.0)), 1.0) \
+		and is_equal_approx(float(performance.get("voice_barge_in_provider_ack_ms", 0.0)), 34.0) \
 		and is_equal_approx(float(performance.get("drag_release_latency_ms", 0.0)), 11.5) \
 		and is_equal_approx(float(performance.get("drag_release_snap_distance_px", 0.0)), 52.0) \
 		and str(performance.get("drag_release_movement_state", "")) == "climb-ready" \

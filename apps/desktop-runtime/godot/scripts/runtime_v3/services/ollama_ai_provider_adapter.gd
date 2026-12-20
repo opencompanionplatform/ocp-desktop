@@ -17,6 +17,7 @@ const STANDARD_CONTEXT_TOKENS := 4096
 const CHAT_MAX_OUTPUT_TOKENS := 128
 const REASONING_CHAT_MAX_OUTPUT_TOKENS := 384
 const OLLAMA_KEEP_ALIVE := "15m"
+const VOICE_MODEL_ID := "qwen3.5:2b"
 
 var base_url := "http://127.0.0.1:11434"
 var model := ""
@@ -30,7 +31,7 @@ var _last_test_ok := false
 var _last_test_message := "Not tested"
 
 var _client: HTTPClient
-var _stream_buffer := ""
+var _stream_bytes := PackedByteArray()
 var _stream_started_ms := 0
 var _stream_last_activity_ms := 0
 var _stream_first_delta_ms := 0
@@ -90,10 +91,13 @@ func request(payload: Dictionary) -> void:
 			"provider_id": provider_id,
 		})
 		return
-	if base_url.is_empty() or model.is_empty():
+	var request_model := _effective_model(payload)
+	if base_url.is_empty() or request_model.is_empty():
 		response_failed.emit({
 			"message_id": message_id,
-			"error": "Ollama is not configured",
+			"error": "Ollama Voice requires %s" % VOICE_MODEL_ID if str(payload.get("source", "")) == "voice-asr" else "Ollama is not configured",
+			"error_code": "voice-model-required" if str(payload.get("source", "")) == "voice-asr" else "ollama-not-configured",
+			"required_model": VOICE_MODEL_ID if str(payload.get("source", "")) == "voice-asr" else "",
 			"request": payload,
 			"provider_id": provider_id,
 		})
@@ -118,12 +122,12 @@ func request(payload: Dictionary) -> void:
 
 	_active_message_id = message_id
 	_active_payload = payload.duplicate(true)
-	_stream_buffer = ""
+	_stream_bytes = PackedByteArray()
 	_stream_finished = false
 	_stream_started_ms = Time.get_ticks_msec()
 	_stream_last_activity_ms = _stream_started_ms
 	_stream_first_delta_ms = 0
-	print("[OllamaTiming] request-start at_ms=%d model=%s ctx=%d timeout_s=%.1f" % [_stream_started_ms, model, context_tokens, request_timeout_seconds])
+	print("[OllamaTiming] request-start at_ms=%d model=%s ctx=%d timeout_s=%.1f" % [_stream_started_ms, request_model, context_tokens, request_timeout_seconds])
 
 	stream_started.emit({
 		"message_id": message_id,
@@ -227,6 +231,7 @@ func status() -> Dictionary:
 		"mode": "local",
 		"base_url": base_url,
 		"model": model,
+		"voice_model": VOICE_MODEL_ID,
 		"context_tokens": context_tokens,
 		"reachable": _last_test_ok,
 		"status_message": _last_test_message,
@@ -244,6 +249,10 @@ func _ensure_http_nodes() -> void:
 		_discover_http.name = "OllamaModelDiscovery"
 		add_child(_discover_http)
 		_discover_http.request_completed.connect(_on_models_discovered)
+
+
+func _effective_model(payload: Dictionary) -> String:
+	return VOICE_MODEL_ID if str(payload.get("source", "")) == "voice-asr" else model
 
 
 func _chat_output_token_limit() -> int:
@@ -281,7 +290,7 @@ func _poll_stream() -> void:
 		return
 	if status_code == HTTPClient.STATUS_CONNECTED:
 		var body := {
-			"model": model,
+			"model": _effective_model(_active_payload),
 			"stream": true,
 			"think": false,
 			"keep_alive": OLLAMA_KEEP_ALIVE,
@@ -314,7 +323,7 @@ func _poll_stream() -> void:
 	var chunk := _client.read_response_body_chunk()
 	if chunk.size() > 0:
 		_stream_last_activity_ms = Time.get_ticks_msec()
-		_stream_buffer += chunk.get_string_from_utf8()
+		_stream_bytes.append_array(chunk)
 		_process_ndjson_lines()
 		if _stream_finished:
 			return
@@ -324,43 +333,61 @@ func _poll_stream() -> void:
 
 
 func _process_ndjson_lines(flush_partial: bool = false) -> void:
-	# Ollama normally emits newline-delimited JSON, but Windows/local transports
-	# can coalesce multiple JSON objects into one body chunk without preserving
-	# the newline boundary. Parse complete top-level objects by brace depth so
-	# both true NDJSON and concatenated objects are accepted.
+	# Keep the transport buffer as raw UTF-8 bytes. HTTPClient may split a Thai
+	# code point across body chunks; decoding each body chunk independently
+	# corrupts the stream before JSON parsing. We only decode after a complete
+	# top-level JSON object has been assembled.
 	while true:
-		_stream_buffer = _stream_buffer.lstrip(" \t\r\n")
-		if _stream_buffer.is_empty():
+		_trim_stream_byte_whitespace()
+		if _stream_bytes.is_empty():
 			break
-		var object_start := _stream_buffer.find("{")
+		var object_start := _find_stream_byte(123) # {
 		if object_start < 0:
 			break
 		if object_start > 0:
-			_stream_buffer = _stream_buffer.substr(object_start)
-		var object_end := _complete_json_object_end(_stream_buffer)
+			_stream_bytes = _stream_bytes.slice(object_start)
+		var object_end := _complete_json_object_end_bytes(_stream_bytes)
 		if object_end < 0:
 			break
-		var packet_text := _stream_buffer.substr(0, object_end + 1)
-		_stream_buffer = _stream_buffer.substr(object_end + 1)
-		_process_ndjson_line(packet_text)
+		var packet_bytes := _stream_bytes.slice(0, object_end + 1)
+		_stream_bytes = _stream_bytes.slice(object_end + 1)
+		_process_ndjson_line(packet_bytes.get_string_from_utf8())
 		if _stream_finished:
 			break
 
-	if _stream_buffer.length() > 1_048_576:
+	if _stream_bytes.size() > 1_048_576:
 		_fail_active("Ollama streaming buffer exceeded 1 MiB")
 		return
-	if flush_partial and not _stream_buffer.strip_edges().is_empty() and not _stream_finished:
-		var packet_text := _stream_buffer.strip_edges()
-		_stream_buffer = ""
-		_process_ndjson_line(packet_text)
+	if flush_partial and not _stream_bytes.is_empty() and not _stream_finished:
+		_trim_stream_byte_whitespace()
+		if not _stream_bytes.is_empty():
+			var packet_text := _stream_bytes.get_string_from_utf8().strip_edges()
+			_stream_bytes = PackedByteArray()
+			if not packet_text.is_empty():
+				_process_ndjson_line(packet_text)
 
 
-func _complete_json_object_end(buffer: String) -> int:
+func _trim_stream_byte_whitespace() -> void:
+	var start := 0
+	while start < _stream_bytes.size() and int(_stream_bytes[start]) in [9, 10, 13, 32]:
+		start += 1
+	if start > 0:
+		_stream_bytes = _stream_bytes.slice(start)
+
+
+func _find_stream_byte(value: int) -> int:
+	for index in range(_stream_bytes.size()):
+		if int(_stream_bytes[index]) == value:
+			return index
+	return -1
+
+
+func _complete_json_object_end_bytes(buffer: PackedByteArray) -> int:
 	var depth := 0
 	var in_string := false
 	var escaped := false
-	for index in range(buffer.length()):
-		var code := buffer.unicode_at(index)
+	for index in range(buffer.size()):
+		var code := int(buffer[index])
 		if in_string:
 			if escaped:
 				escaped = false
@@ -393,8 +420,13 @@ func _process_ndjson_line(line: String) -> void:
 	if packet.has("error"):
 		var detail := str(packet.get("error", "Unknown error"))
 		var normalized_detail := detail.to_lower()
-		if normalized_detail.contains("bad_alloc") or normalized_detail.contains("failed to allocate") or normalized_detail.contains("out of memory"):
-			_fail_active("Ollama ran out of memory while running %s. OCP reduced the local context to %d tokens; close memory-heavy apps or choose a smaller local model." % [model, context_tokens])
+		var effective_model := _effective_model(_active_payload)
+		if str(_active_payload.get("source", "")) == "voice-asr" \
+		and normalized_detail.contains("model") \
+		and normalized_detail.contains("not found"):
+			_fail_active("Hover Voice requires %s. Open Settings → AI & Voice and install Voice model." % VOICE_MODEL_ID, "voice-model-required")
+		elif normalized_detail.contains("bad_alloc") or normalized_detail.contains("failed to allocate") or normalized_detail.contains("out of memory"):
+			_fail_active("Ollama ran out of memory while running %s. OCP reduced the local context to %d tokens; close memory-heavy apps or choose a smaller local model." % [effective_model, context_tokens])
 		else:
 			_fail_active("Ollama streaming error: %s" % detail)
 		return
@@ -407,7 +439,7 @@ func _process_ndjson_line(line: String) -> void:
 		_stream_last_activity_ms = Time.get_ticks_msec()
 		if _stream_first_delta_ms == 0:
 			_stream_first_delta_ms = _stream_last_activity_ms
-			print("[OllamaTiming] first-token model=%s ttfb_ms=%d" % [model, _stream_first_delta_ms - _stream_started_ms])
+			print("[OllamaTiming] first-token model=%s ttfb_ms=%d" % [_effective_model(_active_payload), _stream_first_delta_ms - _stream_started_ms])
 		stream_delta.emit({
 			"message_id": _active_message_id,
 			"delta": delta,
@@ -418,7 +450,7 @@ func _process_ndjson_line(line: String) -> void:
 	if bool(packet.get("done", false)):
 		_stream_finished = true
 		_stream_last_activity_ms = Time.get_ticks_msec()
-		print("[OllamaTiming] complete model=%s total_ms=%d" % [model, _stream_last_activity_ms - _stream_started_ms])
+		print("[OllamaTiming] complete model=%s total_ms=%d" % [_effective_model(_active_payload), _stream_last_activity_ms - _stream_started_ms])
 		var final_text := str(packet.get("response", ""))
 		# Ollama's /api/chat stream normally puts the final text in message.content
 		# packets, not in response. Each packet above is a delta, never cumulative
@@ -430,7 +462,7 @@ func _process_ndjson_line(line: String) -> void:
 			"text": final_text,
 			"request": _active_payload.duplicate(true),
 			"provider_id": provider_id,
-			"model": model,
+			"model": _effective_model(_active_payload),
 		})
 		_finish_stream()
 
@@ -440,7 +472,7 @@ func _finish_stream() -> void:
 		return
 	_active_message_id = ""
 	_active_payload.clear()
-	_stream_buffer = ""
+	_stream_bytes = PackedByteArray()
 	_stream_finished = false
 	_stream_started_ms = 0
 	_stream_last_activity_ms = 0
@@ -519,6 +551,8 @@ func _on_models_discovered(result: int, response_code: int, _headers: PackedStri
 		"ok": ok,
 		"message": message,
 		"models": models,
+		"voice_model": VOICE_MODEL_ID,
+		"voice_model_installed": ok and models.has(VOICE_MODEL_ID),
 	})
 
 
@@ -532,15 +566,16 @@ func _safe_discovered_model_name(value: Variant) -> String:
 	return candidate
 
 
-func _fail_active(message: String) -> void:
+func _fail_active(message: String, error_code: String = "") -> void:
 	var message_id := _active_message_id
 	var request_payload := _active_payload.duplicate(true)
+	var effective_model := _effective_model(request_payload)
 	var elapsed_ms := Time.get_ticks_msec() - _stream_started_ms if _stream_started_ms > 0 else 0
 	if not message_id.is_empty():
-		print("[OllamaTiming] failed model=%s elapsed_ms=%d reason=%s" % [model, elapsed_ms, message])
+		print("[OllamaTiming] failed model=%s elapsed_ms=%d reason=%s" % [effective_model, elapsed_ms, message])
 	_active_message_id = ""
 	_active_payload.clear()
-	_stream_buffer = ""
+	_stream_bytes = PackedByteArray()
 	_stream_finished = false
 	_stream_started_ms = 0
 	_stream_last_activity_ms = 0
@@ -550,12 +585,16 @@ func _fail_active(message: String) -> void:
 	_client = null
 	if message_id.is_empty():
 		return
-	response_failed.emit({
+	var failure := {
 		"message_id": message_id,
 		"error": message,
 		"request": request_payload,
 		"provider_id": provider_id,
-	})
+	}
+	if not error_code.is_empty():
+		failure["error_code"] = error_code
+		failure["required_model"] = VOICE_MODEL_ID if error_code == "voice-model-required" else ""
+	response_failed.emit(failure)
 
 
 func _prepare_stream_url() -> bool:
@@ -591,10 +630,30 @@ func _prepare_stream_url() -> bool:
 
 
 func _chat_messages(prompt: String, system_prompt: String = COMPANION_SYSTEM_PROMPT) -> Array[Dictionary]:
+	var effective_system_prompt := system_prompt if not system_prompt.strip_edges().is_empty() else COMPANION_SYSTEM_PROMPT
+	# A direct language directive is more reliable than a generic multilingual instruction.
+	# Keep the actual user prompt unchanged, including translation requests.
+	if _requests_thai_translation(prompt):
+		effective_system_prompt += "\nThe user requests a translation into Thai. Output the translated Thai text, not the original English text. Do not explain unless asked."
+	elif _contains_thai_script(prompt):
+		effective_system_prompt += "\nThe user's current message is in Thai. Answer in Thai. Use English only for requested translations, quoted text, code, or proper names."
 	return [
-		{"role": "system", "content": system_prompt if not system_prompt.strip_edges().is_empty() else COMPANION_SYSTEM_PROMPT},
+		{"role": "system", "content": effective_system_prompt},
 		{"role": "user", "content": prompt},
 	]
+
+
+func _requests_thai_translation(prompt: String) -> bool:
+	var normalized := prompt.to_lower().strip_edges()
+	return (normalized.contains("translate") and (normalized.contains("into thai") or normalized.contains("to thai"))) or normalized.contains("แปลเป็นภาษาไทย") or normalized.contains("แปลเป็นไทย")
+
+
+func _contains_thai_script(value: String) -> bool:
+	for index in range(value.length()):
+		var codepoint := value.unicode_at(index)
+		if codepoint >= 0x0E00 and codepoint <= 0x0E7F:
+			return true
+	return false
 
 
 func _host_context_limit() -> int:

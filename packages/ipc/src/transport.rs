@@ -19,11 +19,15 @@
 
 use std::{io, thread, time::Duration};
 
+#[cfg(all(windows, feature = "agent-peer-windows"))]
+use interprocess::local_socket::traits::StreamCommon;
 #[cfg(windows)]
 use interprocess::local_socket::GenericFilePath;
 #[cfg(not(windows))]
 use interprocess::local_socket::GenericNamespaced;
 use interprocess::local_socket::{prelude::*, ListenerOptions, Stream as LocalStream};
+#[cfg(all(windows, feature = "agent-peer-windows"))]
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 #[cfg(windows)]
 use interprocess::os::windows::{
@@ -61,10 +65,52 @@ fn local_pipe_security_descriptor() -> io::Result<SecurityDescriptor> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid local pipe SDDL"))?;
     SecurityDescriptor::deserialize(&sddl)
 }
+
+/// S1.1K: experimental Agent pipe permits the active Windows account and
+/// SYSTEM only; no Everyone group. Does not modify the legacy pipe.
+///
+/// WARNING: a same-user process can still attempt a connection. SEC-040,
+/// OS-derived peer SID and Cloud-verified account are required later.
+#[cfg(all(windows, feature = "agent-peer-windows"))]
+pub(crate) fn agent_private_pipe_security_descriptor() -> io::Result<SecurityDescriptor> {
+    let current_pid = Pid::from_u32(std::process::id());
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[current_pid]),
+        true,
+        ProcessRefreshKind::everything(),
+    );
+    let sid = system
+        .process(current_pid)
+        .and_then(|process| process.user_id())
+        .map(|value| std::ops::Deref::deref(value).to_string())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Agent private-pipe owner SID unavailable",
+            )
+        })?;
+    if sid.len() > 192
+        || !sid.starts_with("S-1-")
+        || sid
+            .chars()
+            .any(|ch| !(ch.is_ascii_digit() || ch == '-' || ch == 'S'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Agent private-pipe owner SID invalid",
+        ));
+    }
+    // Protected DACL: no inherited ACEs, no Everyone group.
+    let sddl = U16CString::from_str(format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Agent pipe ACL invalid"))?;
+    SecurityDescriptor::deserialize(&sddl)
+}
+
 /// Build the platform socket name. On Windows this becomes a named pipe
 /// (`\\.\pipe\<name>`); on Unix an abstract/namespaced socket. Callers pass a
 /// stable identifier such as `"ocp-runtime"`.
-fn socket_name(name: &str) -> io::Result<interprocess::local_socket::Name<'static>> {
+pub(crate) fn socket_name(name: &str) -> io::Result<interprocess::local_socket::Name<'static>> {
     #[cfg(windows)]
     return format!(r#"\\.\pipe\{name}"#)
         .to_fs_name::<GenericFilePath>()
@@ -74,6 +120,125 @@ fn socket_name(name: &str) -> io::Result<interprocess::local_socket::Name<'stati
     name.to_string()
         .to_ns_name::<GenericNamespaced>()
         .map(|n| n.into_owned())
+}
+
+/// Agent-only Windows named-pipe evidence produced after SEC-040. This is
+/// NOT an OCP user/profile authorization: a trusted host must separately map
+/// the OS SID to an account/profile and bind the connection lifetime.
+///
+/// Uses safe interprocess + sysinfo wrappers; there is no first-party unsafe
+/// FFI. PID is re-checked around process-token SID extraction to reduce
+/// reuse risk; do not expose a production Agent endpoint before a complete
+/// peer-handle/credential race audit and profile authorization tests.
+#[cfg(all(windows, feature = "agent-peer-windows"))]
+#[derive(Clone, PartialEq, Eq)]
+pub struct AgentPeerProcessEvidence {
+    process_id: u32,
+    os_user_sid: String,
+    process_start_time: u64,
+}
+#[cfg(all(windows, feature = "agent-peer-windows"))]
+impl std::fmt::Debug for AgentPeerProcessEvidence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgentPeerProcessEvidence")
+            .field("process_id", &self.process_id)
+            .field("os_user_sid", &"[REDACTED]")
+            .field("process_start_time", &self.process_start_time)
+            .finish()
+    }
+}
+#[cfg(all(windows, feature = "agent-peer-windows"))]
+impl AgentPeerProcessEvidence {
+    #[must_use]
+    pub fn process_id(&self) -> u32 {
+        self.process_id
+    }
+    #[must_use]
+    pub fn os_user_sid(&self) -> &str {
+        &self.os_user_sid
+    }
+    #[must_use]
+    pub fn process_start_time(&self) -> u64 {
+        self.process_start_time
+    }
+}
+
+#[cfg(all(windows, feature = "agent-peer-windows"))]
+pub(crate) fn query_windows_agent_peer(
+    conn: &impl StreamCommon,
+) -> io::Result<AgentPeerProcessEvidence> {
+    let peer_pid = || {
+        conn.peer_creds()
+            .ok()
+            .and_then(|credentials| credentials.pid())
+    };
+    let process_id = peer_pid().filter(|pid| *pid != 0).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "named-pipe peer PID unavailable",
+        )
+    })?;
+    let pid = Pid::from_u32(process_id);
+    // Only refresh the connected client's PID, not the entire process table.
+    // This is never executed on idle or on the existing shared IPC route.
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::everything(),
+    );
+    let process = system
+        .process(pid)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "named-pipe peer exited"))?;
+    let sid = process
+        .user_id()
+        .map(|uid| std::ops::Deref::deref(uid).to_string())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Windows peer token SID unavailable",
+            )
+        })?;
+    let start_time = process.start_time();
+    if !sid.starts_with("S-1-") || sid.len() > 192 || start_time == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Windows peer identity invalid",
+        ));
+    }
+    // The connection still needs to identify the same process. There remains
+    // a handle/PID reuse threat to audit before any production endpoint.
+    if peer_pid() != Some(process_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "peer process changed",
+        ));
+    }
+    // Re-query to detect process owner/start-time changes after initial PID lookup.
+    // This narrows the PID-reuse race; a dedicated handle audit is still required.
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::everything(),
+    );
+    let same_identity = system.process(pid).is_some_and(|current| {
+        current.start_time() == start_time
+            && current
+                .user_id()
+                .is_some_and(|uid| std::ops::Deref::deref(uid).to_string() == sid)
+    });
+    if !same_identity || peer_pid() != Some(process_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "named-pipe peer process identity changed",
+        ));
+    }
+    Ok(AgentPeerProcessEvidence {
+        process_id,
+        os_user_sid: sid,
+        process_start_time: start_time,
+    })
 }
 
 /// Core side: bind the local socket and listen. Fails if another process holds
@@ -92,6 +257,17 @@ impl Listener {
         Ok(Self { inner: listener })
     }
 
+    /// Experimental Agent-only pipe. Explicitly feature-gated with a
+    /// current-user/SYSTEM-only security descriptor.
+    #[cfg(all(windows, feature = "agent-peer-windows"))]
+    pub fn bind_agent_private(name: &str) -> io::Result<Self> {
+        let listener = ListenerOptions::new()
+            .name(socket_name(name)?)
+            .security_descriptor(agent_private_pipe_security_descriptor()?)
+            .create_sync()?;
+        Ok(Self { inner: listener })
+    }
+
     /// Accept one raw connection (unauthenticated). Prefer
     /// [`Listener::accept_authenticated`] on the real path.
     pub fn accept(&self) -> io::Result<Connection> {
@@ -105,6 +281,22 @@ impl Listener {
         let mut conn = self.inner.accept()?;
         accept_handshake(&mut conn, token)?;
         Ok(conn)
+    }
+
+    /// S1.1G opt-in **Agent-only** acceptance path. Existing callers continue
+    /// to use accept_authenticated(_hello) unchanged. Requires SEC-040 first,
+    /// then OS-derived PID and session; any failure closes the connection.
+    /// PID/session alone are **not** sufficient to authorize an OCP profile:
+    /// verified owner SID/profile mapping is a separate mandatory gate.
+    #[cfg(all(windows, feature = "agent-peer-windows"))]
+    pub fn accept_authenticated_agent_peer(
+        &self,
+        token: &str,
+    ) -> Result<(Connection, AgentPeerProcessEvidence), IpcError> {
+        let mut conn = self.inner.accept()?;
+        accept_handshake(&mut conn, token)?;
+        let evidence = query_windows_agent_peer(&conn)?;
+        Ok((conn, evidence))
     }
 
     /// Like [`Listener::accept_authenticated`], but also returns the peer's

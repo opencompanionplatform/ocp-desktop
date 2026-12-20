@@ -91,7 +91,7 @@ func bind_picker(
 		localization_service.register_window(manager_window)
 	_configure_uninstall_confirmation()
 	_configure_rename_dialog()
-	_configure_embedded_package_browser()
+	# Build the filesystem UI only on Install, never during startup.
 	_bind_library_tabs()
 	_bind_character_details()
 
@@ -828,7 +828,7 @@ func _package_browser_style(background: Color, border: Color, radius: int) -> St
 
 
 func _add_package_browser_location(container: VBoxContainer, label: String, path: String) -> void:
-	if path.is_empty() or not DirAccess.dir_exists_absolute(path):
+	if path.is_empty():
 		return
 	var button := _package_browser_button(label)
 	button.alignment = HORIZONTAL_ALIGNMENT_LEFT

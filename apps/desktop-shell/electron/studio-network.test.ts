@@ -2,13 +2,17 @@ import { describe, expect, it } from "vitest";
 
 import {
   DEFAULT_OCP_STUDIO_CLOUD_API_URL,
+  DEFAULT_OCP_STUDIO_SUPABASE_URL,
   resolveStudioCloudApiBase,
+  resolveStudioSupabaseAuthBase,
+  sanitizeStudioAuthRequest,
   sanitizeStudioCloudRequest,
   sanitizeStudioPresignedUploadInput,
   studioCloudResponseBodyWithinLimit,
 } from "./studio-network";
 
 const BASE = new URL(DEFAULT_OCP_STUDIO_CLOUD_API_URL);
+const AUTH_BASE = new URL(DEFAULT_OCP_STUDIO_SUPABASE_URL);
 const ACCESS = "account-session-token";
 
 describe("Desktop Studio network boundary", () => {
@@ -30,6 +34,21 @@ describe("Desktop Studio network boundary", () => {
       body: null,
     }, BASE);
     expect(identity).not.toBeNull();
+
+    const skillIdentity = sanitizeStudioCloudRequest({
+      url: DEFAULT_OCP_STUDIO_CLOUD_API_URL + "/v1/creator/identity?packageId=skill.phase7-e2e&displayName=Phase%207%20E2E",
+      method: "GET",
+      accessToken: ACCESS,
+      body: null,
+    }, BASE);
+    expect(skillIdentity).not.toBeNull();
+
+    expect(sanitizeStudioCloudRequest({
+      url: DEFAULT_OCP_STUDIO_CLOUD_API_URL + "/v1/creator/identity?packageId=plugin.demo&displayName=Plugin",
+      method: "GET",
+      accessToken: ACCESS,
+      body: null,
+    }, BASE)).toBeNull();
 
     expect(sanitizeStudioCloudRequest({
       url: "https://evil.example/functions/v1/cloud-api/v1/creator/profile",
@@ -83,6 +102,72 @@ describe("Desktop Studio network boundary", () => {
       accessToken: ACCESS,
       body: null,
     }, BASE)).not.toBeNull();
+  });
+
+  it("pins packaged Supabase Auth requests to the configured project and narrow Auth routes", () => {
+    expect(resolveStudioSupabaseAuthBase(undefined).toString()).toBe(DEFAULT_OCP_STUDIO_SUPABASE_URL + "/");
+
+    expect(sanitizeStudioAuthRequest({
+      url: DEFAULT_OCP_STUDIO_SUPABASE_URL + "/auth/v1/settings",
+      method: "GET",
+      apiKey: "public-anon-key-demo-1234567890",
+      authorization: null,
+      contentType: null,
+      xClientInfo: "supabase-js-web/2.57.0",
+      body: null,
+    }, AUTH_BASE)).not.toBeNull();
+
+    for (const grantType of ["pkce", "refresh_token", "password"]) {
+      expect(sanitizeStudioAuthRequest({
+        url: DEFAULT_OCP_STUDIO_SUPABASE_URL + "/auth/v1/token?grant_type=" + grantType,
+        method: "POST",
+        apiKey: "public-anon-key-demo-1234567890",
+        authorization: "Bearer account-session-token",
+        contentType: "application/json",
+        xClientInfo: "supabase-js-web/2.57.0",
+        body: "{}",
+      }, AUTH_BASE)).not.toBeNull();
+    }
+
+    expect(sanitizeStudioAuthRequest({
+      url: DEFAULT_OCP_STUDIO_SUPABASE_URL + "/auth/v1/verify",
+      method: "POST",
+      apiKey: "public-anon-key-demo-1234567890",
+      authorization: null,
+      contentType: "application/json",
+      xClientInfo: "supabase-js-web/2.57.0",
+      body: JSON.stringify({ type: "magiclink", token_hash: "g".repeat(48) }),
+    }, AUTH_BASE)).not.toBeNull();
+
+    expect(sanitizeStudioAuthRequest({
+      url: DEFAULT_OCP_STUDIO_SUPABASE_URL + "/auth/v1/token?grant_type=implicit",
+      method: "POST",
+      apiKey: "public-anon-key-demo-1234567890",
+      authorization: "Bearer account-session-token",
+      contentType: "application/json",
+      xClientInfo: null,
+      body: "{}",
+    }, AUTH_BASE)).toBeNull();
+
+    expect(sanitizeStudioAuthRequest({
+      url: "https://evil.example/auth/v1/settings",
+      method: "GET",
+      apiKey: "public-anon-key-demo-1234567890",
+      authorization: null,
+      contentType: null,
+      xClientInfo: null,
+      body: null,
+    }, AUTH_BASE)).toBeNull();
+
+    expect(sanitizeStudioAuthRequest({
+      url: DEFAULT_OCP_STUDIO_SUPABASE_URL + "/rest/v1/profiles",
+      method: "GET",
+      apiKey: "public-anon-key-demo-1234567890",
+      authorization: null,
+      contentType: null,
+      xClientInfo: null,
+      body: null,
+    }, AUTH_BASE)).toBeNull();
   });
 
   it("accepts only signed Cloudflare R2 PUT capability URLs", () => {

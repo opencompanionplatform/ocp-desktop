@@ -51,11 +51,34 @@
 
 #![forbid(unsafe_code)] // SEC-042
 
+#[cfg(all(windows, feature = "agent-scheduler-experimental"))]
+mod agent_scheduler_worker;
+
+#[cfg(all(windows, feature = "agent-task-preview"))]
+mod agent_action_review_bridge;
+#[cfg(all(windows, feature = "agent-task-preview"))]
+mod agent_desktop_pin;
+#[cfg(all(windows, feature = "agent-host-bootstrap"))]
+mod agent_live_gate;
+#[cfg(all(windows, feature = "agent-host-bootstrap"))]
+mod agent_task_dispatch;
+#[cfg(all(windows, feature = "agent-host-bootstrap"))]
+mod agent_task_lease;
+#[cfg(all(windows, feature = "agent-task-preview"))]
+mod agent_task_preview;
+#[cfg(all(windows, test))]
+mod s7_chat_authorized;
+// Fail-closed history denial is platform-independent; the owner-bound
+// chat-store and authorized RPC implementation remain Windows-only.
+mod s7_chat_rpc_contract;
+#[cfg(all(windows, test))]
+mod s7_chat_store;
+
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use chrono::Utc;
@@ -72,9 +95,12 @@ use ocp_ipc::{generate_token, recv_envelope, send_envelope, IpcError, INTENT_SUB
 use ocp_kernel::companion_physics_binding::{
     CompanionMovementCommand, CompanionPhysicsBindings, CompanionPhysicsBodyConfig,
 };
+#[cfg(feature = "proactive-companion-v1")]
+use ocp_kernel::proactive_companion::{KernelProactiveCompanion, PREFERENCES_EVENT_TYPE};
 use ocp_llm_router::adapter::{
     ProviderAdapter, StreamingSynthesizer, Synthesizer, TtsAdapter, WindowsSynthesizer,
 };
+use ocp_llm_router::providers::chatgpt_plan::ChatGptPlanAdapter;
 use ocp_llm_router::providers::gemini_asr::{
     start_live_asr, GeminiAsrEvent, GeminiLiveAsrControl, LIVE_TRANSCRIBE_MODEL,
     LIVE_TRANSCRIBE_SAMPLE_RATE,
@@ -84,6 +110,10 @@ use ocp_llm_router::providers::gemini_live_voice::{
     LIVE_VOICE_MODEL, LIVE_VOICE_OUTPUT_RATE,
 };
 use ocp_llm_router::providers::gemini_tts::{self, GeminiSynthesizer, VoiceGender};
+use ocp_llm_router::providers::openai_realtime_voice::{
+    start_openai_realtime_voice, OpenAiRealtimeVoiceControl, OpenAiRealtimeVoiceEvent,
+    OPENAI_REALTIME_INPUT_RATE, OPENAI_REALTIME_MODEL, OPENAI_REALTIME_OUTPUT_RATE,
+};
 use ocp_llm_router::providers::openrouter::OpenRouterAdapter;
 use ocp_llm_router::types::{
     CallerContext, Capability, ContentPart, CostClass, LatencyClass, Limits, Locality, Message,
@@ -100,6 +130,11 @@ use ocp_memory::{
 };
 use ocp_package_loader::{load as load_package, TrustStore};
 use ocp_shared_types::{Envelope, Point2};
+#[cfg(feature = "skill-mcp-host")]
+use ocp_skill_host_executor::HostSkillExecutor;
+use ocp_skill_runtime::{
+    run_provider_turn, ProcessSkillExecutor, SkillExecutor, SkillRuntime, TurnError, TurnOutcome,
+};
 use ocp_voice::{synthesize_speech_request, SpeakRequest};
 use serde_json::json;
 use uuid::Uuid;
@@ -238,9 +273,9 @@ fn build_voice_router_for_voice_setting(
     router
 }
 
-/// Runtime Chat voice routing is stricter than the developer `/speech` path:
-/// automatic cloud voice may fall back only to another configured cloud model.
-/// Windows TTS is registered only when the user explicitly selected `system`.
+/// Runtime voice routing: Auto uses Gemini -> optional Gemini rollback ->
+/// Windows TTS, including when no cloud credential is configured. Explicit
+/// `gemini` remains cloud-only and `system` is Windows-only. No parallel TTS.
 fn build_runtime_voice_router_for_voice_setting(
     store: Arc<AudioStore>,
     local_synth: Box<dyn Synthesizer>,
@@ -260,7 +295,7 @@ fn build_runtime_voice_router_for_voice_setting(
         Box::new(credentials),
     );
     let mut chain: Vec<&str> = Vec::new();
-    if provider_id == "system" {
+    if provider_id == "system" || (provider_id == "auto" && gemini_key.is_none()) {
         router.register_provider(Box::new(TtsAdapter::new(os_tts_caps(), store, local_synth)));
         chain.push("os-tts");
     } else if gemini_key.is_some() {
@@ -275,17 +310,28 @@ fn build_runtime_voice_router_for_voice_setting(
             )),
         )));
         chain.push("gemini-tts-primary");
-        if primary_model == gemini_tts::STREAMING_MODEL {
+        if gemini_tts::is_streaming_model(primary_model) {
+            // Retain the previous 3.1 -> 2.5 rollback chain while new 3.8
+            // Flash-Lite falls back to the stable 3.8 Flash quality model.
+            let fallback_model = if primary_model == gemini_tts::LEGACY_STREAMING_MODEL {
+                gemini_tts::LEGACY_ECONOMY_MODEL
+            } else {
+                gemini_tts::DEFAULT_MODEL
+            };
             router.register_provider(Box::new(TtsAdapter::new(
-                gemini_tts_caps_for("gemini-tts-fallback", gemini_tts::DEFAULT_MODEL),
-                store,
+                gemini_tts_caps_for("gemini-tts-fallback", fallback_model),
+                Arc::clone(&store),
                 Box::new(GeminiSynthesizer::new(
-                    gemini_tts::DEFAULT_MODEL,
+                    fallback_model,
                     gemini_tts::voice_from_setting(voice_setting),
                     Duration::from_secs(30),
                 )),
             )));
             chain.push("gemini-tts-fallback");
+        }
+        if provider_id == "auto" {
+            router.register_provider(Box::new(TtsAdapter::new(os_tts_caps(), store, local_synth)));
+            chain.push("os-tts");
         }
     }
     router.register_chain(Capability::Tts, CostClass::Metered, &chain);
@@ -492,8 +538,8 @@ fn runtime_tts_request_streaming(env: &Envelope, presentation: &Presentation) ->
 /// envelope. The runtime never receives provider credentials; it sends only
 /// text + voice/provider preference. A fresh router per serialized chunk keeps
 /// the accept-loop thread ownership simple while reusing the production cloud
-/// chain (Gemini 3.1 -> Gemini 2.5) or the explicitly selected Windows voice,
-/// plus the same file-backed AudioStore.
+/// chain (Gemini primary -> Gemini fallback -> emergency Windows voice) or the
+/// explicitly selected Windows voice, plus the same file-backed AudioStore.
 fn runtime_tts_request_to_speech(
     env: &Envelope,
     audio_store: &Arc<AudioStore>,
@@ -507,12 +553,18 @@ fn runtime_tts_request_to_speech(
         .get("voice")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("profile:neutral:adult");
-    runtime_tts_request_to_speech_with_synth(
-        env,
-        audio_store,
-        &gemini,
-        Box::new(WindowsSynthesizer::from_voice_setting(voice_setting)),
-    )
+    let provider_id = env
+        .data
+        .get("providerId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
+    let local_synth: Box<dyn Synthesizer> = if provider_id == "system" {
+        Box::new(WindowsSynthesizer::from_voice_setting(voice_setting))
+    } else {
+        Box::new(WindowsSynthesizer::fallback_default())
+    };
+    runtime_tts_request_to_speech_with_synth(env, audio_store, &gemini, local_synth)
 }
 
 fn runtime_voice_route_reason(
@@ -522,6 +574,9 @@ fn runtime_voice_route_reason(
     cloud_voice_configured: bool,
     route_audit: &[String],
 ) -> &'static str {
+    if provider_id == "auto" && !cloud_voice_configured {
+        return WindowsSynthesizer::failure_reason(text, voice);
+    }
     if provider_id != "system" && !cloud_voice_configured {
         return "provider-credential-required";
     }
@@ -549,6 +604,25 @@ fn runtime_voice_route_reason(
             .any(|entry| entry.contains("PROVIDER gemini-tts") && entry.contains("(RateLimited)"))
     {
         "provider-rate-limited"
+    } else if cloud_voice_configured
+        && route_audit.iter().any(|entry| {
+            entry.contains("PROVIDER gemini-tts") && entry.contains("(InvalidRequest)")
+        })
+    {
+        "provider-invalid-request"
+    } else if cloud_voice_configured
+        && route_audit.iter().any(|entry| {
+            entry.contains("PROVIDER gemini-tts") && entry.contains("(InvalidResponse)")
+        })
+    {
+        "provider-invalid-response"
+    } else if cloud_voice_configured
+        && route_audit.iter().any(|entry| {
+            entry.contains("PROVIDER gemini-tts")
+                && (entry.contains("(ElevatedErrorRate)") || entry.contains("(Timeout)"))
+        })
+    {
+        "provider-service-error"
     } else if provider_id == "system" {
         WindowsSynthesizer::failure_reason(text, voice)
     } else {
@@ -597,8 +671,10 @@ fn runtime_tts_request_to_speech_with_synth(
     } else {
         gemini.clone()
     };
-    if provider_id != "system" && selected_gemini.is_none() {
-        eprintln!("[kernel] [voice] cloud TTS requested without Gemini credential; local fallback disabled");
+    if provider_id == "gemini" && selected_gemini.is_none() {
+        eprintln!(
+            "[kernel] [voice] Gemini-only TTS requires a credential; local fallback disabled"
+        );
     }
 
     let model = gemini_tts::supported_model(
@@ -679,13 +755,162 @@ fn runtime_tts_request_to_speech_with_synth(
     Some(speech)
 }
 
+type SharedSkillRuntime = Arc<Mutex<Option<SkillRuntime>>>;
+
+fn configured_skill_roots() -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(value) = std::env::var_os("OCP_SKILL_ROOTS") {
+        roots.extend(std::env::split_paths(&value));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let store_runtime_root = std::path::PathBuf::from(appdata)
+            .join("Godot")
+            .join("app_userdata")
+            .join("OCP Desktop Runtime")
+            .join("packages")
+            .join("skills")
+            .join(".runtime");
+        if store_runtime_root.is_dir() {
+            roots.push(store_runtime_root);
+        }
+    }
+    let default_root = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|path| path.join("OCP").join("skills"))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .map(|path| path.join(".ocp").join("skills"))
+        });
+    if let Some(root) = default_root.filter(|path| path.is_dir()) {
+        roots.push(root);
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+#[cfg(feature = "skill-mcp-host")]
+fn configured_skill_mcp_data_root() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("OCP_SKILL_MCP_DATA_ROOT") {
+        return std::path::PathBuf::from(path);
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|path| path.join("OCP").join("skill-mcp-data"))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .map(|path| path.join(".ocp").join("skill-mcp-data"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("ocp-skill-mcp-data"))
+}
+
+fn load_production_skill_runtime() -> Option<SkillRuntime> {
+    let roots = configured_skill_roots();
+    if roots.is_empty() {
+        println!("[kernel] Skills catalog: no configured roots; execution backends remain off");
+        return None;
+    }
+    let process_executor = match ProcessSkillExecutor::auto() {
+        Ok(executor) => executor,
+        Err(error) => {
+            eprintln!("[kernel] Skills executor setup unavailable: {error}");
+            return None;
+        }
+    };
+    #[cfg(feature = "skill-mcp-host")]
+    let executor: Box<dyn SkillExecutor> = Box::new(HostSkillExecutor::production(
+        process_executor,
+        configured_skill_mcp_data_root(),
+        Duration::from_secs(15),
+    ));
+    #[cfg(not(feature = "skill-mcp-host"))]
+    let executor: Box<dyn SkillExecutor> = Box::new(process_executor);
+
+    match SkillRuntime::discover(&roots, executor) {
+        Ok((runtime, rejected)) => {
+            let tools = runtime.tool_info();
+            println!(
+                "[kernel] Skills catalog: roots={} reviewed_tools={} (metadata only; workers off)",
+                roots.len(),
+                tools.len()
+            );
+            for item in rejected {
+                eprintln!(
+                    "[kernel] Skill ignored at {}: {}",
+                    item.path.display(),
+                    item.reason
+                );
+            }
+            if tools.is_empty() {
+                None
+            } else {
+                Some(runtime)
+            }
+        }
+        Err(error) => {
+            eprintln!("[kernel] Skills catalog unavailable: {error}");
+            None
+        }
+    }
+}
+
+fn skill_catalog_change_action(env: &Envelope) -> Option<&str> {
+    if env.event_type != "ocp.runtime.skill-catalog-changed"
+        || env
+            .data
+            .get("schemaVersion")
+            .and_then(serde_json::Value::as_u64)
+            != Some(1)
+    {
+        return None;
+    }
+    let package_id = env.data.get("packageId")?.as_str()?.trim();
+    let version = env.data.get("version")?.as_str()?.trim();
+    let action = env.data.get("action")?.as_str()?.trim();
+    if !package_id.starts_with("skill.")
+        || package_id.len() > 160
+        || package_id.contains('/')
+        || package_id.contains('\\')
+        || package_id.contains("..")
+        || version.is_empty()
+        || version.len() > 64
+        || !matches!(action, "installed" | "invalidating" | "uninstalled")
+    {
+        return None;
+    }
+    Some(action)
+}
+
+fn apply_skill_catalog_change(env: &Envelope, skill_runtime: &SharedSkillRuntime) -> bool {
+    let Some(action) = skill_catalog_change_action(env) else {
+        return false;
+    };
+    let mut runtime = skill_runtime.lock().expect("skill runtime lock");
+    if action == "invalidating" {
+        *runtime = None;
+        println!("[kernel] Skills catalog invalidated before Store uninstall");
+    } else {
+        *runtime = load_production_skill_runtime();
+        let tools = runtime
+            .as_ref()
+            .map_or(0, |catalog| catalog.tool_info().len());
+        println!("[kernel] Skills catalog refreshed action={action} reviewed_tools={tools}");
+    }
+    true
+}
+
 /// Run one secure OpenAI-compatible chat turn for RuntimeV3. The API key is
 /// resolved in Kernel from the OS keystore and never crosses IPC into Godot.
 /// The wire contract intentionally uses the widely-supported Chat Completions
 /// shape through `OpenRouterAdapter::with_base_url`, so OpenAI-compatible
 /// gateways can be selected by base URL + model without adding vendor code to
 /// the presentation layer.
-fn runtime_cloud_ai_request_to_response(env: &Envelope) -> Option<Envelope> {
+fn runtime_cloud_ai_request_to_response(
+    env: &Envelope,
+    skill_runtime: Option<&mut SkillRuntime>,
+) -> Option<Envelope> {
     if env.event_type != "ocp.runtime.ai-requested" {
         return None;
     }
@@ -696,16 +921,133 @@ fn runtime_cloud_ai_request_to_response(env: &Envelope) -> Option<Envelope> {
         .unwrap_or("openai-compatible")
         .trim()
         .to_ascii_lowercase();
-    let credential = std::env::var("OPENAI_COMPATIBLE_API_KEY")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| OsKeystoreCredentialStore::new("ocp-ai-provider").get(&provider_id));
-    runtime_cloud_ai_request_to_response_with_credential(env, credential.as_deref())
+    let credential = if provider_id == "chatgpt-plan" {
+        // ChatGPT-plan OAuth must never fall back to an API-key environment
+        // variable. The selected profile's short-lived access token is kept
+        // in the OS keystore under its distinct provider id.
+        OsKeystoreCredentialStore::new("ocp-ai-provider").get("chatgpt-plan")
+    } else {
+        std::env::var("OPENAI_COMPATIBLE_API_KEY")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| OsKeystoreCredentialStore::new("ocp-ai-provider").get(&provider_id))
+    };
+    runtime_cloud_ai_request_to_response_with_credential_and_skills(
+        env,
+        credential.as_deref(),
+        skill_runtime,
+    )
 }
 
+fn parse_semantic_emotion_response(raw: &str) -> (String, Option<serde_json::Value>) {
+    let trimmed = raw.trim();
+    let candidate = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```JSON"))
+        .unwrap_or(trimmed)
+        .strip_suffix("```")
+        .unwrap_or(trimmed)
+        .trim();
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(candidate) else {
+        return (trimmed.to_owned(), None);
+    };
+    let Some(object) = value.as_object() else {
+        return (trimmed.to_owned(), None);
+    };
+    let text = object
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if text.is_empty() {
+        return (trimmed.to_owned(), None);
+    }
+    let emotion = object
+        .get("emotion")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("neutral")
+        .trim()
+        .to_ascii_lowercase();
+    let allowed_emotion = ["neutral", "happy", "sad", "angry", "surprised", "excited"];
+    let emotion = if allowed_emotion.contains(&emotion.as_str()) {
+        emotion
+    } else {
+        "neutral".to_owned()
+    };
+    let intensity = object
+        .get("intensity")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.5)
+        .clamp(0.0, 1.0);
+    let gesture_raw = object
+        .get("gesture")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let allowed_gesture = ["wave", "nod", "shake", "think"];
+    let gesture = allowed_gesture
+        .contains(&gesture_raw.as_str())
+        .then_some(gesture_raw);
+    (
+        text.to_owned(),
+        Some(json!({
+            "schema": "semantic-emotion/1",
+            "emotion": emotion,
+            "intensity": intensity,
+            "gesture": gesture,
+            "source": "provider-structured-output",
+        })),
+    )
+}
+
+#[cfg(test)]
 fn runtime_cloud_ai_request_to_response_with_credential(
     env: &Envelope,
     credential: Option<&str>,
+) -> Option<Envelope> {
+    runtime_cloud_ai_request_to_response_with_credential_and_skills(env, credential, None)
+}
+
+/// Deterministic, intentionally narrow fast path: routine greetings should
+/// not advertise every installed Skill to cloud providers. This prevents
+/// unnecessary tool-schema negotiation for plain conversation while keeping
+/// reviewed Skill invocation available for all substantive requests.
+fn is_plain_greeting_without_skill_intent(prompt: &str) -> bool {
+    let normalized = prompt
+        .trim()
+        .trim_end_matches(|c: char| c.is_ascii_punctuation() || matches!(c, '。' | '！' | '？'))
+        .trim()
+        .to_lowercase();
+    matches!(
+        normalized.as_str(),
+        "สวัสดี"
+            | "สวัสดีครับ"
+            | "สวัสดีค่ะ"
+            | "สวัสดี วันนี้เป็นอย่างไรบ้าง"
+            | "สวัสดี วันนี้เป็นอย่างไรบ้างครับ"
+            | "สวัสดี วันนี้เป็นอย่างไรบ้างค่ะ"
+            | "สวัสดี ช่วยแนะนำตัวเองหน่อย"
+            | "สวัสดี ช่วยแนะนำตัวเองหน่อยครับ"
+            | "สวัสดี ช่วยแนะนำตัวเองหน่อยค่ะ"
+            | "ช่วยแนะนำตัวเองหน่อย"
+            | "hi"
+            | "hello"
+            | "hey"
+            | "hello there"
+            | "hi how are you"
+            | "hello how are you"
+            | "how are you"
+            | "good morning"
+            | "good afternoon"
+            | "good evening"
+    )
+}
+
+fn runtime_cloud_ai_request_to_response_with_credential_and_skills(
+    env: &Envelope,
+    credential: Option<&str>,
+    skill_runtime: Option<&mut SkillRuntime>,
 ) -> Option<Envelope> {
     if env.event_type != "ocp.runtime.ai-requested" {
         return None;
@@ -760,6 +1102,11 @@ fn runtime_cloud_ai_request_to_response_with_credential(
         .and_then(|value| u32::try_from(value).ok())
         .unwrap_or(1024)
         .clamp(16, 16_384);
+    let semantic_emotion_enabled = env
+        .data
+        .get("semanticEmotionEnabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
 
     let failure = |error: String| {
         Envelope::new(
@@ -781,41 +1128,121 @@ fn runtime_cloud_ai_request_to_response_with_credential(
         return failure("Cloud AI request is missing message id or prompt".to_owned());
     }
     if base_url.is_empty() || model.is_empty() {
-        return failure("OpenAI-compatible Base URL and model are required".to_owned());
+        return failure(if provider_id == "chatgpt-plan" {
+            "ChatGPT-plan model is required".to_owned()
+        } else {
+            "OpenAI-compatible Base URL and model are required".to_owned()
+        });
     }
-    if !base_url.to_ascii_lowercase().starts_with("https://") {
+    if provider_id == "chatgpt-plan" {
+        if base_url.trim_end_matches('/') != "https://api.openai.com/v1" {
+            return failure("ChatGPT-plan requests must use https://api.openai.com/v1".to_owned());
+        }
+    } else if !base_url.to_ascii_lowercase().starts_with("https://") {
         return failure("OpenAI-compatible cloud Base URL must use HTTPS".to_owned());
     }
     let Some(token) = credential.filter(|value| !value.trim().is_empty()) else {
-        return failure("OpenAI-compatible API key is not configured".to_owned());
+        return failure(if provider_id == "chatgpt-plan" {
+            "ChatGPT account is not connected or its access token is unavailable".to_owned()
+        } else {
+            "OpenAI-compatible API key is not configured".to_owned()
+        });
     };
 
-    let adapter = OpenRouterAdapter::with_base_url(
-        provider_id.clone(),
-        base_url,
-        model,
-        Duration::from_secs(timeout_seconds),
-    );
+    let adapter: Box<dyn ProviderAdapter> = if provider_id == "chatgpt-plan" {
+        Box::new(ChatGptPlanAdapter::with_base_url(
+            base_url,
+            model,
+            Duration::from_secs(timeout_seconds),
+        ))
+    } else {
+        Box::new(OpenRouterAdapter::with_base_url(
+            provider_id.clone(),
+            base_url,
+            model,
+            Duration::from_secs(timeout_seconds),
+        ))
+    };
     let request = RouterRequest {
         request_id: uuid::Uuid::now_v7(),
         correlation_id: env.id,
         capability: Capability::Chat,
         messages: {
-            let mut messages = Vec::with_capacity(if system_prompt.is_empty() { 1 } else { 2 });
-            if !system_prompt.is_empty() {
+            let mut messages = Vec::with_capacity(26);
+            let mut effective_system_prompt = system_prompt.to_owned();
+            if semantic_emotion_enabled {
+                if !effective_system_prompt.is_empty() {
+                    effective_system_prompt.push_str("\n\n");
+                }
+                effective_system_prompt.push_str(
+                    "Response envelope: return ONLY one valid JSON object with keys text, emotion, intensity, gesture. text contains the complete user-facing reply. emotion must be one of neutral, happy, sad, angry, surprised, excited. intensity is a number 0..1. gesture is null or one of wave, nod, shake, think. Gesture/emotion are descriptive suggestions only and never permissions or tool commands. Do not wrap the JSON in Markdown fences."
+                );
+            }
+            if !effective_system_prompt.is_empty() {
                 messages.push(Message {
                     role: Role::System,
                     content: vec![ContentPart::Text {
-                        value: system_prompt.to_owned(),
+                        value: effective_system_prompt,
                     }],
                 });
             }
-            messages.push(Message {
-                role: Role::User,
-                content: vec![ContentPart::Text {
-                    value: prompt.to_owned(),
-                }],
+
+            // ChatGPT-plan HTTP requests cannot rely on persistent server-side
+            // conversation state. Runtime may therefore attach a bounded full
+            // chat projection. Other cloud providers also accept this neutral
+            // history without changing their credential or routing policy.
+            if let Some(history) = env
+                .data
+                .get("history")
+                .and_then(serde_json::Value::as_array)
+            {
+                for entry in history
+                    .iter()
+                    .rev()
+                    .take(24)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                {
+                    let Some(object) = entry.as_object() else {
+                        continue;
+                    };
+                    let role = match object.get("role").and_then(serde_json::Value::as_str) {
+                        Some("assistant") => Role::Assistant,
+                        Some("user") => Role::User,
+                        _ => continue,
+                    };
+                    let text = object
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .trim();
+                    if text.is_empty() || text.len() > 8_000 {
+                        continue;
+                    }
+                    messages.push(Message {
+                        role,
+                        content: vec![ContentPart::Text {
+                            value: text.to_owned(),
+                        }],
+                    });
+                }
+            }
+            let already_has_prompt = messages.last().is_some_and(|message| {
+                message.role == Role::User
+                    && message
+                        .content
+                        .iter()
+                        .any(|part| matches!(part, ContentPart::Text { value } if value == prompt))
             });
+            if !already_has_prompt {
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentPart::Text {
+                        value: prompt.to_owned(),
+                    }],
+                });
+            }
             messages
         },
         memory_excerpts: vec![],
@@ -833,9 +1260,60 @@ fn runtime_cloud_ai_request_to_response_with_credential(
         limits: Limits { max_output_tokens },
     };
 
-    match adapter.invoke(&request, Some(token)) {
+    let mut used_skill_tool: Option<String> = None;
+    let response_result = if let Some(runtime) = skill_runtime {
+        if is_plain_greeting_without_skill_intent(prompt) {
+            // No tools, grants or executable Skill path in plain greetings.
+            // Provider can answer naturally; used_skill_tool stays None.
+            adapter
+                .invoke(&request, Some(token))
+                .map_err(|error| format!("AI provider request failed: {error:?}"))
+        } else {
+            match run_provider_turn(runtime, adapter.as_ref(), &request, Some(token)) {
+                Ok(TurnOutcome::Completed {
+                    response,
+                    used_tool,
+                }) => {
+                    used_skill_tool = used_tool;
+                    Ok(response)
+                }
+                Ok(TurnOutcome::ConsentRequired(prompt)) => {
+                    return Envelope::new(
+                    "ocp.runtime.ai-response",
+                    "kernel",
+                    json!({
+                        "messageId": message_id,
+                        "providerId": provider_id,
+                        "model": model,
+                        "ok": false,
+                        "error": "skill-consent-required",
+                        "skillConsent": {
+                            "promptId": prompt.id(),
+                            "skillId": prompt.skill_id(),
+                            "risk": format!("{:?}", prompt.risk()).to_ascii_lowercase(),
+                            "requirement": format!("{:?}", prompt.requirement()).to_ascii_lowercase(),
+                            "request": format!("{:?}", prompt.request()),
+                        }
+                    }),
+                )
+                .ok()
+                .map(|reply| reply.with_correlation(env.id));
+                }
+                Err(TurnError::Provider(message)) => {
+                    Err(format!("AI provider request failed: {message}"))
+                }
+                Err(error) => Err(format!("Skill tool orchestration failed: {error}")),
+            }
+        }
+    } else {
+        adapter
+            .invoke(&request, Some(token))
+            .map_err(|error| format!("{} request failed: {error:?}", provider_id))
+    };
+
+    match response_result {
         Ok(response) => {
-            let text = response
+            let raw_text = response
                 .content
                 .iter()
                 .filter_map(|part| match part {
@@ -846,9 +1324,14 @@ fn runtime_cloud_ai_request_to_response_with_credential(
                 .join("\n")
                 .trim()
                 .to_owned();
-            if text.is_empty() {
+            if raw_text.is_empty() {
                 return failure("OpenAI-compatible provider returned an empty response".to_owned());
             }
+            let (text, semantic_emotion) = if semantic_emotion_enabled {
+                parse_semantic_emotion_response(&raw_text)
+            } else {
+                (raw_text, None)
+            };
             Envelope::new(
                 "ocp.runtime.ai-response",
                 "kernel",
@@ -858,12 +1341,17 @@ fn runtime_cloud_ai_request_to_response_with_credential(
                     "model": response.model_id,
                     "ok": true,
                     "text": text,
+                    "semanticEmotion": semantic_emotion,
+                    // Filled only after the reviewed Skill Runtime actually
+                    // completed the authorized tool invocation. Never infer
+                    // provenance from the model response or user prompt.
+                    "usedSkillTool": used_skill_tool,
                 }),
             )
             .ok()
             .map(|reply| reply.with_correlation(env.id))
         }
-        Err(error) => failure(format!("OpenAI-compatible request failed: {error:?}")),
+        Err(error) => failure(error),
     }
 }
 
@@ -1024,6 +1512,8 @@ fn write_explicit_long_term_memory(
 fn update_relationship_memory(
     store: &mut impl MemoryStore,
     companion_id: &str,
+    message_id: &str,
+    user_text: &str,
 ) -> Result<(uuid::Uuid, u64), String> {
     let scope = MemoryScope::Companion(companion_id.to_owned());
     let listed = store
@@ -1039,6 +1529,7 @@ fn update_relationship_memory(
 
     let mut previous_turn_count = 0_u64;
     let mut old_relationship_ids = Vec::new();
+    let mut learned_preferences: Vec<serde_json::Value> = Vec::new();
     for record in listed.records {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&record.content) else {
             continue;
@@ -1052,16 +1543,99 @@ fn update_relationship_memory(
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0),
         );
+        if let Some(items) = value
+            .get("learnedPreferences")
+            .and_then(serde_json::Value::as_array)
+        {
+            for item in items.iter().take(16) {
+                if item
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+                {
+                    learned_preferences.push(item.clone());
+                }
+            }
+        }
         old_relationship_ids.push(record.id);
     }
 
     let completed_turn_count = previous_turn_count.saturating_add(1);
+    if let Some(fact) = explicit_long_term_fact(user_text) {
+        let lower = fact.to_lowercase();
+        let preference_like = [
+            "ชอบ",
+            "ไม่ชอบ",
+            "โปรด",
+            "prefer",
+            "preferred",
+            "favorite",
+            "favourite",
+            "like ",
+            "dislike",
+        ]
+        .iter()
+        .any(|term| lower.contains(term));
+        if preference_like {
+            let duplicate = learned_preferences.iter().any(|item| {
+                item.get("text").and_then(serde_json::Value::as_str) == Some(fact.as_str())
+            });
+            if !duplicate {
+                learned_preferences.push(json!({
+                    "text": bounded_memory_text(&fact, 600),
+                    "sourceMessageId": bounded_memory_text(message_id, 160),
+                    "provenance": "explicit-user-memory-command",
+                }));
+                if learned_preferences.len() > 16 {
+                    let drain = learned_preferences.len() - 16;
+                    learned_preferences.drain(0..drain);
+                }
+            }
+        }
+    }
+
+    let familiarity_score =
+        ((completed_turn_count.min(50) as f64) / 50.0 * 1000.0).round() / 1000.0;
+    let milestone_thresholds = [1_u64, 10, 25, 50, 100, 250, 500];
+    let milestones: Vec<_> = milestone_thresholds
+        .iter()
+        .copied()
+        .filter(|threshold| completed_turn_count >= *threshold)
+        .map(|threshold| {
+            json!({
+                "id": format!("completed-turns-{threshold}"),
+                "atTurn": threshold,
+                "provenance": "completed-turn-count-v1",
+            })
+        })
+        .collect();
     let content = json!({
         "kind": "relationship-state",
+        "schemaVersion": 2,
         "completedTurnCount": completed_turn_count,
         "lastInteractionAt": Utc::now().to_rfc3339(),
+        "familiarity": {
+            "score": familiarity_score,
+            "provenance": "completed-turn-count-v1",
+            "fullScaleTurns": 50,
+        },
+        "trust": {
+            "score": serde_json::Value::Null,
+            "provenance": "not-inferred",
+        },
+        "sharedHistoryMilestones": milestones,
+        "learnedPreferences": learned_preferences,
     })
     .to_string();
+    let sensitive = serde_json::from_str::<serde_json::Value>(&content)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("learnedPreferences")
+                .and_then(serde_json::Value::as_array)
+                .map(|items| !items.is_empty())
+        })
+        .unwrap_or(false);
     let outcome = store
         .write(
             &runtime_memory_caller(),
@@ -1069,8 +1643,8 @@ fn update_relationship_memory(
                 scope,
                 content,
                 content_type: MemoryContentType::ApplicationJson,
-                sensitive: false,
-                source: "runtime-v3-relationship".to_owned(),
+                sensitive,
+                source: "runtime-v3-relationship-v2".to_owned(),
             },
         )
         .map_err(|error| format!("write relationship memory failed: {error}"))?;
@@ -1486,7 +2060,7 @@ fn runtime_memory_turn_write_response(
                         Ok(record_id) => long_term_record_id = record_id,
                         Err(error) => derived_warnings.push(error),
                     }
-                    match update_relationship_memory(store, &companion_id) {
+                    match update_relationship_memory(store, &companion_id, message_id, &user_text) {
                         Ok((record_id, turn_count)) => {
                             relationship_record_id = Some(record_id);
                             relationship_turn_count = Some(turn_count);
@@ -1735,6 +2309,8 @@ fn start_runtime_asr(
     env: &Envelope,
     presentation: &Presentation,
 ) -> Option<(String, GeminiLiveAsrControl)> {
+    const READY_TIMEOUT: Duration = Duration::from_secs(6);
+
     let Some(session_id) = runtime_asr_session_id(env) else {
         push_runtime_asr_error(presentation, "invalid", env.id, "invalid-session-id");
         return None;
@@ -1749,10 +2325,94 @@ fn start_runtime_asr(
         return None;
     };
     let language_codes = runtime_asr_language_codes(env);
+    println!(
+        "[kernel][asr] start session={} languages={:?}",
+        session_id, language_codes
+    );
     let Ok((control, events)) = start_live_asr(api_key, language_codes) else {
         push_runtime_asr_error(presentation, &session_id, env.id, "asr-start-failed");
         return None;
     };
+
+    // Do not let Runtime stream microphone audio into a provider session whose
+    // websocket setup is still unresolved. In physical ARM64 testing the async
+    // pump could accept an ASR start, let Runtime finish the whole utterance,
+    // and never surface Ready/Final before the UI timeout. Hold this command
+    // handler until setupComplete (normally ~0.6 s), while subsequent PCM
+    // envelopes remain buffered on the local IPC connection.
+    let ready_started = Instant::now();
+    let mut ready = false;
+    while ready_started.elapsed() < READY_TIMEOUT {
+        match events.try_recv() {
+            Some(GeminiAsrEvent::Ready) => {
+                if let Some(envelope) =
+                    runtime_asr_event_envelope(&session_id, env.id, &GeminiAsrEvent::Ready)
+                {
+                    push(presentation, &envelope);
+                }
+                println!(
+                    "[kernel][asr] ready session={} wait_ms={}",
+                    session_id,
+                    ready_started.elapsed().as_millis()
+                );
+                ready = true;
+                break;
+            }
+            Some(GeminiAsrEvent::Error(reason)) => {
+                println!(
+                    "[kernel][asr] setup-error session={} reason={}",
+                    session_id, reason
+                );
+                if let Some(envelope) =
+                    runtime_asr_event_envelope(&session_id, env.id, &GeminiAsrEvent::Error(reason))
+                {
+                    push(presentation, &envelope);
+                }
+                let _ = control.close();
+                return None;
+            }
+            Some(GeminiAsrEvent::Closed) => {
+                println!("[kernel][asr] setup-closed session={}", session_id);
+                push_runtime_asr_error(
+                    presentation,
+                    &session_id,
+                    env.id,
+                    "asr-closed-before-ready",
+                );
+                let _ = control.close();
+                return None;
+            }
+            Some(other) => {
+                // Setup should only emit Ready/Error/Closed. Preserve any
+                // unexpected event for diagnostics rather than silently hiding it.
+                if let Some(envelope) = runtime_asr_event_envelope(&session_id, env.id, &other) {
+                    push(presentation, &envelope);
+                }
+            }
+            None => thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    if !ready {
+        println!(
+            "[kernel][asr] ready-timeout session={} timeout_ms={}",
+            session_id,
+            READY_TIMEOUT.as_millis()
+        );
+        let _ = control.close();
+        push_runtime_asr_error(presentation, &session_id, env.id, "asr-ready-timeout");
+        return None;
+    }
+
+    if !control.activity_start() {
+        let _ = control.close();
+        push_runtime_asr_error(
+            presentation,
+            &session_id,
+            env.id,
+            "asr-activity-start-failed",
+        );
+        return None;
+    }
 
     let pump_control = control.clone();
     let pump_presentation = Arc::clone(presentation);
@@ -1762,16 +2422,25 @@ fn start_runtime_asr(
         .name("ocp-runtime-asr-events".to_owned())
         .spawn(move || {
             while let Some(event) = events.recv() {
-                // Live transcription's inputTranscription is the finalized
-                // utterance. Some sessions do not emit turnComplete after a
-                // final transcript, so Final must terminate the provider turn
-                // as well or the worker/socket can remain open unnecessarily.
                 let terminal = matches!(
                     event,
                     GeminiAsrEvent::Final(_)
                         | GeminiAsrEvent::TurnComplete
                         | GeminiAsrEvent::Error(_)
                         | GeminiAsrEvent::Closed
+                );
+                let event_name = match &event {
+                    GeminiAsrEvent::Ready => "ready",
+                    GeminiAsrEvent::Interim(_) => "interim",
+                    GeminiAsrEvent::Final(_) => "final",
+                    GeminiAsrEvent::TurnComplete => "turn-complete",
+                    GeminiAsrEvent::Interrupted => "interrupted",
+                    GeminiAsrEvent::Error(_) => "error",
+                    GeminiAsrEvent::Closed => "closed",
+                };
+                println!(
+                    "[kernel][asr] event session={} kind={}",
+                    pump_session_id, event_name
                 );
                 if let Some(envelope) =
                     runtime_asr_event_envelope(&pump_session_id, correlation_id, &event)
@@ -1790,8 +2459,14 @@ fn start_runtime_asr(
         push_runtime_asr_error(presentation, &session_id, env.id, "asr-pump-start-failed");
         return None;
     }
-    let _ = control.activity_start();
+
     Some((session_id, control))
+}
+
+/// A failed ASR start has already produced its authoritative error. Audio/end
+/// events from that same session must not emit misleading invalid-frame errors.
+fn is_failed_asr_followup(env: &Envelope, failed_session: Option<&str>) -> bool {
+    failed_session.is_some_and(|id| runtime_asr_session_id(env).as_deref() == Some(id))
 }
 
 fn runtime_asr_audio(env: &Envelope, active: &Option<(String, GeminiLiveAsrControl)>) -> bool {
@@ -1838,6 +2513,54 @@ fn runtime_asr_end(env: &Envelope, active: &Option<(String, GeminiLiveAsrControl
 
 const RUNTIME_LIVE_VOICE_MAX_PCM_BYTES: usize = 64 * 1024;
 const RUNTIME_LIVE_VOICE_AUDIO_EVENT_BYTES: usize = 32 * 1024;
+
+#[derive(Clone)]
+enum RuntimeLiveVoiceControl {
+    Gemini(GeminiLiveVoiceControl),
+    OpenAi(OpenAiRealtimeVoiceControl),
+}
+
+impl RuntimeLiveVoiceControl {
+    fn activity_start(&self) -> bool {
+        match self {
+            Self::Gemini(control) => control.activity_start(),
+            Self::OpenAi(control) => control.activity_start(),
+        }
+    }
+
+    fn send_pcm16(&self, pcm: Vec<u8>) -> bool {
+        match self {
+            Self::Gemini(control) => control.send_pcm16(pcm),
+            Self::OpenAi(control) => control.send_pcm16(pcm),
+        }
+    }
+
+    fn activity_end(&self) -> bool {
+        match self {
+            Self::Gemini(control) => control.activity_end(),
+            Self::OpenAi(control) => control.activity_end(),
+        }
+    }
+
+    fn close(&self) -> bool {
+        match self {
+            Self::Gemini(control) => control.close(),
+            Self::OpenAi(control) => control.close(),
+        }
+    }
+}
+
+fn runtime_live_voice_provider_id(env: &Envelope) -> &str {
+    match env
+        .data
+        .get("providerId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+    {
+        Some("openai-realtime") => "openai-realtime",
+        _ => "gemini-live",
+    }
+}
 
 fn runtime_live_voice_instruction(env: &Envelope) -> String {
     env.data
@@ -1910,6 +2633,66 @@ fn runtime_live_voice_event_envelopes(
     out
 }
 
+fn runtime_openai_live_voice_event_envelopes(
+    session_id: &str,
+    correlation_id: Uuid,
+    event: &OpenAiRealtimeVoiceEvent,
+) -> Vec<Envelope> {
+    let mut out = Vec::new();
+    let mut push_one = |event_type: &str, data: serde_json::Value| {
+        if let Ok(envelope) = Envelope::new(event_type, "kernel", data) {
+            out.push(envelope.with_correlation(correlation_id));
+        }
+    };
+    match event {
+        OpenAiRealtimeVoiceEvent::Ready => push_one(
+            "ocp.voice.live-ready",
+            json!({
+                "sessionId": session_id,
+                "modelId": OPENAI_REALTIME_MODEL,
+                "inputSampleRate": OPENAI_REALTIME_INPUT_RATE,
+                "outputSampleRate": OPENAI_REALTIME_OUTPUT_RATE,
+            }),
+        ),
+        OpenAiRealtimeVoiceEvent::InputTranscript(text) => push_one(
+            "ocp.voice.live-input-transcript",
+            json!({"sessionId": session_id, "text": text}),
+        ),
+        OpenAiRealtimeVoiceEvent::OutputTranscript(text) => push_one(
+            "ocp.voice.live-output-transcript",
+            json!({"sessionId": session_id, "text": text}),
+        ),
+        OpenAiRealtimeVoiceEvent::Audio(audio) => {
+            for chunk in audio.chunks(RUNTIME_LIVE_VOICE_AUDIO_EVENT_BYTES) {
+                push_one(
+                    "ocp.voice.live-audio-chunk",
+                    json!({
+                        "sessionId": session_id,
+                        "audioBase64": base64::engine::general_purpose::STANDARD.encode(chunk),
+                        "sampleRate": OPENAI_REALTIME_OUTPUT_RATE,
+                    }),
+                );
+            }
+        }
+        OpenAiRealtimeVoiceEvent::TurnComplete => push_one(
+            "ocp.voice.live-turn-complete",
+            json!({"sessionId": session_id}),
+        ),
+        OpenAiRealtimeVoiceEvent::Interrupted => push_one(
+            "ocp.voice.live-interrupted",
+            json!({"sessionId": session_id}),
+        ),
+        OpenAiRealtimeVoiceEvent::Error(reason) => push_one(
+            "ocp.voice.live-error",
+            json!({"sessionId": session_id, "reasonCode": reason}),
+        ),
+        OpenAiRealtimeVoiceEvent::Closed => {
+            push_one("ocp.voice.live-closed", json!({"sessionId": session_id}))
+        }
+    }
+    out
+}
+
 fn push_runtime_live_voice_error(
     presentation: &Presentation,
     session_id: &str,
@@ -1928,11 +2711,82 @@ fn push_runtime_live_voice_error(
 fn start_runtime_live_voice(
     env: &Envelope,
     presentation: &Presentation,
-) -> Option<(String, GeminiLiveVoiceControl)> {
+) -> Option<(String, RuntimeLiveVoiceControl)> {
     let Some(session_id) = runtime_asr_session_id(env) else {
         push_runtime_live_voice_error(presentation, "invalid", env.id, "invalid-live-session-id");
         return None;
     };
+    let instruction = runtime_live_voice_instruction(env);
+    let provider_id = runtime_live_voice_provider_id(env);
+    // Only documented, bounded locale hints are passed to the Gemini session.
+    // An absent hint preserves the provider's original auto-detect behavior.
+    let input_language_code = env
+        .data
+        .get("inputLanguageCode")
+        .and_then(serde_json::Value::as_str)
+        .filter(|locale| matches!(*locale, "th-TH" | "en-US"))
+        .unwrap_or("");
+    let correlation_id = env.id;
+
+    if provider_id == "openai-realtime" {
+        let credential = std::env::var("OPENAI_REALTIME_API_KEY")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| OsKeystoreCredentialStore::new("ocp-ai-provider").get("openai-realtime"));
+        let Some(api_key) = credential else {
+            push_runtime_live_voice_error(
+                presentation,
+                &session_id,
+                env.id,
+                "provider-credential-required",
+            );
+            return None;
+        };
+        let Ok((control, events)) = start_openai_realtime_voice(api_key, instruction) else {
+            push_runtime_live_voice_error(
+                presentation,
+                &session_id,
+                env.id,
+                "live-voice-start-failed",
+            );
+            return None;
+        };
+        let pump_presentation = Arc::clone(presentation);
+        let pump_session_id = session_id.clone();
+        let spawn = thread::Builder::new()
+            .name("ocp-runtime-openai-realtime-events".to_owned())
+            .spawn(move || {
+                while let Some(event) = events.recv() {
+                    let terminal = matches!(
+                        event,
+                        OpenAiRealtimeVoiceEvent::Error(_) | OpenAiRealtimeVoiceEvent::Closed
+                    );
+                    for envelope in runtime_openai_live_voice_event_envelopes(
+                        &pump_session_id,
+                        correlation_id,
+                        &event,
+                    ) {
+                        push(&pump_presentation, &envelope);
+                    }
+                    if terminal {
+                        break;
+                    }
+                }
+                events.join();
+            });
+        if spawn.is_err() {
+            let _ = control.close();
+            push_runtime_live_voice_error(
+                presentation,
+                &session_id,
+                env.id,
+                "live-voice-pump-start-failed",
+            );
+            return None;
+        }
+        return Some((session_id, RuntimeLiveVoiceControl::OpenAi(control)));
+    }
+
     let Some(api_key) = gemini_key() else {
         push_runtime_live_voice_error(
             presentation,
@@ -1942,15 +2796,12 @@ fn start_runtime_live_voice(
         );
         return None;
     };
-    let instruction = runtime_live_voice_instruction(env);
-    let Ok((control, events)) = start_live_voice(api_key, instruction) else {
+    let Ok((control, events)) = start_live_voice(api_key, instruction, input_language_code) else {
         push_runtime_live_voice_error(presentation, &session_id, env.id, "live-voice-start-failed");
         return None;
     };
-
     let pump_presentation = Arc::clone(presentation);
     let pump_session_id = session_id.clone();
-    let correlation_id = env.id;
     let spawn = thread::Builder::new()
         .name("ocp-runtime-live-voice-events".to_owned())
         .spawn(move || {
@@ -1980,12 +2831,12 @@ fn start_runtime_live_voice(
         );
         return None;
     }
-    Some((session_id, control))
+    Some((session_id, RuntimeLiveVoiceControl::Gemini(control)))
 }
 
 fn runtime_live_voice_audio(
     env: &Envelope,
-    active: &Option<(String, GeminiLiveVoiceControl)>,
+    active: &Option<(String, RuntimeLiveVoiceControl)>,
 ) -> bool {
     let Some(session_id) = runtime_asr_session_id(env) else {
         return false;
@@ -2020,7 +2871,7 @@ fn runtime_live_voice_audio(
 
 fn runtime_live_voice_activity(
     env: &Envelope,
-    active: &Option<(String, GeminiLiveVoiceControl)>,
+    active: &Option<(String, RuntimeLiveVoiceControl)>,
     start: bool,
 ) -> bool {
     let Some(session_id) = runtime_asr_session_id(env) else {
@@ -2077,6 +2928,8 @@ struct Pipeline {
     manager: CompanionManager,
     handler: EngineHandler,
     activity: ActivityContextEngine,
+    #[cfg(feature = "proactive-companion-v1")]
+    proactive: KernelProactiveCompanion,
 }
 
 type SharedPipeline = Arc<Mutex<Pipeline>>;
@@ -2093,12 +2946,39 @@ fn stamp_companion(mut env: Envelope, companion_id: &str) -> Envelope {
     env
 }
 
+fn qa_foreground_diagnostic(value: &str) {
+    if std::env::var_os("OCP_QA_FOREGROUND_DIAGNOSTIC").is_none() {
+        return;
+    }
+    let Some(path) = std::env::var_os("OCP_QA_FOREGROUND_DIAGNOSTIC_PATH") else {
+        return;
+    };
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{value}");
+    }
+}
+
 /// The integrated event pipeline: mirror lifecycle outcomes, interpret
 /// telemetry into activity state, route targeted/subscribed deliveries, and
 /// drive the staggered scheduler until quiet — pushing every emitted fact to
 /// the runtime.
 fn process_fact(env: &Envelope, presentation: &Presentation, pipeline: &SharedPipeline) {
     let mut p = pipeline.lock().expect("pipeline lock");
+
+    #[cfg(feature = "proactive-companion-v1")]
+    if env.event_type == PREFERENCES_EVENT_TYPE {
+        match p.proactive.apply_runtime_preferences(env) {
+            Ok(()) => println!("[kernel] proactive preferences updated from authenticated Runtime"),
+            Err(error) => eprintln!("[kernel] proactive preferences rejected: {error}"),
+        }
+        // Policy/control-plane only. Never route into Companion behavior.
+        return;
+    }
 
     // 1. Lifecycle outcome mirroring (spawned/slept/woken/... — ADR-0013).
     p.manager.ingest_outcome(env);
@@ -2108,10 +2988,37 @@ fn process_fact(env: &Envelope, presentation: &Presentation, pipeline: &SharedPi
     //    runtime log for visibility.
     if env.event_type.starts_with("ocp.plugin.os-telemetry-") {
         if let Some(state_ev) = p.activity.handle_signal(env, Utc::now()) {
+            qa_foreground_diagnostic(&format!(
+                "activity_transition={}",
+                state_ev
+                    .data
+                    .get("newState")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown")
+            ));
             println!(
                 "[kernel] [activity] -> {} data={}",
                 state_ev.event_type, state_ev.data
             );
+            #[cfg(feature = "proactive-companion-v1")]
+            match p.proactive.evaluate_now(&state_ev) {
+                Ok(offers) => {
+                    qa_foreground_diagnostic(&format!("proactive_offers={}", offers.len()));
+                    for offer in offers {
+                        println!(
+                            "[kernel] [proactive] -> {} correlation={:?}",
+                            offer.event_type, offer.correlation_id
+                        );
+                        // Presentation-only: do not route proactive offers back
+                        // through Companion Manager / Behavior Engine.
+                        push(presentation, &offer);
+                    }
+                }
+                Err(error) => {
+                    qa_foreground_diagnostic("proactive_evaluation=error");
+                    eprintln!("[kernel] proactive evaluation suppressed: {error}");
+                }
+            }
             route_one(&mut p, presentation, &state_ev);
         }
     }
@@ -2166,7 +3073,144 @@ fn route_one(p: &mut Pipeline, presentation: &Presentation, env: &Envelope) {
     }
 }
 
+/// Optional, independent Host Bootstrap. Standard Input remains an interactive
+/// command channel and must NEVER receive this privileged secret.
+#[cfg(all(windows, feature = "agent-host-bootstrap"))]
+fn read_agent_host_bootstrap(
+) -> Result<Option<ocp_ipc::host_bootstrap::HostBootstrapPayload>, String> {
+    use ocp_ipc::host_bootstrap::{receive_once, BootstrapAudience, TrustedBootstrapProcess};
+    use std::time::Duration;
+
+    let pipe = match std::env::var("OCP_AGENT_BOOTSTRAP_PIPE") {
+        Ok(name) if !name.is_empty() => name,
+        Ok(_) => return Err("empty Agent bootstrap pipe".into()),
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(_) => return Err("Agent bootstrap pipe is invalid".into()),
+    };
+    let host = TrustedBootstrapProcess::parent_of_current()
+        .map_err(|_| "Host process identity unavailable")?;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "Agent bootstrap executor unavailable")?;
+    let payload = executor
+        .block_on(receive_once(
+            &pipe,
+            &host,
+            BootstrapAudience::Kernel,
+            // Match the Launcher's bounded 30s cold-start window. Keep
+            // OS-parent and process-identity authentication unchanged.
+            Duration::from_secs(30),
+        ))
+        .map_err(|_| "Host Agent bootstrap rejected")?;
+    let me = TrustedBootstrapProcess::from_os_process(std::process::id())
+        .map_err(|_| "Kernel OS identity unavailable")?;
+    if !payload.agent_server().is_some_and(|server| {
+        server.process_id() == me.process_id()
+            && server.process_start_time() == me.process_start_time()
+            && server.owner_sid() == me.owner_sid()
+    }) {
+        return Err("Agent bootstrap kernel identity mismatch".into());
+    }
+    Ok(Some(payload))
+}
+
+/// S1.1N: second Host-authenticated, secret-free Runtime process identity.
+#[cfg(all(windows, feature = "agent-host-bootstrap"))]
+fn read_agent_runtime_pin(
+    initial: &ocp_ipc::host_bootstrap::HostBootstrapPayload,
+) -> Result<ocp_ipc::host_bootstrap::TrustedBootstrapProcess, String> {
+    use ocp_ipc::host_bootstrap::TrustedBootstrapProcess;
+    use ocp_ipc::runtime_pin::receive_once;
+    use std::time::Duration;
+
+    let pipe = std::env::var("OCP_AGENT_RUNTIME_PIN_PIPE")
+        .map_err(|_| "missing private Runtime process pin pipe")?;
+    if pipe.is_empty() {
+        return Err("empty private Runtime process pin pipe".into());
+    }
+    let host = TrustedBootstrapProcess::parent_of_current()
+        .map_err(|_| "Launcher OS identity unavailable for Runtime process pin")?;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "Runtime process pin executor unavailable")?;
+    let pinned = executor
+        .block_on(receive_once(&pipe, &host, Duration::from_secs(10)))
+        .map_err(|_| "Private Runtime process identity rejected")?;
+    let kernel = initial
+        .agent_server()
+        .ok_or("Kernel Host bootstrap identity missing")?;
+    if pinned.owner_sid() != kernel.owner_sid()
+        || pinned.process_id() == kernel.process_id()
+        || pinned.process_id() == host.process_id()
+    {
+        return Err("Host Runtime identity violated process isolation".into());
+    }
+    Ok(pinned)
+}
+
 fn main() {
+    #[cfg(all(windows, feature = "agent-host-bootstrap"))]
+    let _agent_host_bootstrap = match read_agent_host_bootstrap() {
+        Ok(result) => result,
+        Err(message) => {
+            eprintln!("[kernel] {message}; Agent disabled");
+            std::process::exit(1);
+        }
+    };
+    // This is OS peer proof only. The live Agent listener and Task principal
+    // remain disabled until verified /v1/me + revocable lease gates are wired.
+    #[cfg(all(windows, feature = "agent-host-bootstrap"))]
+    let _trusted_agent_runtime_process = match _agent_host_bootstrap.as_ref() {
+        Some(bootstrap) => match read_agent_runtime_pin(bootstrap) {
+            Ok(pin) => Some(pin),
+            Err(message) => {
+                eprintln!("[kernel] {message}; Agent disabled");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+    // Optional Desktop OS process pin is received on a separate Launcher-only
+    // one-use pipe in its own worker; Kernel startup never waits for Electron.
+    #[cfg(all(windows, feature = "agent-task-preview"))]
+    if std::env::var_os("OCP_AGENT_DESKTOP_PIN_PIPE").is_some() {
+        if let Some(runtime) = _trusted_agent_runtime_process.as_ref() {
+            if let Err(reason) = agent_desktop_pin::start(runtime.clone()) {
+                eprintln!("[kernel] {reason}; Native Review disabled");
+            }
+        }
+    }
+    // The separate Agent-only listener is present only in an explicitly
+    // feature-enabled build with both Launcher-issued OS process proofs.
+    // It verifies Cloud /v1/me and handles scoped revocation, but deliberately
+    // exposes ZERO Task commands while the production action gate is HOLD.
+    #[cfg(all(windows, feature = "agent-host-bootstrap"))]
+    if let (Some(bootstrap), Some(runtime)) = (
+        _agent_host_bootstrap.as_ref(),
+        _trusted_agent_runtime_process.as_ref(),
+    ) {
+        if let Err(reason) = agent_live_gate::start(bootstrap, runtime) {
+            eprintln!("[kernel] {reason}; Agent disabled");
+            std::process::exit(1);
+        }
+    }
+    // S7: only a Launcher-authenticated Kernel with both OS process proofs
+    // may initialize the opt-in delegation host. No grants are minted here,
+    // and no new IPC commands or task execution paths are exposed.
+    #[cfg(all(
+        windows,
+        feature = "agent-host-bootstrap",
+        feature = "agent-delegation-experimental"
+    ))]
+    let _s7_delegation_host =
+        if _agent_host_bootstrap.is_some() && _trusted_agent_runtime_process.is_some() {
+            Some(ocp_kernel::agent_delegation_host::DelegationHost::new())
+        } else {
+            None
+        };
+
     let socket = std::env::var("OCP_IPC_SOCKET").unwrap_or_else(|_| "ocp-runtime".to_owned());
     let (token, generated) = match std::env::var("OCP_IPC_TOKEN") {
         Ok(t) if !t.is_empty() => (t, false),
@@ -2201,10 +3245,16 @@ fn main() {
         manager: CompanionManager::new(),
         handler: EngineHandler::new(),
         activity: ActivityContextEngine::new(default_interpreters()),
+        #[cfg(feature = "proactive-companion-v1")]
+        proactive: KernelProactiveCompanion::disabled_with_default_triggers()
+            .expect("static proactive defaults must be valid"),
     }));
     println!(
         "[kernel] integrated pipeline online: Companion Manager (ADR-0013) + per-companion Behavior Engines (I3) + Activity Context (I11) + OS sampler"
     );
+    // Phase 6.14: only metadata/reviewed tool descriptors load here. The
+    // process executor resolves its worker path but does not spawn anything.
+    let skill_runtime: SharedSkillRuntime = Arc::new(Mutex::new(load_production_skill_runtime()));
     // PHASE-6.5.2C: DESKTOP-WORLD-BOOT
     // Kernel owns exactly one Desktop World Runtime lifecycle.
     let desktop_world_bus = InProcessBus::new();
@@ -2368,7 +3418,24 @@ fn main() {
         let pipeline = Arc::clone(&pipeline);
         thread::spawn(move || loop {
             thread::sleep(Duration::from_secs(5));
-            if let Some((_title, process_name)) = ocp_os_sensors::foreground_window() {
+            let foreground = ocp_os_sensors::foreground_window();
+            if std::env::var_os("OCP_QA_FOREGROUND_DIAGNOSTIC").is_some() {
+                if let Some(path) = std::env::var_os("OCP_QA_FOREGROUND_DIAGNOSTIC_PATH") {
+                    use std::io::Write;
+                    if let Ok(mut file) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                    {
+                        let value = foreground
+                            .as_ref()
+                            .map(|(_, process_name)| process_name.as_str())
+                            .unwrap_or("none");
+                        let _ = writeln!(file, "foreground_process={value}");
+                    }
+                }
+            }
+            if let Some((_title, process_name)) = foreground {
                 if let Ok(env) = Envelope::new(
                     "ocp.plugin.os-telemetry-foreground-changed",
                     "kernel-os-sampler",
@@ -2400,6 +3467,7 @@ fn main() {
         let subscribe_physics_handle = desktop_physics_handle.clone();
         let subscribe_physics_bindings = companion_physics_bindings.clone();
         let runtime_tts_audio_store = Arc::clone(&audio_store);
+        let runtime_skill_runtime = Arc::clone(&skill_runtime);
         thread::spawn(move || loop {
             match listener.accept_authenticated_hello(&token) {
                 Ok((conn, hello)) => {
@@ -2477,6 +3545,7 @@ fn main() {
                         let outcome_physics_handle = subscribe_physics_handle.clone();
                         let outcome_physics_bindings = subscribe_physics_bindings.clone();
                         let outcome_tts_audio_store = Arc::clone(&runtime_tts_audio_store);
+                        let outcome_skill_runtime = Arc::clone(&runtime_skill_runtime);
                         thread::spawn(move || {
                             drain_outcomes(
                                 conn,
@@ -2485,6 +3554,7 @@ fn main() {
                                 outcome_physics_handle,
                                 outcome_physics_bindings,
                                 outcome_tts_audio_store,
+                                outcome_skill_runtime,
                             )
                         });
                     }
@@ -3148,9 +4218,11 @@ fn drain_outcomes(
     physics: Option<ocp_kernel::desktop_physics_boot::KernelDesktopPhysicsHandle>,
     bindings: CompanionPhysicsBindings,
     audio_store: Arc<AudioStore>,
+    skill_runtime: SharedSkillRuntime,
 ) {
     let mut runtime_asr: Option<(String, GeminiLiveAsrControl)> = None;
-    let mut runtime_live_voice: Option<(String, GeminiLiveVoiceControl)> = None;
+    let mut failed_asr_session: Option<String> = None;
+    let mut runtime_live_voice: Option<(String, RuntimeLiveVoiceControl)> = None;
     // Lazy-open once per runtime connection. This avoids re-opening SQLCipher
     // and consulting the OS keystore on every chat turn while still reopening
     // the same encrypted profile after a Runtime reconnect/restart.
@@ -3256,6 +4328,7 @@ fn drain_outcomes(
                     if let Some((_, previous_asr)) = runtime_asr.take() {
                         let _ = previous_asr.close();
                     }
+                    failed_asr_session = None;
                     runtime_live_voice = start_runtime_live_voice(&env, &presentation);
                     continue;
                 }
@@ -3319,11 +4392,22 @@ fn drain_outcomes(
                     if let Some((_, previous)) = runtime_asr.take() {
                         let _ = previous.close();
                     }
+                    let attempted_session = runtime_asr_session_id(&env);
                     runtime_asr = start_runtime_asr(&env, &presentation);
+                    // The start handler already emitted the real cause (e.g.
+                    // missing credential). Keep it until ASR end or a new start.
+                    failed_asr_session = if runtime_asr.is_none() {
+                        attempted_session
+                    } else {
+                        None
+                    };
                     continue;
                 }
 
                 if env.event_type == "ocp.runtime.asr-audio" {
+                    if is_failed_asr_followup(&env, failed_asr_session.as_deref()) {
+                        continue;
+                    }
                     if !runtime_asr_audio(&env, &runtime_asr) {
                         let session_id =
                             runtime_asr_session_id(&env).unwrap_or_else(|| "invalid".to_owned());
@@ -3338,6 +4422,10 @@ fn drain_outcomes(
                 }
 
                 if env.event_type == "ocp.runtime.asr-end" {
+                    if is_failed_asr_followup(&env, failed_asr_session.as_deref()) {
+                        failed_asr_session = None;
+                        continue;
+                    }
                     if !runtime_asr_end(&env, &runtime_asr) {
                         let session_id =
                             runtime_asr_session_id(&env).unwrap_or_else(|| "invalid".to_owned());
@@ -3398,13 +4486,46 @@ fn drain_outcomes(
                     continue;
                 }
 
+                if env.event_type == "ocp.runtime.skill-catalog-changed" {
+                    if !apply_skill_catalog_change(&env, &skill_runtime) {
+                        eprintln!("[kernel] rejected invalid Skill catalog change event");
+                    }
+                    continue;
+                }
+
                 if env.event_type == "ocp.runtime.ai-requested" {
-                    if let Some(response) = runtime_cloud_ai_request_to_response(&env) {
+                    let mut skills = skill_runtime.lock().expect("skill runtime lock");
+                    if let Some(response) =
+                        runtime_cloud_ai_request_to_response(&env, skills.as_mut())
+                    {
                         push(&presentation, &response);
                     }
                     continue;
                 }
 
+                // S7 history is private user data. The general runtime
+                // publish channel authenticates the process, NOT the Cloud
+                // account owner. Never let History intents fall through to
+                // the presentation/Behavior bus before owner-bound RPC is wired.
+                if env.event_type.starts_with("ocp.runtime.chat-history-") {
+                    // Fail closed with a deterministic, non-sensitive response.
+                    // The presentation subscriber is the already-authenticated
+                    // Runtime process; never include account or key material.
+                    let request_id = env
+                        .data
+                        .get("requestId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    if let Ok(response) = Envelope::new(
+                        "ocp.runtime.chat-history-response",
+                        "kernel",
+                        s7_chat_rpc_contract::denied_response(request_id),
+                    ) {
+                        push(&presentation, &response);
+                    }
+                    eprintln!("[kernel] S7 history request denied: owner-bound RPC unavailable");
+                    continue;
+                }
                 process_fact(&env, &presentation, &pipeline);
             }
             Err(IpcError::Io(_)) => break, // peer done
@@ -3421,6 +4542,89 @@ mod tests {
     use ocp_llm_router::adapter::ReferenceSynthesizer;
 
     use super::*;
+
+    #[test]
+    fn greeting_chat_omits_tools_but_explicit_translator_turn_keeps_skill_route() {
+        for greeting in [
+            "สวัสดี วันนี้เป็นอย่างไรบ้าง",
+            "สวัสดี วันนี้เป็นอย่างไรบ้าง?",
+            "สวัสดี ช่วยแนะนำตัวเองหน่อย",
+            "ช่วยแนะนำตัวเองหน่อย",
+            "สวัสดี",
+            "hello",
+            "Hello!",
+            "Hi how are you?",
+        ] {
+            assert!(
+                is_plain_greeting_without_skill_intent(greeting),
+                "{greeting}"
+            );
+        }
+        for skill_request in [
+            "ใช้ Skill Thai-English Translator (translate_text) แปลประโยคนี้",
+            "สวัสดี แปลข้อความนี้เป็นภาษาอังกฤษ",
+            "ช่วยตรวจสอบ Safety Checklist",
+            "What is the weather?",
+            "สวัสดี วันนี้เป็นอย่างไรบ้าง แล้วช่วยแปลคำนี้",
+        ] {
+            assert!(
+                !is_plain_greeting_without_skill_intent(skill_request),
+                "{skill_request}"
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_emotion_response_extracts_clean_text_and_bounded_metadata() {
+        let raw = r#"{"text":"Great work!","emotion":"excited","intensity":0.72,"gesture":"wave"}"#;
+        let (text, semantic) = parse_semantic_emotion_response(raw);
+        assert_eq!(text, "Great work!");
+        let semantic = semantic.expect("semantic metadata");
+        assert_eq!(semantic["schema"], "semantic-emotion/1");
+        assert_eq!(semantic["emotion"], "excited");
+        assert_eq!(semantic["gesture"], "wave");
+        assert_eq!(semantic["intensity"], 0.72);
+
+        let (fallback_text, fallback_semantic) = parse_semantic_emotion_response("plain response");
+        assert_eq!(fallback_text, "plain response");
+        assert!(fallback_semantic.is_none());
+
+        let (_, invalid) = parse_semantic_emotion_response(
+            r#"{"text":"safe","emotion":"run-shell","intensity":9,"gesture":"delete-files"}"#,
+        );
+        let invalid = invalid.expect("normalized semantic metadata");
+        assert_eq!(invalid["emotion"], "neutral");
+        assert_eq!(invalid["intensity"], 1.0);
+        assert!(invalid["gesture"].is_null());
+    }
+
+    #[test]
+    fn skill_catalog_change_event_is_identity_only_and_strict() {
+        let valid = Envelope::new(
+            "ocp.runtime.skill-catalog-changed",
+            "runtime",
+            json!({
+                "schemaVersion": 1,
+                "packageId": "skill.phase7-e2e",
+                "version": "1.0.0",
+                "action": "installed",
+            }),
+        )
+        .expect("valid envelope");
+        assert_eq!(skill_catalog_change_action(&valid), Some("installed"));
+
+        for data in [
+            json!({"schemaVersion":1,"packageId":"character.bad","version":"1.0.0","action":"installed"}),
+            json!({"schemaVersion":1,"packageId":"skill../escape","version":"1.0.0","action":"installed"}),
+            json!({"schemaVersion":1,"packageId":"skill.phase7-e2e","version":"","action":"installed"}),
+            json!({"schemaVersion":1,"packageId":"skill.phase7-e2e","version":"1.0.0","action":"execute"}),
+            json!({"schemaVersion":2,"packageId":"skill.phase7-e2e","version":"1.0.0","action":"installed"}),
+        ] {
+            let invalid = Envelope::new("ocp.runtime.skill-catalog-changed", "runtime", data)
+                .expect("envelope shape remains valid");
+            assert!(skill_catalog_change_action(&invalid).is_none());
+        }
+    }
 
     #[test]
     fn runtime_memory_companion_id_is_bounded_to_the_existing_id_contract() {
@@ -3505,9 +4709,15 @@ mod tests {
         .expect("explicit memory write")
         .expect("explicit memory id");
         let (_, first_count) =
-            update_relationship_memory(&mut store, "default").expect("first relationship update");
-        let (_, second_count) =
-            update_relationship_memory(&mut store, "default").expect("second relationship update");
+            update_relationship_memory(&mut store, "default", "msg-test", "hello")
+                .expect("first relationship update");
+        let (_, second_count) = update_relationship_memory(
+            &mut store,
+            "default",
+            "msg-preference",
+            "จำไว้ว่าฉันชอบชาเขียว",
+        )
+        .expect("second relationship update");
         assert_eq!((first_count, second_count), (1, 2));
 
         let profile = store
@@ -3552,9 +4762,30 @@ mod tests {
         assert!(parsed
             .iter()
             .any(|value| value["kind"] == "conversation-turn"));
-        assert!(parsed.iter().any(|value| {
-            value["kind"] == "relationship-state" && value["completedTurnCount"] == 2
-        }));
+        let relationship = parsed
+            .iter()
+            .find(|value| value["kind"] == "relationship-state")
+            .expect("relationship state");
+        assert_eq!(relationship["schemaVersion"], 2);
+        assert_eq!(relationship["completedTurnCount"], 2);
+        assert_eq!(
+            relationship["familiarity"]["provenance"],
+            "completed-turn-count-v1"
+        );
+        assert!(
+            relationship["familiarity"]["score"]
+                .as_f64()
+                .unwrap_or_default()
+                > 0.0
+        );
+        assert!(relationship["trust"]["score"].is_null());
+        assert_eq!(relationship["trust"]["provenance"], "not-inferred");
+        assert_eq!(relationship["sharedHistoryMilestones"][0]["atTurn"], 1);
+        assert_eq!(relationship["learnedPreferences"][0]["text"], "ฉันชอบชาเขียว");
+        assert_eq!(
+            relationship["learnedPreferences"][0]["sourceMessageId"],
+            "msg-preference"
+        );
     }
 
     #[test]
@@ -3659,6 +4890,90 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(contents.iter().any(|content| content.contains("Aurora")));
         assert!(contents.iter().all(|content| !content.contains("กาแฟดำ")));
+    }
+
+    #[test]
+    fn live_voice_relevant_recall_latency_probe_stays_inside_text_ai_budget() {
+        let mut store = SqliteStore::open_in_memory().expect("memory store");
+        let caller = runtime_memory_caller();
+        for index in 0..64 {
+            let content = if index == 7 {
+                json!({
+                    "kind": "conversation-turn",
+                    "messageId": format!("m-{index}"),
+                    "user": "project codename คือ Aurora",
+                    "assistant": "รับทราบ Aurora",
+                })
+            } else {
+                json!({
+                    "kind": "conversation-turn",
+                    "messageId": format!("m-{index}"),
+                    "user": format!("unrelated bounded memory sample {index}"),
+                    "assistant": "ok",
+                })
+            };
+            store
+                .write(
+                    &caller,
+                    MemoryWriteRequest {
+                        scope: MemoryScope::Companion("default".to_owned()),
+                        content: content.to_string(),
+                        content_type: MemoryContentType::ApplicationJson,
+                        sensitive: false,
+                        source: "live-voice-recall-bench".to_owned(),
+                    },
+                )
+                .expect("benchmark memory write");
+        }
+
+        let request = Envelope::new(
+            "ocp.runtime.memory-relevant-requested",
+            "test",
+            json!({
+                "requestId": "live-voice-recall-bench",
+                "companionId": "default",
+                "query": "project codename อะไร",
+                "maxExcerpts": 4,
+            }),
+        )
+        .expect("benchmark request");
+        let mut memory_store = Some(store);
+
+        for _ in 0..3 {
+            let response = runtime_memory_relevant_response(&request, &mut memory_store)
+                .expect("warmup response");
+            assert_eq!(response.data["ok"], true);
+        }
+
+        let mut samples_us = Vec::with_capacity(32);
+        for _ in 0..32 {
+            let started = Instant::now();
+            let response = runtime_memory_relevant_response(&request, &mut memory_store)
+                .expect("benchmark response");
+            samples_us.push(started.elapsed().as_micros() as u64);
+            assert_eq!(response.data["ok"], true);
+            assert!(response.data["excerpts"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty()));
+        }
+        samples_us.sort_unstable();
+        let percentile = |pct: usize| -> u64 {
+            let index = ((samples_us.len() - 1) * pct).div_ceil(100);
+            samples_us[index.min(samples_us.len() - 1)]
+        };
+        let p50_us = percentile(50);
+        let p95_us = percentile(95);
+        let max_us = *samples_us.last().unwrap_or(&0);
+        println!(
+            "[LIVE-VOICE-RECALL-BENCH] recent_context_extra_lookup_ms=0 relevant_p50_ms={:.3} relevant_p95_ms={:.3} relevant_max_ms={:.3} text_ai_budget_ms=80 decision=keep-recent-context-only",
+            p50_us as f64 / 1000.0,
+            p95_us as f64 / 1000.0,
+            max_us as f64 / 1000.0,
+        );
+        assert!(
+            p95_us < 80_000,
+            "local relevant recall exceeded the existing 80ms text-AI fallback budget: p95={p95_us}us"
+        );
     }
 
     #[test]
@@ -3781,6 +5096,33 @@ mod tests {
     }
 
     #[test]
+    fn failed_asr_session_drops_followup_audio_and_end_without_masking_other_errors() {
+        let audio = Envelope::new(
+            "ocp.runtime.asr-audio",
+            "runtime",
+            json!({"sessionId": "voice-qa-1", "sampleRate": 16000, "pcmBase64": "AQABAA=="}),
+        )
+        .expect("valid audio envelope");
+        let end = Envelope::new(
+            "ocp.runtime.asr-end",
+            "runtime",
+            json!({"sessionId": "voice-qa-1"}),
+        )
+        .expect("valid end envelope");
+        assert!(is_failed_asr_followup(&audio, Some("voice-qa-1")));
+        assert!(is_failed_asr_followup(&end, Some("voice-qa-1")));
+        assert!(!is_failed_asr_followup(&audio, Some("voice-qa-2")));
+        assert!(!is_failed_asr_followup(&audio, None));
+        let malformed = Envelope::new(
+            "ocp.runtime.asr-audio",
+            "runtime",
+            json!({"sessionId": "invalid session id"}),
+        )
+        .expect("envelope with invalid session ID");
+        assert!(!is_failed_asr_followup(&malformed, Some("voice-qa-1")));
+    }
+
+    #[test]
     fn voice_route_diagnostics_distinguish_cloud_failures_from_explicit_local_voice() {
         let unreachable = vec![
             "PROVIDER gemini-tts-primary: Available -> Failed (Unreachable)".to_owned(),
@@ -3797,7 +5139,7 @@ mod tests {
             "dns-unreachable"
         );
         assert_eq!(
-            runtime_voice_route_reason("สวัสดีค่ะ", "profile:female:adult", "auto", false, &[]),
+            runtime_voice_route_reason("สวัสดีค่ะ", "profile:female:adult", "gemini", false, &[]),
             "provider-credential-required"
         );
         let local_reason =
@@ -3839,6 +5181,25 @@ mod tests {
             ),
             "provider-rate-limited"
         );
+        for (provider_error, expected_reason) in [
+            ("InvalidRequest", "provider-invalid-request"),
+            ("InvalidResponse", "provider-invalid-response"),
+            ("ElevatedErrorRate", "provider-service-error"),
+            ("Timeout", "provider-service-error"),
+        ] {
+            assert_eq!(
+                runtime_voice_route_reason(
+                    "hello",
+                    "profile:female:adult",
+                    "auto",
+                    true,
+                    &[format!(
+                        "PROVIDER gemini-tts-primary: Available -> Failed ({provider_error})"
+                    )],
+                ),
+                expected_reason,
+            );
+        }
     }
 
     #[test]
@@ -4263,7 +5624,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_cloud_voice_without_key_never_silently_falls_back_to_windows() {
+    fn runtime_gemini_voice_without_key_never_silently_falls_back_to_windows() {
         let dir = tempfile::tempdir().expect("temp audio dir");
         let store = Arc::new(AudioStore::with_dir(dir.path()).expect("file-backed audio store"));
         let request = Envelope::new(
@@ -4275,7 +5636,7 @@ mod tests {
                 "chunkIndex": 0,
                 "text": "สวัสดีค่ะ",
                 "voice": "profile:female:adult",
-                "providerId": "auto",
+                "providerId": "gemini",
                 "modelId": "gemini-3.1-flash-tts-preview",
                 "final": true,
                 "companionId": "default"
@@ -4299,7 +5660,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_auto_cloud_voice_never_falls_back_to_windows_without_a_gemini_credential() {
+    fn runtime_gemini_voice_never_falls_back_to_windows_without_a_credential() {
         let dir = tempfile::tempdir().expect("temp audio dir");
         let store = Arc::new(AudioStore::with_dir(dir.path()).expect("file-backed audio store"));
         let request = Envelope::new(
@@ -4311,7 +5672,7 @@ mod tests {
                 "chunkIndex": 0,
                 "text": "สวัสดีค่ะ",
                 "voice": "profile:female:adult",
-                "providerId": "auto",
+                "providerId": "gemini",
                 "modelId": "gemini-3.1-flash-tts-preview",
                 "final": true,
                 "companionId": "default"
@@ -4342,7 +5703,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_auto_cloud_voice_never_silently_falls_back_to_windows() {
+    fn runtime_gemini_voice_without_credential_does_not_invoke_windows_fallback() {
         let dir = tempfile::tempdir().expect("temp audio dir");
         let store = Arc::new(AudioStore::with_dir(dir.path()).expect("file-backed audio store"));
         let request = Envelope::new(
@@ -4354,7 +5715,7 @@ mod tests {
                 "chunkIndex": 0,
                 "text": "สวัสดีค่ะ",
                 "voice": "profile:female:adult",
-                "providerId": "auto",
+                "providerId": "gemini",
                 "modelId": gemini_tts::STREAMING_MODEL,
                 "final": true,
                 "companionId": "default"
@@ -4381,6 +5742,84 @@ mod tests {
         assert!(
             store.is_empty(),
             "no local fallback audio may be synthesized"
+        );
+    }
+
+    #[test]
+    fn runtime_auto_without_cloud_credential_uses_system_voice() {
+        let dir = tempfile::tempdir().expect("temp audio dir");
+        let store = Arc::new(AudioStore::with_dir(dir.path()).expect("file-backed audio store"));
+        let request = Envelope::new(
+            "ocp.runtime.tts-requested",
+            "runtime",
+            json!({
+                "schemaVersion": 1,
+                "messageId": "msg-auto-offline",
+                "chunkIndex": 0,
+                "text": "สวัสดีค่ะ",
+                "voice": "profile:female:adult",
+                "providerId": "auto",
+                "modelId": gemini_tts::DEFAULT_MODEL,
+                "final": true,
+                "companionId": "default"
+            }),
+        )
+        .expect("valid runtime TTS request");
+
+        let speech = runtime_tts_request_to_speech_with_synth(
+            &request,
+            &store,
+            &None,
+            Box::new(ReferenceSynthesizer::new()),
+        )
+        .expect("auto should synthesize through the local fallback");
+        assert!(
+            !speech.data["audioRef"].is_null(),
+            "Auto without Gemini credentials should use the injected Windows fallback"
+        );
+        assert!(
+            !store.is_empty(),
+            "auto fallback must persist playable audio"
+        );
+    }
+
+    #[test]
+    fn runtime_explicit_gemini_registers_no_system_tail() {
+        let dir = tempfile::tempdir().expect("temp audio dir");
+        let store = Arc::new(AudioStore::with_dir(dir.path()).expect("file-backed audio store"));
+        let router = build_runtime_voice_router_for_voice_setting(
+            store,
+            Box::new(ReferenceSynthesizer::new()),
+            Some("test-gemini-key".to_owned()),
+            "profile:female:adult",
+            gemini_tts::DEFAULT_MODEL,
+            "gemini",
+        );
+        assert!(router.health("gemini-tts-primary").is_some());
+        assert!(
+            router.health("os-tts").is_none(),
+            "explicit Cloud must not fall back to Windows"
+        );
+    }
+
+    #[test]
+    fn runtime_auto_cloud_voice_registers_windows_fallback_tail() {
+        let dir = tempfile::tempdir().expect("temp audio dir");
+        let store = Arc::new(AudioStore::with_dir(dir.path()).expect("file-backed audio store"));
+        let router = build_runtime_voice_router_for_voice_setting(
+            store,
+            Box::new(ReferenceSynthesizer::new()),
+            Some("test-gemini-key".to_owned()),
+            "profile:female:adult",
+            gemini_tts::STREAMING_MODEL,
+            "auto",
+        );
+
+        assert!(router.health("gemini-tts-primary").is_some());
+        assert!(router.health("gemini-tts-fallback").is_some());
+        assert!(
+            router.health("os-tts").is_some(),
+            "automatic cloud voice must keep Windows TTS as the deterministic final fallback"
         );
     }
 
@@ -4463,7 +5902,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_auto_voice_without_cloud_credential_never_uses_local_fallback() {
+    fn runtime_gemini_voice_without_cloud_credential_never_uses_local_fallback() {
         let dir = tempfile::tempdir().expect("temp audio dir");
         let store = Arc::new(AudioStore::with_dir(dir.path()).expect("file-backed audio store"));
         let request = Envelope::new(
@@ -4475,7 +5914,7 @@ mod tests {
                 "chunkIndex": 0,
                 "text": "cloud voice only",
                 "voice": "profile:female:adult",
-                "providerId": "auto",
+                "providerId": "gemini",
                 "modelId": "gemini-3.1-flash-tts-preview",
                 "final": true,
                 "companionId": "default"
@@ -4506,7 +5945,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_auto_cloud_voice_with_working_local_synth_still_requires_explicit_system() {
+    fn runtime_gemini_voice_without_credential_ignores_injected_local_synth() {
         let dir = tempfile::tempdir().expect("temp audio dir");
         let store = Arc::new(AudioStore::with_dir(dir.path()).expect("file-backed audio store"));
         let request = Envelope::new(
@@ -4518,7 +5957,7 @@ mod tests {
                 "chunkIndex": 0,
                 "text": "สวัสดีค่ะ",
                 "voice": "profile:female:adult",
-                "providerId": "auto",
+                "providerId": "gemini",
                 "modelId": gemini_tts::STREAMING_MODEL,
                 "final": true,
                 "companionId": "default"
@@ -4526,9 +5965,10 @@ mod tests {
         )
         .expect("valid runtime tts request");
 
-        // A working local synthesizer is deliberately injected. `auto` must
-        // still remain cloud-only and surface the missing credential rather
-        // than changing the character voice without user consent.
+        // A working local synthesizer is deliberately injected. Missing cloud
+        // credentials are a configuration error, not a provider outage, so
+        // `auto` must surface the credential requirement instead of hiding it
+        // behind the emergency Windows fallback.
         let speech = runtime_tts_request_to_speech_with_synth(
             &request,
             &store,

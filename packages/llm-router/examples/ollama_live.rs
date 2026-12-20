@@ -93,6 +93,12 @@ fn main() {
                 ocp_llm_router::adapter::ProviderError::Timeout => eprintln!(
                     "\nTimed out after {timeout_secs}s. If this was the model's first request in a while, it may just be a slow cold-start load -- try again (a second call is usually much faster), or re-run with a longer timeout: `... -- {model} \"{question}\" 300`."
                 ),
+                ocp_llm_router::adapter::ProviderError::InvalidRequest => eprintln!(
+                    "\nProvider rejected the request; verify model and tool parameters."
+                ),
+                ocp_llm_router::adapter::ProviderError::InvalidResponse => eprintln!(
+                    "\nProvider returned a response that could not be decoded."
+                ),
                 ocp_llm_router::adapter::ProviderError::ElevatedErrorRate => eprintln!(
                     "\nOllama returned an error response -- most commonly a model name that isn't pulled. Run `ollama ls` to see what's actually available, then `ollama pull {model}` if it's missing."
                 ),

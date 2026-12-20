@@ -26,6 +26,11 @@
 mod windows_impl {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
+        DESKTOP_CONTROL_FLAGS, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP,
+        DESKTOP_WRITEOBJECTS,
+    };
     use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -41,6 +46,16 @@ mod windows_impl {
     /// process this call lacks rights for) -- a real, honest partial
     /// result, not an error.
     pub fn foreground_window() -> Option<(String, String)> {
+        // The sampler may be started from a background launcher which is in
+        // the interactive *session* but not attached to its input desktop.
+        // In that state `GetForegroundWindow` honestly returns no window,
+        // which used to make foreground-driven activity inference silently
+        // impossible. Attach this windowless sampler thread to the current
+        // input desktop first. This neither switches the user's desktop nor
+        // reads a window title; it only lets the existing process-name query
+        // observe the desktop that is already receiving user input.
+        attach_to_input_desktop();
+
         // SAFETY: takes no arguments; cannot itself violate memory safety.
         // May return an invalid handle if there is genuinely no foreground
         // window at this instant (e.g. a transient desktop-switch moment),
@@ -68,6 +83,38 @@ mod windows_impl {
             process_name_for_pid(pid).unwrap_or_default()
         };
         Some((title, process_name))
+    }
+
+    fn attach_to_input_desktop() {
+        // SAFETY: opens the desktop currently accepting input, without
+        // inheriting the handle. The requested access is the minimum needed
+        // to associate this windowless sampler thread with that desktop; it
+        // never calls `SwitchDesktop` or installs a hook.
+        let desktop = match unsafe {
+            OpenInputDesktop(
+                DESKTOP_CONTROL_FLAGS(0),
+                false,
+                DESKTOP_ACCESS_FLAGS(
+                    DESKTOP_READOBJECTS.0
+                        | DESKTOP_WRITEOBJECTS.0
+                        | DESKTOP_CREATEWINDOW.0
+                        | DESKTOP_SWITCHDESKTOP.0,
+                ),
+            )
+        } {
+            Ok(desktop) => desktop,
+            Err(_) => return,
+        };
+
+        // SAFETY: the sampler thread owns no windows, hooks, or user-object
+        // handles, so Windows permits associating it with the active input
+        // desktop. Failure is fail-closed: the subsequent foreground query
+        // simply retains its normal None result.
+        let _ = unsafe { SetThreadDesktop(desktop) };
+        // SAFETY: `SetThreadDesktop` retains the association for this thread;
+        // this closes only the handle opened above and prevents a handle leak
+        // on the five-second sampling loop.
+        let _ = unsafe { CloseDesktop(desktop) };
     }
 
     fn process_name_for_pid(pid: u32) -> Option<String> {

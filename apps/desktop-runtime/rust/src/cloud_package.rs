@@ -3,8 +3,13 @@
 
 #[cfg(all(feature = "local-beta-trust", feature = "staging-marketplace-trust"))]
 compile_error!("local-beta-trust and staging-marketplace-trust are mutually exclusive");
+#[cfg(all(feature = "local-beta-trust", feature = "store-basic-trust"))]
+compile_error!("local-beta-trust and store-basic-trust are mutually exclusive");
+use ed25519_dalek::VerifyingKey;
 use ocp_local_packages::{Installer, RevocationStatus};
 use ocp_package_loader::{load, LoadedPackage, PackageType, TrustStore};
+use ocp_skill_capability::CapabilityManifest;
+use ocp_skill_loader::load_metadata;
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 use std::{
@@ -77,7 +82,7 @@ fn persist_revocation_sequence(root: &Path, root_id: &str, sequence: u64) -> Res
     Ok(())
 }
 
-fn trust(
+pub fn trust(
     root: &Path,
     marketplace_bundle_json: &str,
 ) -> Result<(TrustStore, TrustEvidence), String> {
@@ -114,21 +119,34 @@ fn trust(
         }
         let pinned_root = option_env!("OCP_MARKETPLACE_STAGING_TRUST_ROOT_JSON")
             .ok_or("Marketplace staging trust root is not configured in this Runtime build")?;
-        let verified = ocp_package_loader::marketplace_trust::verify_staging(
-            marketplace_bundle_json,
-            pinned_root,
-            chrono::Utc::now().timestamp(),
-        )
+        let now = chrono::Utc::now().timestamp();
+        let verified = if cfg!(feature = "store-basic-trust") {
+            ocp_package_loader::marketplace_trust::verify_staging_store_basic(
+                marketplace_bundle_json,
+                pinned_root,
+                now,
+            )
+        } else {
+            ocp_package_loader::marketplace_trust::verify_staging(
+                marketplace_bundle_json,
+                pinned_root,
+                now,
+            )
+        }
         .map_err(str::to_owned)?;
         persist_revocation_sequence(root, &verified.root_key_id, verified.sequence)?;
         persist_marketplace_bundle(root, marketplace_bundle_json)?;
         Ok((
             verified.store,
             TrustEvidence {
-                mode: "marketplace-staging",
+                mode: if cfg!(feature = "store-basic-trust") {
+                    "store-basic-staging"
+                } else {
+                    "marketplace-staging"
+                },
                 sequence: verified.sequence,
                 publisher_count: verified.publisher_count,
-                revocation_stale: false,
+                revocation_stale: verified.revocation_stale,
             },
         ))
     }
@@ -139,10 +157,17 @@ fn trust(
         }
         let pinned_root = option_env!("OCP_MARKETPLACE_TRUST_ROOT_JSON")
             .ok_or("Marketplace trust root is not configured in this Runtime build")?;
-        let verified = ocp_package_loader::marketplace_trust::verify(
+        let now = chrono::Utc::now().timestamp();
+        let cloud_min_sequence = option_env!("OCP_MARKETPLACE_TRUST_MIN_SEQUENCE")
+            .map(|v| v.parse::<u64>().map_err(|_| "invalid-cloud-release-floor"))
+            .transpose()
+            .map_err(str::to_owned)?;
+        let (verified, mode) = ocp_package_loader::marketplace_trust::verify_pinned_release(
             marketplace_bundle_json,
             pinned_root,
-            chrono::Utc::now().timestamp(),
+            now,
+            cfg!(feature = "store-basic-trust"),
+            cloud_min_sequence,
         )
         .map_err(str::to_owned)?;
         persist_revocation_sequence(root, &verified.root_key_id, verified.sequence)?;
@@ -150,13 +175,136 @@ fn trust(
         Ok((
             verified.store,
             TrustEvidence {
-                mode: "marketplace-release",
+                mode,
                 sequence: verified.sequence,
                 publisher_count: verified.publisher_count,
-                revocation_stale: false,
+                revocation_stale: verified.revocation_stale,
             },
         ))
     }
+}
+
+pub fn install_local_creator_skill(
+    source: &Path,
+    root: &Path,
+    expected_sha256: &str,
+    publisher_id: &str,
+    key_id: &str,
+    public_key_hex: &str,
+) -> Result<Installed, String> {
+    let bytes = fs::read(source).map_err(storage)?;
+    if expected_sha256.len() != 64
+        || format!("{:x}", Sha256::digest(&bytes)) != expected_sha256.to_ascii_lowercase()
+    {
+        return Err("Local Creator Skill SHA-256 mismatch".into());
+    }
+    if publisher_id.is_empty() || key_id.is_empty() || public_key_hex.len() != 64 {
+        return Err("Local Creator Skill trust identity is invalid".into());
+    }
+    let decoded = (0..public_key_hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&public_key_hex[index..index + 2], 16))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "Local Creator Skill public key is invalid".to_owned())?;
+    let key_bytes: [u8; 32] = decoded
+        .try_into()
+        .map_err(|_| "Local Creator Skill public key must be 32 bytes".to_owned())?;
+    let verifying_key = VerifyingKey::from_bytes(&key_bytes)
+        .map_err(|_| "Local Creator Skill public key is invalid".to_owned())?;
+    let mut trust = TrustStore::new();
+    trust.add_publisher_key(key_id.to_owned(), publisher_id.to_owned(), verifying_key);
+    let package = load(&bytes, &trust).map_err(|error| format!("Package verification: {error}"))?;
+    if !matches!(package.manifest.package_type, PackageType::Skill)
+        || package.manifest.publisher.id != publisher_id
+        || package.manifest.publisher.key_id != key_id
+    {
+        return Err("Local Creator Skill package identity mismatch".into());
+    }
+    let policy = member(&package, "assets/skill/ocp.skill.json")?;
+    let skill_id = skill_id_from_policy_bytes(&policy)?;
+    if package.manifest.id != format!("skill.{skill_id}") {
+        return Err("Local Creator Skill package id does not match signed skillId".into());
+    }
+    install_bytes(&bytes, root, &trust)
+}
+
+fn valid_store_skill_package_id(package_id: &str) -> bool {
+    let Some(skill_id) = package_id.strip_prefix("skill.") else {
+        return false;
+    };
+    !skill_id.is_empty()
+        && skill_id.len() <= 64
+        && !skill_id.starts_with('-')
+        && !skill_id.ends_with('-')
+        && !skill_id.contains("--")
+        && skill_id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+pub fn uninstall_store_skill(
+    root: &Path,
+    package_id: &str,
+    version: &str,
+) -> Result<String, String> {
+    if !valid_store_skill_package_id(package_id) {
+        return Err("Store Skill package id is invalid".into());
+    }
+    semver::Version::parse(version).map_err(|_| "Store Skill version is invalid".to_owned())?;
+
+    let installer_root = root.join(".cloud-verified");
+    let db_path = installer_root.join("installer.sqlite");
+    if !db_path.is_file() {
+        return Err("Store Skill installer state is unavailable".into());
+    }
+    let connection = rusqlite::Connection::open(&db_path).map_err(storage)?;
+    let active: Option<String> = connection
+        .query_row(
+            "SELECT version FROM installed WHERE id=?1 AND active=1",
+            [package_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    if active.as_deref() != Some(version) {
+        return Err(
+            "Store Skill uninstall version does not match the active verified package".into(),
+        );
+    }
+
+    let target = root.join(package_id).join(version);
+    let policy = fs::read(target.join("assets/skill/ocp.skill.json")).map_err(storage)?;
+    let skill_id = skill_id_from_policy_bytes(&policy)?;
+    if package_id != format!("skill.{skill_id}") {
+        return Err("Store Skill package id does not match the verified capability policy".into());
+    }
+
+    let marker = root
+        .join(".runtime-sources")
+        .join(format!("{skill_id}.txt"));
+    let owner = fs::read_to_string(&marker).map_err(storage)?;
+    if owner.trim() != package_id {
+        return Err("Store Skill Runtime projection is owned by another package".into());
+    }
+    let runtime_skill = root.join(".runtime").join(&skill_id);
+    if !runtime_skill.is_dir() {
+        return Err("Store Skill Runtime projection is missing".into());
+    }
+
+    drop(connection);
+    let mut installer = Installer::open(installer_root).map_err(storage)?;
+    installer.uninstall(package_id).map_err(storage)?;
+    let package_root = root.join(package_id);
+    if package_root.exists() {
+        fs::remove_dir_all(&package_root).map_err(storage)?;
+    }
+    if runtime_skill.exists() {
+        fs::remove_dir_all(&runtime_skill).map_err(storage)?;
+    }
+    if marker.exists() {
+        fs::remove_file(&marker).map_err(storage)?;
+    }
+    Ok(skill_id)
 }
 
 pub fn install(
@@ -195,6 +343,202 @@ pub(super) fn member(package: &LoadedPackage, name: &str) -> Result<Vec<u8>, Str
     Ok(data)
 }
 
+fn skill_id_from_policy_bytes(bytes: &[u8]) -> Result<String, String> {
+    let source = std::str::from_utf8(bytes).map_err(storage)?;
+    let value: serde_json::Value = serde_json::from_str(source).map_err(storage)?;
+    let skill_id = value
+        .get("skillId")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "Skill capability manifest is missing skillId".to_owned())?
+        .to_owned();
+    CapabilityManifest::parse(source, &skill_id)
+        .map_err(|error| format!("Skill capability policy: {error}"))?;
+    Ok(skill_id)
+}
+
+fn safe_skill_relative_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && !path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+fn validate_skill_archive(package: &LoadedPackage, root: &Path) -> Result<(), String> {
+    const SKILL_PREFIX: &str = "assets/skill/";
+    const SKILL_ENTRY: &str = "assets/skill/SKILL.md";
+    const POLICY_PATH: &str = "assets/skill/ocp.skill.json";
+    if package.manifest.entry != SKILL_ENTRY {
+        return Err("Skill package entry must be assets/skill/SKILL.md".into());
+    }
+    let declared: std::collections::BTreeSet<&str> = package
+        .manifest
+        .assets
+        .iter()
+        .map(|asset| asset.path.as_str())
+        .collect();
+    for required in [
+        SKILL_ENTRY,
+        POLICY_PATH,
+        "assets/SECURITY_REPORT.json",
+        "assets/STORE_METADATA.json",
+    ] {
+        if !declared.contains(required) {
+            return Err(format!(
+                "Skill package is missing required signed asset: {required}"
+            ));
+        }
+    }
+
+    let policy = member(package, POLICY_PATH)?;
+    let skill_id = skill_id_from_policy_bytes(&policy)?;
+    let validation_parent = root.join(format!(
+        ".skill-validation-{}-{}",
+        package.manifest.id, package.manifest.version
+    ));
+    let validation_root = validation_parent.join(&skill_id);
+    if validation_parent.exists() {
+        fs::remove_dir_all(&validation_parent).map_err(storage)?;
+    }
+    fs::create_dir_all(&validation_root).map_err(storage)?;
+    let validation = (|| {
+        for asset in &package.manifest.assets {
+            let Some(relative) = asset.path.strip_prefix(SKILL_PREFIX) else {
+                continue;
+            };
+            let relative_path = Path::new(relative);
+            if !safe_skill_relative_path(relative_path) {
+                return Err(format!("Unsafe Skill package path: {}", asset.path));
+            }
+            let output = validation_root.join(relative_path);
+            fs::create_dir_all(output.parent().ok_or("Invalid Skill destination")?)
+                .map_err(storage)?;
+            fs::write(&output, member(package, &asset.path)?).map_err(storage)?;
+        }
+        let metadata = load_metadata(&validation_root)
+            .map_err(|error| format!("Agent Skill metadata: {error}"))?;
+        if metadata.name != skill_id {
+            return Err("Skill metadata name does not match OCP capability policy".into());
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&validation_parent);
+    validation
+}
+
+fn copy_skill_tree(source: &Path, destination: &Path) -> Result<(), String> {
+    fs::create_dir_all(destination).map_err(storage)?;
+    for entry in fs::read_dir(source).map_err(storage)? {
+        let entry = entry.map_err(storage)?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(storage)?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "Skill runtime projection rejects symlink: {}",
+                path.display()
+            ));
+        }
+        let target = destination.join(entry.file_name());
+        if metadata.is_dir() {
+            copy_skill_tree(&path, &target)?;
+        } else if metadata.is_file() {
+            fs::copy(&path, &target).map_err(storage)?;
+        } else {
+            return Err(format!(
+                "Skill runtime projection rejects special file: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn refresh_skill_runtime_projection(
+    root: &Path,
+    target: &Path,
+    package_id: &str,
+    version: &str,
+) -> Result<(), String> {
+    let source = target.join("assets/skill");
+    let policy_bytes = fs::read(source.join("ocp.skill.json")).map_err(storage)?;
+    let skill_id = skill_id_from_policy_bytes(&policy_bytes)?;
+
+    let runtime_root = root.join(".runtime");
+    let marker_root = root.join(".runtime-sources");
+    fs::create_dir_all(&runtime_root).map_err(storage)?;
+    fs::create_dir_all(&marker_root).map_err(storage)?;
+    let marker = marker_root.join(format!("{skill_id}.txt"));
+    if marker.is_file() {
+        let owner = fs::read_to_string(&marker).map_err(storage)?;
+        if owner.trim() != package_id {
+            return Err(format!(
+                "Skill id '{skill_id}' is already owned by Store package '{}'",
+                owner.trim()
+            ));
+        }
+    }
+
+    let staging_parent = root.join(format!(".runtime-staging-{package_id}-{version}"));
+    let staging_skill = staging_parent.join(&skill_id);
+    if staging_parent.exists() {
+        fs::remove_dir_all(&staging_parent).map_err(storage)?;
+    }
+    copy_skill_tree(&source, &staging_skill)?;
+    let metadata = load_metadata(&staging_skill)
+        .map_err(|error| format!("Installed Agent Skill metadata: {error}"))?;
+    if metadata.name != skill_id {
+        let _ = fs::remove_dir_all(&staging_parent);
+        return Err("Installed Skill metadata does not match OCP capability policy".into());
+    }
+
+    let final_skill = runtime_root.join(&skill_id);
+    let backup = root.join(format!(".runtime-backup-{skill_id}"));
+    if backup.exists() {
+        fs::remove_dir_all(&backup).map_err(storage)?;
+    }
+    if final_skill.exists() {
+        fs::rename(&final_skill, &backup).map_err(storage)?;
+    }
+    if let Err(error) = fs::rename(&staging_skill, &final_skill) {
+        if backup.exists() {
+            let _ = fs::rename(&backup, &final_skill);
+        }
+        let _ = fs::remove_dir_all(&staging_parent);
+        return Err(storage(error));
+    }
+    let _ = fs::remove_dir_all(&staging_parent);
+    if backup.exists() {
+        fs::remove_dir_all(&backup).map_err(storage)?;
+    }
+    fs::write(&marker, package_id.as_bytes()).map_err(storage)?;
+    Ok(())
+}
+
+// Same directory lease as the Godot embedded starter installer. Keep it
+// across Store verification, metadata writes and projection commit. Never
+// take ownership of a preexisting (possibly crash-retained) lease.
+struct EmbeddedBibleInstallLease(std::path::PathBuf);
+
+impl EmbeddedBibleInstallLease {
+    fn acquire(root: &Path, id: &str, version: &str) -> Result<Option<Self>, String> {
+        if id != "character.bible" || version != "1.0.0" {
+            return Ok(None);
+        }
+        fs::create_dir_all(root).map_err(storage)?;
+        let lock = root.join(".bible-install-lock");
+        fs::create_dir(&lock).map_err(|e| format!("Embedded Bible installation/recovery is already owned or unavailable: {e}"))?;
+        Ok(Some(Self(lock)))
+    }
+}
+
+impl Drop for EmbeddedBibleInstallLease {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir(&self.0) {
+            eprintln!("[StarterRepair] lock retained: {error}");
+        }
+    }
+}
+
 fn install_bytes(bytes: &[u8], root: &Path, trust: &TrustStore) -> Result<Installed, String> {
     let package = load(bytes, trust).map_err(|e| format!("Package verification: {e}"))?;
     let entry = member(&package, &package.manifest.entry)?;
@@ -231,10 +575,15 @@ fn install_bytes(bytes: &[u8], root: &Path, trust: &TrustStore) -> Result<Instal
             .map_err(storage)?;
             "effect-pack"
         }
+        PackageType::Skill => {
+            validate_skill_archive(&package, root)?;
+            "skill"
+        }
         _ => return Err("Package type is not installable by the desktop marketplace".into()),
     };
     let id = &package.manifest.id;
     let version = &package.manifest.version;
+    let _starter_lease = EmbeddedBibleInstallLease::acquire(root, id, version)?;
     let target = root.join(id).join(version);
     let archive = archive_path(root, id, version);
     let already_installed = target.exists();
@@ -289,6 +638,9 @@ fn install_bytes(bytes: &[u8], root: &Path, trust: &TrustStore) -> Result<Instal
         fs::rename(&staging, &target).map_err(storage)?;
     }
     verify_projection(&target, &package)?;
+    if package_type == "skill" {
+        refresh_skill_runtime_projection(root, &target, id, version)?;
+    }
     Ok(Installed {
         id: id.clone(),
         version: version.clone(),
@@ -418,11 +770,300 @@ pub fn verify_installed(target: &Path) -> Result<Option<LoadedPackage>, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
+    use ocp_package_builder::{
+        build, AssetInput, BuildRequest, PackageIdentity, PackageType as BuilderPackageType,
+    };
     use ocp_package_loader::load;
+
+    #[test]
+    fn embedded_bible_install_lease_is_exclusive() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("characters");
+        assert!(EmbeddedBibleInstallLease::acquire(&root, "character.other", "1.0.0").unwrap().is_none());
+        assert!(!root.exists());
+        let owned = EmbeddedBibleInstallLease::acquire(&root, "character.bible", "1.0.0").unwrap().unwrap();
+        let lock = root.join(".bible-install-lock");
+        assert!(lock.is_dir());
+        assert!(EmbeddedBibleInstallLease::acquire(&root, "character.bible", "1.0.0").is_err());
+        assert!(lock.is_dir());
+        drop(owned);
+        assert!(!lock.exists());
+        fs::create_dir(&lock).unwrap();
+        assert!(EmbeddedBibleInstallLease::acquire(&root, "character.bible", "1.0.0").is_err());
+        assert!(lock.is_dir());
+        fs::remove_dir(&lock).unwrap();
+        assert!(EmbeddedBibleInstallLease::acquire(&root, "character.bible", "1.0.0").unwrap().is_some());
+    }
+
+    // Explicit opt-in because this integration test requires the pinned Windows
+    // Godot engine. No production credentials or live user profile are used.
+    #[test]
+    #[ignore = "requires OCP_G4_GODOT_EXE and an isolated source Godot project"]
+    fn embedded_bible_native_godot_cross_process_lease() {
+        use std::process::{Child, Command, Stdio};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        fn wait_ok(mut child: ChildGuard, log: &Path) {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    assert!(status.success(), "Godot probe failed: {status}; {}", fs::read_to_string(log).unwrap_or_default());
+                    return;
+                }
+                assert!(Instant::now() < deadline, "Godot probe timed out; {}", fs::read_to_string(log).unwrap_or_default());
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        let godot = std::env::var_os("OCP_G4_GODOT_EXE").expect("explicit Godot engine required");
+        assert!(Path::new(&godot).is_file());
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../godot").canonicalize().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let appdata = temp.path().join("roaming");
+        let root = appdata.join("Godot/app_userdata/OCP Desktop Runtime/packages/characters");
+        fs::create_dir_all(&appdata).unwrap();
+        let lock = root.join(".bible-install-lock");
+        let ready = temp.path().join("godot-ready.txt");
+        let release = temp.path().join("godot-release.txt");
+        let launch = |mode: &str| {
+            let log = temp.path().join(format!("godot-{mode}.log"));
+            let child = Command::new(&godot)
+                .arg("--headless").arg("--path").arg(&project)
+                .args(["--script", "res://scripts/runtime_v3/tests/embedded_starter_cross_process_lease_probe.gd"])
+                .args(["--quit-after", "3000", "--log-file"]).arg(&log)
+                .env("APPDATA", &appdata)
+                .env_remove("OCP_DATA_ROOT")
+                .env("OCP_G4_LEASE_MODE", mode)
+                .env("OCP_G4_LEASE_ROOT", &root)
+                .env("OCP_G4_LEASE_READY", &ready)
+                .env("OCP_G4_LEASE_RELEASE", &release)
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .spawn().expect("start isolated Godot");
+            (ChildGuard(child), log)
+        };
+
+        // Build a signed, data-only Bible-identity fixture. The ephemeral test
+        // publisher is trusted only by this test's in-memory TrustStore.
+        let key = SigningKey::from_bytes(&[41u8; 32]);
+        let entry = br#"{"schema":"character/1","name":"Lease test","renderer":"sprite-sheet-2d","sprites":[{"id":"body","path":"assets/body.png","frameSize":[1,1]}],"animations":{"idle":{"sprite":"body","frames":[0],"fps":2,"loop":true}}}"#;
+        let png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6H0AAAAASUVORK5CYII=").unwrap();
+        let assets = vec![
+            AssetInput { path: "assets/character.json".into(), bytes: entry.to_vec() },
+            AssetInput { path: "assets/body.png".into(), bytes: png },
+        ];
+        let asset_paths = assets.iter().map(|asset| asset.path.clone()).collect();
+        let archive = build(&BuildRequest {
+            identity: PackageIdentity {
+                id: "character.bible".into(), version: "1.0.0".into(),
+                package_type: BuilderPackageType::Character,
+                publisher_id: "ocp.test".into(),
+                key_id: "ed25519:bible-lease-test".into(),
+                license: "Apache-2.0".into(),
+                entry: "assets/character.json".into(),
+            },
+            asset_paths, assets,
+        }, &key).unwrap();
+        let mut trust = TrustStore::new();
+        trust.add_publisher_key("ed25519:bible-lease-test".into(), "ocp.test".into(), key.verifying_key());
+        let package = load(&archive, &trust).expect("signed test fixture");
+        let target = root.join("character.bible/1.0.0");
+
+        let (mut godot_owner, owner_log) = launch("hold");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ready.is_file() {
+            assert!(godot_owner.0.try_wait().unwrap().is_none(), "Godot exited before acquiring lock; {}", fs::read_to_string(&owner_log).unwrap_or_default());
+            assert!(Instant::now() < deadline, "Godot ready timeout");
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(lock.is_dir());
+        let denied = install_bytes(&archive, &root, &trust).err().expect("native installer must reject Godot ownership");
+        assert!(denied.contains("already owned"), "{denied}");
+        assert!(!target.exists());
+        assert!(!root.join(".cloud-verified/installer.sqlite").exists());
+        fs::write(&release, b"release").unwrap();
+        wait_ok(godot_owner, &owner_log);
+        assert!(!lock.exists());
+
+        let installed = install_bytes(&archive, &root, &trust).expect("native install after Godot release");
+        assert!(!installed.already_installed);
+        verify_projection(&target, &package).unwrap();
+        let owner = EmbeddedBibleInstallLease::acquire(&root, "character.bible", "1.0.0").unwrap().unwrap();
+        let (denied_child, denied_log) = launch("deny");
+        wait_ok(denied_child, &denied_log);
+        assert!(lock.is_dir());
+        verify_projection(&target, &package).unwrap();
+        drop(owner);
+        let (allowed_child, allowed_log) = launch("allow");
+        wait_ok(allowed_child, &allowed_log);
+        assert!(!lock.exists());
+        verify_projection(&target, &package).unwrap();
+        println!("[NativeGodotLease] native-denied=true godot-recovery-denied=true install-after-release=true projection-preserved=true");
+    }
 
     fn local_bible_fixture() -> Option<Vec<u8>> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../poc-assets/bible/bible.ocp");
         fs::read(path).ok()
+    }
+
+    fn store_skill_fixture() -> (Vec<u8>, TrustStore) {
+        let signing_key = SigningKey::from_bytes(&[29u8; 32]);
+        let assets = vec![
+            AssetInput {
+                path: "assets/skill/SKILL.md".into(),
+                bytes: br#"---
+name: calculator
+description: Deterministic calculator Store fixture.
+license: Apache-2.0
+---
+Use the reviewed calculator tool.
+"#
+                .to_vec(),
+            },
+            AssetInput {
+                path: "assets/skill/ocp.skill.json".into(),
+                bytes: br#"{"schema":"ocp.skill/1","skillId":"calculator","execution":{"backend":"wasm"},"capabilities":{}}"#.to_vec(),
+            },
+            AssetInput {
+                path: "assets/skill/ocp.tool.json".into(),
+                bytes: br#"{"schema":"ocp.skill-tool/1","skillId":"calculator","toolName":"ocp_skill_calculator","description":"Perform deterministic integer arithmetic.","inputSchema":{"type":"object"},"executor":"calculator"}"#.to_vec(),
+            },
+            AssetInput {
+                path: "assets/SECURITY_REPORT.json".into(),
+                bytes: br#"{"schema":"ocp.skill-security/1"}"#.to_vec(),
+            },
+            AssetInput {
+                path: "assets/STORE_METADATA.json".into(),
+                bytes: br#"{"schema":"ocp.store-skill/1"}"#.to_vec(),
+            },
+        ];
+        let asset_paths = assets.iter().map(|asset| asset.path.clone()).collect();
+        let archive = build(
+            &BuildRequest {
+                identity: PackageIdentity {
+                    id: "skill.calculator".into(),
+                    package_type: BuilderPackageType::Skill,
+                    version: "1.0.0".into(),
+                    publisher_id: "ocp.store".into(),
+                    key_id: "ed25519:skill-runtime-test".into(),
+                    license: "Apache-2.0".into(),
+                    entry: "assets/skill/SKILL.md".into(),
+                },
+                asset_paths,
+                assets,
+            },
+            &signing_key,
+        )
+        .unwrap();
+        let mut trust = TrustStore::new();
+        trust.add_publisher_key(
+            "ed25519:skill-runtime-test".into(),
+            "ocp.store".into(),
+            signing_key.verifying_key(),
+        );
+        (archive, trust)
+    }
+
+    #[test]
+    fn store_skill_install_projects_verified_runtime_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let (archive, trust) = store_skill_fixture();
+        let installed = install_bytes(&archive, temp.path(), &trust).unwrap();
+        assert_eq!(installed.package_type, "skill");
+        assert_eq!(installed.id, "skill.calculator");
+        let runtime_root = temp.path().join(".runtime/calculator");
+        assert!(runtime_root.join("SKILL.md").is_file());
+        assert!(runtime_root.join("ocp.skill.json").is_file());
+        assert!(runtime_root.join("ocp.tool.json").is_file());
+        let metadata = load_metadata(&runtime_root).unwrap();
+        assert_eq!(metadata.name, "calculator");
+        assert_eq!(
+            fs::read_to_string(temp.path().join(".runtime-sources/calculator.txt"))
+                .unwrap()
+                .trim(),
+            "skill.calculator"
+        );
+    }
+
+    #[test]
+    fn store_skill_uninstall_removes_verified_package_and_runtime_projection() {
+        let temp = tempfile::tempdir().unwrap();
+        let (archive, trust) = store_skill_fixture();
+        install_bytes(&archive, temp.path(), &trust).unwrap();
+        assert!(temp.path().join("skill.calculator/1.0.0").is_dir());
+        assert!(temp.path().join(".runtime/calculator").is_dir());
+
+        let skill_id = uninstall_store_skill(temp.path(), "skill.calculator", "1.0.0").unwrap();
+        assert_eq!(skill_id, "calculator");
+        assert!(!temp.path().join("skill.calculator").exists());
+        assert!(!temp.path().join(".runtime/calculator").exists());
+        assert!(!temp.path().join(".runtime-sources/calculator.txt").exists());
+        assert!(!temp
+            .path()
+            .join(".cloud-verified/archives/skill.calculator")
+            .exists());
+    }
+
+    #[test]
+    fn store_skill_uninstall_requires_exact_active_version_and_projection_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let (archive, trust) = store_skill_fixture();
+        install_bytes(&archive, temp.path(), &trust).unwrap();
+        assert!(uninstall_store_skill(temp.path(), "skill.calculator", "1.0.1").is_err());
+        fs::write(
+            temp.path().join(".runtime-sources/calculator.txt"),
+            "skill.other",
+        )
+        .unwrap();
+        assert!(uninstall_store_skill(temp.path(), "skill.calculator", "1.0.0").is_err());
+        assert!(temp.path().join("skill.calculator/1.0.0").is_dir());
+    }
+
+    #[test]
+    fn local_creator_skill_reverifies_exact_signed_bytes_before_runtime_projection() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("creator-skill.ocp");
+        let root = temp.path().join("skills");
+        let (archive, _) = store_skill_fixture();
+        fs::write(&source, &archive).unwrap();
+        let signing_key = SigningKey::from_bytes(&[29u8; 32]);
+        let public_key_hex = signing_key
+            .verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let sha256 = format!("{:x}", Sha256::digest(&archive));
+        let installed = install_local_creator_skill(
+            &source,
+            &root,
+            &sha256,
+            "ocp.store",
+            "ed25519:skill-runtime-test",
+            &public_key_hex,
+        )
+        .unwrap();
+        assert_eq!(installed.package_type, "skill");
+        assert!(root.join(".runtime/calculator/SKILL.md").is_file());
+
+        fs::write(&source, b"tampered").unwrap();
+        assert!(install_local_creator_skill(
+            &source,
+            &root,
+            &sha256,
+            "ocp.store",
+            "ed25519:skill-runtime-test",
+            &public_key_hex,
+        )
+        .is_err());
     }
 
     #[test]

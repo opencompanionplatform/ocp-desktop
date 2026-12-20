@@ -41,6 +41,13 @@ func _initialize() -> void:
 		and paused_thai[0] == "สวัสดีครับ วันนี้มีอะไรให้ช่วยไหมครับ" \
 		and paused_duplicate.is_empty()
 
-	var ok := english_ok and thai_ok and unicode_ok and paused_ok
-	print("[CHAT-P2.2-CHUNK] english=", english_ok, " thai=", thai_ok, " unicode=", unicode_ok, " paused=", paused_ok, " first=", first, " final=", final_chunks)
+	var bubble_chunker := ChunkerScript.new()
+	var bubble_stream := bubble_chunker.take_ready(thai_text, false, false, false)
+	var bubble_final := bubble_chunker.take_ready(thai_text, true, false, false)
+	var bubble_thai_no_forced_cut := bubble_stream.is_empty() \
+		and bubble_final.size() == 1 \
+		and bubble_final[0] == thai_text
+
+	var ok := english_ok and thai_ok and unicode_ok and paused_ok and bubble_thai_no_forced_cut
+	print("[CHAT-P2.2-CHUNK] english=", english_ok, " thai=", thai_ok, " unicode=", unicode_ok, " paused=", paused_ok, " bubble_thai=", bubble_thai_no_forced_cut, " first=", first, " final=", final_chunks)
 	quit(0 if ok else 1)

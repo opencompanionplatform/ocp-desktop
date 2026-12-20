@@ -8,12 +8,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use ed25519_dalek::rand_core::UnwrapErr;
 use ed25519_dalek::{Signer, SigningKey};
 use ocp_event_bus::InProcessBus;
 use ocp_plugin_host::engine::{load_and_start, EngineConfig, EngineError, RunOutcome};
 use ocp_plugin_host::verify::TrustStore;
 use ocp_plugin_host::{HostConfig, PluginHost, PluginState};
-use rand::rngs::OsRng;
+use rand::rngs::SysRng;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -52,7 +53,7 @@ fn signed_manifest_json(key: &SigningKey) -> String {
 
 /// Activated host wrapped for the engine + the shared bus.
 fn activated_host(config: HostConfig) -> (Arc<Mutex<PluginHost>>, InProcessBus) {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let bus = InProcessBus::new();
     let mut trust = TrustStore::new();
     trust.add_key(KEY_ID, key.verifying_key());
@@ -254,5 +255,38 @@ fn quota_breach_through_engine_suspends() {
         std::iter::from_fn(|| published.try_recv().ok()).count(),
         5,
         "exactly the in-quota events delivered"
+    );
+}
+
+#[test]
+fn memory_growth_bomb_is_contained_by_store_limit() {
+    let (host, bus) = activated_host(HostConfig::default());
+    let crashed = bus.subscribe("ocp.plugin.crashed");
+    let wat = wat_module(
+        r#"    (drop (memory.grow (i32.const 1024)))
+    ;; The grow must fail under the 64 KiB store limit; touching the next page
+    ;; then traps. The host must contain the trap instead of allocating memory.
+    (i32.store (i32.const 65536) (i32.const 1))
+    i32.const 0"#,
+    );
+    let outcome = load_and_start(
+        host.clone(),
+        PLUGIN_ID,
+        wat.as_bytes(),
+        &EngineConfig {
+            max_memory_bytes: 64 * 1024,
+            ..EngineConfig::default()
+        },
+    )
+    .expect("memory bomb must be contained as a guest crash");
+
+    assert_eq!(outcome, RunOutcome::Crashed);
+    assert_eq!(
+        host.lock().unwrap().state(PLUGIN_ID),
+        Some(PluginState::Suspended)
+    );
+    assert!(
+        crashed.try_recv().is_ok(),
+        "memory trap must be audited as crash"
     );
 }

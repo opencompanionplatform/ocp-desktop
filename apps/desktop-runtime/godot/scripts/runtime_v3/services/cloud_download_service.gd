@@ -8,8 +8,9 @@ const CloudHttpTransportScript = preload("res://scripts/runtime_v3/services/clou
 ## native marketplace trust boundary validates SHA-256 and Ed25519 metadata.
 
 const CloudAuthScript = preload("res://scripts/runtime_v3/services/cloud_auth_service.gd")
-const PackageReaderScript = preload("res://scripts/runtime/packages/ocp_package_reader.gd")
+const ZipPathUtilScript = preload("res://scripts/runtime/packages/ocp_zip_path_util.gd")
 const DOWNLOAD_DIR := "user://downloads/cloud"
+const STORE_SKILL_MARKER_DIR := "user://packages/skills/.store-sources"
 # Signed character packages can be tens or hundreds of MB. HTTPRequest.timeout
 # is a whole-request deadline, so a fixed 3–4 minute limit incorrectly aborts
 # slow-but-progressing transfers on corporate networks. Disable the absolute
@@ -476,6 +477,33 @@ func _on_download_completed(
 	_install_downloaded_package(downloaded_path)
 
 
+## Untrusted ZIP header inspection only. Security authorization remains
+## entirely in install_cloud_package(), which verifies the signed payload.
+## Never interpret the entry document: Skill entries are Markdown, not JSON.
+func _archive_package_type(archive_path: String, expected_id: String, expected_version: String) -> String:
+	var zip := ZIPReader.new()
+	if zip.open(archive_path) != OK:
+		return ""
+	var manifest_path: String = ZipPathUtilScript.resolve(zip.get_files(), "manifest.json", false)
+	if manifest_path.is_empty():
+		zip.close()
+		return ""
+	var manifest_bytes := zip.read_file(manifest_path)
+	zip.close()
+	if manifest_bytes.is_empty() or manifest_bytes.size() > 65536:
+		return ""
+	var candidate: Variant = JSON.parse_string(manifest_bytes.get_string_from_utf8())
+	if not candidate is Dictionary:
+		return ""
+	var declared_type := str((candidate as Dictionary).get("type", ""))
+	if declared_type not in ["character", "effect-pack", "skill", "plugin"]:
+		return ""
+	if str((candidate as Dictionary).get("id", "")) != expected_id \
+	or str((candidate as Dictionary).get("version", "")) != expected_version:
+		return ""
+	return declared_type
+
+
 func _install_downloaded_package(downloaded_path: String) -> void:
 	if downloaded_path.is_empty() or not FileAccess.file_exists(downloaded_path):
 		_fail("download-file-missing")
@@ -484,26 +512,38 @@ func _install_downloaded_package(downloaded_path: String) -> void:
 		_fail("native-trust-unavailable")
 		return
 
-	# Read only the manifest type to choose the fixed local repository. This
-	# projection is not trusted for authorization; native install_cloud_package
-	# re-verifies the signed archive, detached metadata and Marketplace trust.
-	var package_type := "character"
-	var untrusted_reader = PackageReaderScript.new()
-	var untrusted_read = untrusted_reader.read(downloaded_path)
-	if untrusted_read != null and bool(untrusted_read.get("ok")):
-		package_type = str(untrusted_read.manifest.get("type", "character"))
-		untrusted_read.close()
-	if package_type not in ["character", "effect-pack"]:
-		_fail("unsupported-package-type")
+	# Determine the repository from manifest.json only. A Skill's entry is
+	# SKILL.md (not JSON), so the full character PackageReader.read() fails
+	# despite a valid manifest. Never default such a failure to "character".
+	# This untrusted projection selects only the destination; native install
+	# verifies SHA-256, Ed25519, type and identity before any activation.
+	var package_type := _archive_package_type(
+		downloaded_path, str(_pending.get("packageId", "")), str(_pending.get("version", ""))
+	)
+	if package_type.is_empty():
+		_fail("invalid-package-manifest-type")
 		return
-	var repository_root := "user://packages/effects" if package_type == "effect-pack" else "user://packages/characters"
+	var repository_root := "user://packages/characters"
+	if package_type == "effect-pack":
+		repository_root = "user://packages/effects"
+	elif package_type == "skill":
+		repository_root = "user://packages/skills"
+	elif package_type == "plugin":
+		# Agent Packs require an explicitly built Native preview feature.
+		# Default shipping Runtime has no install_cloud_agent_pack method.
+		if not _bridge.has_method("install_cloud_agent_pack"):
+			_fail("agent-pack-native-preview-unavailable")
+			return
+		repository_root = "user://packages/agents"
+		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(repository_root))
 
 	var integrity := _pending.get("integrity", {}) as Dictionary
 	var trust_bundle := ""
 	if _pending.get("trust") is Dictionary:
 		trust_bundle = str((_pending.get("trust") as Dictionary).get("bundle", ""))
+	var install_method := "install_cloud_agent_pack" if package_type == "plugin" else "install_cloud_package"
 	var install_result: Variant = _bridge.call(
-		"install_cloud_package",
+		install_method,
 		ProjectSettings.globalize_path(downloaded_path),
 		ProjectSettings.globalize_path(repository_root),
 		str(integrity.get("sha256", "")),
@@ -541,6 +581,42 @@ func _install_downloaded_package(downloaded_path: String) -> void:
 				"version": version,
 				"source": "cloud-library",
 			})
+	elif trusted_type == "skill":
+		if not _write_store_skill_marker(package_id, version):
+			# Keep Store-installed state exact. If the ownership marker cannot be
+			# persisted, roll back the verified package/runtime projection rather
+			# than leaving an install the Store cannot safely manage later.
+			if _bridge.has_method("uninstall_store_skill_package"):
+				_bridge.call(
+					"uninstall_store_skill_package",
+					ProjectSettings.globalize_path("user://packages/skills"),
+					package_id,
+					version
+				)
+			_fail("skill-store-marker-write-failed")
+			return
+		if not _bridge.has_method("notify_skill_catalog_changed") \
+		or not bool(_bridge.call("notify_skill_catalog_changed", package_id, version, "installed")):
+			# "installed" means the Character path can discover the verified Skill
+			# immediately. If Kernel cannot refresh, roll back instead of leaving a
+			# Store state that appears installed but remains invisible until restart.
+			if _bridge.has_method("uninstall_store_skill_package"):
+				_bridge.call(
+					"uninstall_store_skill_package",
+					ProjectSettings.globalize_path("user://packages/skills"),
+					package_id,
+					version
+				)
+			_remove_store_skill_marker(package_id)
+			_fail("skill-catalog-refresh-unavailable")
+			return
+	elif trusted_type == "plugin":
+		# A verified Agent Pack is only present in the disabled inventory.
+		# It MUST NOT start execution or grant permissions after Store install.
+		if bool((install_result as Dictionary).get("execution_enabled", true)) \
+		or bool((install_result as Dictionary).get("routing_enabled", true)):
+			_fail("agent-pack-implicit-activation-rejected")
+			return
 
 	if is_instance_valid(event_bus):
 		event_bus.publish(&"package.installed", {
@@ -565,6 +641,40 @@ func _install_downloaded_package(downloaded_path: String) -> void:
 		event_bus.publish(&"notification.requested", {"text": "Package verified; the signed revocation list is stale. Refresh the Local Beta trust bundle."})
 	_state = "idle"
 	_pending.clear()
+
+
+func _write_store_skill_marker(package_id: String, version: String) -> bool:
+	if not package_id.begins_with("skill.") or package_id.length() > 160 or version.is_empty() or version.length() > 64:
+		return false
+	var directory := ProjectSettings.globalize_path(STORE_SKILL_MARKER_DIR)
+	if DirAccess.make_dir_recursive_absolute(directory) != OK:
+		return false
+	var marker_path := directory.path_join(package_id.replace(".", "_") + ".json")
+	var temporary := marker_path + ".tmp"
+	var file := FileAccess.open(temporary, FileAccess.WRITE)
+	if file == null:
+		return false
+	file.store_string(JSON.stringify({
+		"schema": "ocp.store-installed-skill/1",
+		"packageId": package_id,
+		"version": version,
+	}))
+	file.flush()
+	file.close()
+	if FileAccess.file_exists(marker_path):
+		DirAccess.remove_absolute(marker_path)
+	if DirAccess.rename_absolute(temporary, marker_path) != OK:
+		DirAccess.remove_absolute(temporary)
+		return false
+	return true
+
+
+func _remove_store_skill_marker(package_id: String) -> void:
+	if not package_id.begins_with("skill.") or package_id.length() > 160:
+		return
+	var marker_path := ProjectSettings.globalize_path(STORE_SKILL_MARKER_DIR).path_join(package_id.replace(".", "_") + ".json")
+	if FileAccess.file_exists(marker_path):
+		DirAccess.remove_absolute(marker_path)
 
 
 func _fail(status: String, extra: Dictionary = {}) -> void:
@@ -627,7 +737,14 @@ func _publish(status: String, extra: Dictionary = {}) -> void:
 func _cloud_api_base_url() -> String:
 	if not is_instance_valid(context):
 		return ""
-	return str(context.settings.get("ocp_cloud_api_url", "")).strip_edges()
+	var base := str(context.settings.get("ocp_cloud_api_url", "")).strip_edges().rstrip("/")
+	# Only the native compiled pin can select the isolated Cloud-managed path.
+	# Auth, library, Store and legacy clients retain their existing endpoint.
+	if is_instance_valid(_bridge) and _bridge.has_method("uses_cloud_managed_marketplace_trust") and bool(_bridge.call("uses_cloud_managed_marketplace_trust")):
+		if base != "https://cpetxqbqyrtpppbicdbw.supabase.co/functions/v1/cloud-api":
+			return ""
+		return "https://cpetxqbqyrtpppbicdbw.supabase.co/functions/v1/trust-candidate-download"
+	return base
 
 
 func _download_path(package_id: String, version: String) -> String:

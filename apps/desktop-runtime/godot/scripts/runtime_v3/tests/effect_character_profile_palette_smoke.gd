@@ -16,17 +16,17 @@ func _run() -> void:
 
 	var stranger_ok := service.set_preview_rank("stranger")
 	var stranger_slot := {"tint": "#FFFFFF", "intensity": 10, "speedPermille": 900}
-	service._apply_standard_rank_palette("bodyAura", stranger_slot)
+	service._apply_standard_rank_palette("bodyAura", stranger_slot, "", service.preview_rank())
 	stranger_ok = stranger_ok 		and str(stranger_slot.get("tint", "")) == "#22D3EE" 		and int(stranger_slot.get("intensity", 0)) == 70 		and int(stranger_slot.get("speedPermille", 0)) == 1000 		and str(stranger_slot.get("_rankPreset", "")) == "Calm Cyan" 		and bool(stranger_slot.get("_colorize", false))
 
 	var partner_ok := service.set_preview_rank("partner")
 	var partner_slot := {}
-	service._apply_standard_rank_palette("groundRune", partner_slot)
+	service._apply_standard_rank_palette("groundRune", partner_slot, "", service.preview_rank())
 	partner_ok = partner_ok 		and str(partner_slot.get("tint", "")) == "#D946EF" 		and str(partner_slot.get("_rankPreset", "")) == "Partner Bloom"
 
 	var best_ok := service.set_preview_rank("best-companion")
 	var best_slot := {}
-	service._apply_standard_rank_palette("levelUpBurst", best_slot)
+	service._apply_standard_rank_palette("levelUpBurst", best_slot, "", service.preview_rank())
 	best_ok = best_ok 		and str(best_slot.get("tint", "")) == "#FEF3C7" 		and int(best_slot.get("intensity", 0)) == 100 		and str(best_slot.get("_rankPreset", "")) == "Golden Companion"
 
 	var sample_item := {"packageId": "effect.video-neon", "version": "1.0.0"}
@@ -67,7 +67,7 @@ func _run() -> void:
 
 	service.set_preview_rank("friend")
 	var merged := {"scale": 1.45, "offsetY": -8}
-	service._apply_standard_rank_palette("groundRune", merged)
+	service._apply_standard_rank_palette("groundRune", merged, "", service.preview_rank())
 	service._apply_character_profile("character.sabai-sompoo", "groundRune", merged)
 	var merge_order_ok := str(merged.get("tint", "")) == "#60A5FA" 		and str(merged.get("_rankPreset", "")) == "Friendly Blue" 		and is_equal_approx(float(merged.get("scale", 0.0)), 1.18) 		and int(merged.get("offsetY", 0)) == -4 		and str(merged.get("_characterProfile", "")) == "character.sabai-sompoo"
 

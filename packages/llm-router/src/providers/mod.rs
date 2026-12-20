@@ -30,11 +30,14 @@
 //! API shape yet, so `StopReason::Refused` is never produced by this
 //! adapter for now).
 
+pub mod chatgpt_plan;
 pub mod claude;
 pub mod gemini;
 pub mod gemini_asr;
 pub mod gemini_live_voice;
 pub mod gemini_tts;
+mod gemini_ws_proxy;
 pub mod ollama;
 pub mod openai;
+pub mod openai_realtime_voice;
 pub mod openrouter;

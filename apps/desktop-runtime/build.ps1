@@ -10,14 +10,24 @@ param(
     [string]$Arch = "arm64",
     [switch]$LocalBetaTrust,
     [switch]$StagingTrust,
+    [switch]$StoreBasicTrust,
+    [switch]$CloudManagedTrust,
+    [long]$MarketplaceTrustMinSequence = 0,
+    [switch]$WakeWordSherpa,
     [string]$MarketplaceTrustRootFile = "",
-    [string]$CargoTargetDir = ""
+    [string]$CargoTargetDir = "",
+    # Local QA builds stage into their isolated portable bundle so a running
+    # OCP/Godot process cannot lock the shared source-tree GDExtension DLL.
+    [string]$StageDirectory = ""
 )
 
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
 $target = if ($Arch -eq "arm64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
+if ($WakeWordSherpa -and $Arch -eq 'arm64' -and $null -eq (Get-Command clang.exe -ErrorAction SilentlyContinue)) {
+    throw 'Wake-word source build on Windows ARM64 requires clang because sherpa-onnx-sys pulls ring/rustls during its native build. Build this artifact on the provisioned release runner, then use provision_wake_word_runtime.ps1 on compiler-free machines.'
+}
 rustup target add $target | Out-Null
 
 $previousCargoTargetDir = $env:CARGO_TARGET_DIR
@@ -66,6 +76,11 @@ try {
 
 $previousMarketplaceRoot = $env:OCP_MARKETPLACE_TRUST_ROOT_JSON
 $previousStagingRoot = $env:OCP_MARKETPLACE_STAGING_TRUST_ROOT_JSON
+$previousCloudFloor = $env:OCP_MARKETPLACE_TRUST_MIN_SEQUENCE
+if ($CloudManagedTrust -and ($LocalBetaTrust -or $StagingTrust -or $StoreBasicTrust -or [string]::IsNullOrWhiteSpace($MarketplaceTrustRootFile) -or $MarketplaceTrustMinSequence -lt 5)) {
+    throw 'Cloud-managed release requires an explicitly approved root file, migration sequence floor >= 5, and strict release profile.'
+}
+if (-not $CloudManagedTrust -and $MarketplaceTrustMinSequence -ne 0) { throw 'Migration sequence floor requires -CloudManagedTrust.' }
 if ($LocalBetaTrust -and $StagingTrust) {
     throw '-LocalBetaTrust and -StagingTrust are mutually exclusive.'
 }
@@ -113,25 +128,32 @@ if ($LocalBetaTrust) {
     }
     if ($marketplaceRootJson.Length -gt 4096) { throw 'Marketplace trust root JSON is too large.' }
     try { $root = $marketplaceRootJson | ConvertFrom-Json -ErrorAction Stop } catch { throw 'Marketplace trust root JSON is invalid.' }
-    if ($root.trustDomain -ne 'marketplace-release' -or $root.custody -ne 'offline-root' -or [string]::IsNullOrWhiteSpace([string]$root.keyId) -or [string]::IsNullOrWhiteSpace([string]$root.publicKeyHex)) {
-        throw 'Marketplace trust root JSON does not describe the approved marketplace-release offline root.'
+    $expectedCustody = if ($CloudManagedTrust) { 'online-release' } else { 'offline-root' }
+    if ($root.trustDomain -ne 'marketplace-release' -or $root.custody -ne $expectedCustody -or [string]$root.keyId -cnotmatch '^ed25519:marketplace-root-[0-9a-f]{64}$' -or [string]$root.publicKeyHex -cnotmatch '^[0-9a-f]{64}$') {
+        throw 'Marketplace trust root JSON does not describe the explicitly selected release profile.'
     }
     $env:OCP_MARKETPLACE_TRUST_ROOT_JSON = $marketplaceRootJson
 }
 
+if ($CloudManagedTrust) { $env:OCP_MARKETPLACE_TRUST_MIN_SEQUENCE = [string]$MarketplaceTrustMinSequence } else { Remove-Item Env:OCP_MARKETPLACE_TRUST_MIN_SEQUENCE -ErrorAction SilentlyContinue }
 try {
     Push-Location rust
     try {
-        $cargoArgs = @('build', '--target', $target)
+        $cargoArgs = @('build', '--locked', '--target', $target)
         if ($Profile -eq 'release') { $cargoArgs += '--release' }
-        if ($LocalBetaTrust) { $cargoArgs += @('--features', 'local-beta-trust') }
-        if ($StagingTrust) { $cargoArgs += @('--features', 'staging-marketplace-trust') }
+        $cargoFeatures = @()
+        if ($LocalBetaTrust) { $cargoFeatures += 'local-beta-trust' }
+        if ($StagingTrust) { $cargoFeatures += 'staging-marketplace-trust' }
+        if ($StoreBasicTrust) { $cargoFeatures += 'store-basic-trust' }
+        if ($WakeWordSherpa) { $cargoFeatures += 'wake-word-sherpa' }
+        if ($cargoFeatures.Count -gt 0) { $cargoArgs += @('--features', ($cargoFeatures -join ',')) }
         & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) { throw 'Runtime bridge build failed; previous DLL will not be staged.' }
     } finally {
         Pop-Location
     }
 } finally {
+    if ([string]::IsNullOrWhiteSpace($previousCloudFloor)) { Remove-Item Env:OCP_MARKETPLACE_TRUST_MIN_SEQUENCE -ErrorAction SilentlyContinue } else { $env:OCP_MARKETPLACE_TRUST_MIN_SEQUENCE = $previousCloudFloor }
     if ([string]::IsNullOrWhiteSpace($previousMarketplaceRoot)) {
         Remove-Item Env:OCP_MARKETPLACE_TRUST_ROOT_JSON -ErrorAction SilentlyContinue
     } else {
@@ -164,8 +186,12 @@ $src = if ([string]::IsNullOrWhiteSpace($effectiveCargoTargetDir)) {
 } else {
     Join-Path $effectiveCargoTargetDir "$target/$Profile/ocp_runtime.dll"
 }
-$destDir = "godot/bin/windows/$Arch"
-$dest = "$destDir/ocp_desktop_runtime_ext.dll"
+$destDir = if ([string]::IsNullOrWhiteSpace($StageDirectory)) {
+    "godot/bin/windows/$Arch"
+} else {
+    Join-Path ([IO.Path]::GetFullPath($StageDirectory)) "bin/windows/$Arch"
+}
+$dest = Join-Path $destDir "ocp_desktop_runtime_ext.dll"
 New-Item -ItemType Directory -Force $destDir | Out-Null
 
 # Windows keeps a loaded GDExtension DLL locked until the owning Godot process
@@ -198,6 +224,24 @@ if (-not $copySucceeded) {
     catch { }
     if ($null -ne $lastCopyError) { throw $lastCopyError }
     throw "Failed to stage runtime bridge: $dest"
+}
+
+if ($WakeWordSherpa) {
+    $stagedHash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+    $manifestPath = Join-Path $destDir 'wake-word-runtime-artifact.json'
+    [ordered]@{
+        schemaVersion = 1
+        artifact = 'ocp_desktop_runtime_ext.dll'
+        arch = $Arch
+        target = $target
+        profile = $Profile
+        feature = 'wake-word-sherpa'
+        backend = 'sherpa-onnx-offline'
+        networkFallback = $false
+        sha256 = $stagedHash
+        builtAtUtc = [DateTime]::UtcNow.ToString('o')
+    } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+    Write-Host "Wake-word artifact manifest: $manifestPath"
 }
 
 Write-Host "Staged: $dest"

@@ -32,6 +32,11 @@ Write-Host '[RC] 1/3 Inspect compiled Godot PCK contents'
     -RequirePublishable | Out-Null
 
 Write-Host '[RC] 2/3 Validate publishable bundle metadata and layout'
+# An old or caller-selected File IPC x64 artifact must never pass publication.
+$movementInfo = Get-Content -LiteralPath (Join-Path $bundle 'BUILD-INFO.json') -Raw | ConvertFrom-Json
+if ($Arch -eq 'x86_64') {
+    & (Join-Path $releaseRoot 'Verify-OcpMovementReleaseBundle.ps1') -BundlePath $bundle -ExpectedCommit ([string]$movementInfo.commit) -ExpectedTransport udp | Out-Null
+}
 $validatorArgs = @{
     BundleDirectory = $bundle
     Version = $Version
@@ -76,4 +81,4 @@ else {
 
 Write-Host '[RC] PUBLISHABLE RELEASE CONTENT GATE PASSED'
 Write-Host "[RC] version=$Version arch=$Arch bundle=$bundle"
-Write-Host '[RC] Remaining production gate: Authenticode sign/verify with the organization certificate.'
+Write-Host '[RC] Remaining production gate: finalize with pinned Ed25519 update trust; Authenticode is optional policy.'

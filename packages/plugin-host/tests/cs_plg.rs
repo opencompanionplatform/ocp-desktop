@@ -7,13 +7,14 @@
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use ed25519_dalek::rand_core::UnwrapErr;
 use ed25519_dalek::{Signer, SigningKey};
 use ocp_event_bus::InProcessBus;
 use ocp_plugin_host::capability::CapabilityRequest;
 use ocp_plugin_host::manifest::{Manifest, TelemetryKind};
 use ocp_plugin_host::verify::TrustStore;
 use ocp_plugin_host::{HostConfig, HostError, PluginHost, PluginState};
-use rand::rngs::OsRng;
+use rand::rngs::SysRng;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -78,7 +79,7 @@ fn activated_plugin(host: &mut PluginHost, key: &SigningKey) -> String {
 
 #[test]
 fn valid_manifest_parses_and_validates() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let manifest: Manifest =
         serde_json::from_str(&signed_manifest_json(&key, |_| {})).expect("parse");
     manifest.validate().expect("validate");
@@ -86,7 +87,7 @@ fn valid_manifest_parses_and_validates() {
 
 #[test]
 fn missing_mandatory_fields_rejected() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     for field in ["license", "entitlement", "signature", "id"] {
         let json = signed_manifest_json(&key, |m| {
             m.as_object_mut().unwrap().remove(field);
@@ -100,7 +101,7 @@ fn missing_mandatory_fields_rejected() {
 
 #[test]
 fn unknown_manifest_field_rejected() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let json = signed_manifest_json(&key, |m| {
         m["selfDeclaredTrust"] = json!("total");
     });
@@ -110,7 +111,7 @@ fn unknown_manifest_field_rejected() {
 #[test]
 fn wildcard_grants_rejected() {
     type Tweak = Box<dyn FnOnce(&mut serde_json::Value)>;
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let cases: Vec<Tweak> = vec![
         Box::new(|m: &mut serde_json::Value| {
             m["capabilities"]["filesystem"][0]["path"] = json!("*")
@@ -129,7 +130,7 @@ fn wildcard_grants_rejected() {
 
 #[test]
 fn reserved_lifecycle_topic_rejected() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let json = signed_manifest_json(&key, |m| {
         m["capabilities"]["events"]["publish"] = json!(["ocp.plugin.crashed"]);
     });
@@ -144,7 +145,7 @@ fn reserved_lifecycle_topic_rejected() {
 fn telemetry_capability_declares_and_validates() {
     // PLUGIN_API §7a (I4): a manifest may declare individual OS telemetry
     // sensors as their own capability list, separate from filesystem/network.
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let json = signed_manifest_json(&key, |m| {
         m["capabilities"]["telemetry"] = json!(["cpu", "foreground"]);
     });
@@ -161,7 +162,7 @@ fn unknown_telemetry_kind_fails_to_parse() {
     // Not a `Manifest::validate()` failure — the enum itself has no such
     // variant, so this is rejected at deserialization (same pattern as
     // `Entitlement`/`Tier`), before validate() ever runs.
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let json = signed_manifest_json(&key, |m| {
         m["capabilities"]["telemetry"] = json!(["gpu"]);
     });
@@ -177,7 +178,7 @@ fn reserved_os_telemetry_topic_rejected() {
     // os-telemetry family (PLUGIN_API §7a) — only the Plugin Host's own
     // sampling loop may publish real readings; a plugin claiming this topic
     // could otherwise forge sensor data.
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let json = signed_manifest_json(&key, |m| {
         m["capabilities"]["events"]["publish"] = json!(["ocp.plugin.os-telemetry-cpu-changed"]);
     });
@@ -190,7 +191,7 @@ fn reserved_os_telemetry_topic_rejected() {
 
 #[test]
 fn cross_scope_memory_rejected_in_alpha() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let json = signed_manifest_json(&key, |m| {
         m["capabilities"]["memory"][0]["scope"] = json!("user-profile");
     });
@@ -205,7 +206,7 @@ fn cross_scope_memory_rejected_in_alpha() {
 
 #[test]
 fn lifecycle_happy_path_emits_contract_events() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let (mut host, bus) = host_with(&key, HostConfig::default());
     let plugin_family = bus.subscribe("ocp.plugin.");
     let marketplace = bus.subscribe("ocp.marketplace.package-verified");
@@ -231,8 +232,8 @@ fn lifecycle_happy_path_emits_contract_events() {
 
 #[test]
 fn forged_signature_rejected_at_install() {
-    let key = SigningKey::generate(&mut OsRng);
-    let intruder = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
+    let intruder = SigningKey::generate(&mut UnwrapErr(SysRng));
     let (mut host, bus) = host_with(&key, HostConfig::default());
     let rejected = bus.subscribe("ocp.plugin.rejected");
 
@@ -254,7 +255,7 @@ fn forged_signature_rejected_at_install() {
 #[test]
 fn tampered_package_rejected_at_load_even_after_install() {
     // SEC-010: verified at install AND at every load.
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let (mut host, _bus) = host_with(&key, HostConfig::default());
     let id = host
         .discover(&signed_manifest_json(&key, |_| {}), None)
@@ -272,7 +273,7 @@ fn tampered_package_rejected_at_load_even_after_install() {
 
 #[test]
 fn over_grant_call_denied_logged_and_contained() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let (mut host, _bus) = host_with(&key, HostConfig::default());
     let id = activated_plugin(&mut host, &key);
 
@@ -320,7 +321,7 @@ fn telemetry_grant_is_per_kind_not_all_or_nothing() {
     // THREAT_MODEL companion-risk-3 / SEC-011: each telemetry sensor is
     // independently consentable. Granting `cpu` must never imply `foreground`
     // (the more sensitive one — it reveals what the user is doing).
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let (mut host, _bus) = host_with(&key, HostConfig::default());
     let id = host
         .discover(
@@ -347,7 +348,7 @@ fn telemetry_grant_is_per_kind_not_all_or_nothing() {
 
 #[test]
 fn telemetry_grant_is_revocable() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let (mut host, _bus) = host_with(&key, HostConfig::default());
     let id = host
         .discover(
@@ -373,7 +374,7 @@ fn telemetry_grant_is_revocable() {
 
 #[test]
 fn fs_grant_respects_segment_boundary() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let (mut host, _bus) = host_with(&key, HostConfig::default());
     let id = activated_plugin(&mut host, &key);
     host.check_capability(
@@ -391,7 +392,7 @@ fn fs_grant_respects_segment_boundary() {
 
 #[test]
 fn revocation_applies_on_next_call() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let (mut host, bus) = host_with(&key, HostConfig::default());
     let revoked_events = bus.subscribe("ocp.plugin.capability-revoked");
     let id = activated_plugin(&mut host, &key);
@@ -413,7 +414,7 @@ fn revocation_applies_on_next_call() {
 
 #[test]
 fn revocation_can_suspend_unusable_plugin() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let (mut host, bus) = host_with(&key, HostConfig::default());
     let suspended = bus.subscribe("ocp.plugin.suspended");
     let id = activated_plugin(&mut host, &key);
@@ -431,7 +432,7 @@ fn revocation_can_suspend_unusable_plugin() {
 
 #[test]
 fn event_rate_breach_suspends_never_kills_host() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let (mut host, bus) = host_with(
         &key,
         HostConfig {
@@ -460,7 +461,7 @@ fn event_rate_breach_suspends_never_kills_host() {
 #[test]
 fn published_envelope_carries_verified_identity_as_source() {
     // X1-S: identity from the host, never guest claims.
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let (mut host, bus) = host_with(&key, HostConfig::default());
     let published = bus.subscribe("ocp.plugin.weather-updated");
     let id = activated_plugin(&mut host, &key);
@@ -474,7 +475,7 @@ fn published_envelope_carries_verified_identity_as_source() {
 
 #[test]
 fn crash_suspends_and_emits_fact() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let (mut host, bus) = host_with(&key, HostConfig::default());
     let crashed = bus.subscribe("ocp.plugin.crashed");
     let id = activated_plugin(&mut host, &key);

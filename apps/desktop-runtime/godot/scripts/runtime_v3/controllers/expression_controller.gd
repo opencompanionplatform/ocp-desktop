@@ -16,6 +16,11 @@ var speech_active := false
 var _pending_emotion_instance := ""
 var _body_visibility_before_expression := true
 var _expression_visible := false
+var _expression_replaces_body := false
+var _expression_offset_px := Vector2.ZERO
+var _movement_restore_pending := false
+var _expression_retry_after_ms := 0
+const MOVEMENT_EXPRESSION_RETRY_MS := 100
 
 
 func bind_sprite(target: AnimatedSprite2D) -> void:
@@ -47,6 +52,8 @@ func start() -> void:
 
 
 func stop() -> void:
+	_movement_restore_pending = false
+	_expression_retry_after_ms = 0
 	event_bus.unsubscribe(&"character.loaded", Callable(self, "_on_character_loaded"))
 	event_bus.unsubscribe(&"emotion.changed", Callable(self, "_on_emotion_changed"))
 	event_bus.unsubscribe(&"tts.started", Callable(self, "_on_tts_started"))
@@ -68,6 +75,8 @@ func _process(_delta: float) -> void:
 
 
 func _on_character_loaded(_payload: Dictionary) -> void:
+	_movement_restore_pending = false
+	_expression_retry_after_ms = 0
 	current_emotion = "neutral"
 	movement_state = "stationary"
 	speech_active = false
@@ -83,11 +92,13 @@ func _on_emotion_changed(payload: Dictionary) -> void:
 	if current_emotion.is_empty():
 		current_emotion = "neutral"
 	_pending_emotion_instance = str(payload.get("emotionInstance", ""))
-	if movement_state != "stationary":
+	var expression_name := _preferred_expression([current_emotion, "neutral"])
+	if movement_state != "stationary" and not _is_face_overlay_expression(expression_name):
 		_report_pending_emotion("movement-authority", true)
 		return
-	# Let reaction/body animation subscribers run first. A package one-shot owns
-	# presentation until it finishes; only then do we restore the expression.
+	# Full-character expressions wait for body authority to become safe. Face
+	# overlays are composited above the body and may remain visible while the
+	# body is moving or speaking.
 	call_deferred("_maybe_restore_expression", "emotion")
 
 
@@ -95,6 +106,10 @@ func _on_tts_started(payload: Dictionary) -> void:
 	if str(payload.get("companion_id", payload.get("companionId", "default"))) != "default":
 		return
 	speech_active = true
+	var expression_name := _preferred_expression([current_emotion, "neutral"])
+	if _is_face_overlay_expression(expression_name):
+		call_deferred("_maybe_restore_expression", "speech-face-overlay")
+		return
 	_clear_expression()
 	event_bus.publish(&"expression.changed", {
 		"companion_id": "default",
@@ -124,23 +139,55 @@ func _on_physics_state(payload: Dictionary) -> void:
 	if next_state.is_empty():
 		return
 	var was_stationary := movement_state == "stationary"
+	var movement_changed := movement_state != next_state
 	movement_state = next_state
+	if movement_changed:
+		_expression_retry_after_ms = 0
 	if movement_state != "stationary":
-		_clear_expression()
-		if not _pending_emotion_instance.is_empty():
-			_report_pending_emotion("movement-authority", true)
+		var expression_name := _preferred_expression([current_emotion, "neutral"])
+		if _is_face_overlay_expression(expression_name):
+			# Already-rendered face overlays follow body transforms in _process.
+			# Do not rebuild SpriteFrames or restart the animation per solver tick.
+			var current := _expression_visible and active_expression == expression_name and not _expression_replaces_body and is_instance_valid(expression_sprite) and expression_sprite.visible
+			if not current and not _movement_restore_pending and Time.get_ticks_msec() >= _expression_retry_after_ms:
+				_movement_restore_pending = true
+				call_deferred("_restore_movement_expression")
+		else:
+			if _expression_visible or not active_expression.is_empty():
+				_clear_expression()
+			if not _pending_emotion_instance.is_empty():
+				_report_pending_emotion("movement-authority", true)
 	elif not was_stationary:
 		call_deferred("_maybe_restore_expression", "movement-stopped")
 
 
+func _restore_movement_expression() -> void:
+	if not _movement_restore_pending:
+		return
+	_movement_restore_pending = false
+	if movement_state == "stationary":
+		return
+	var expression_name := _preferred_expression([current_emotion, "neutral"])
+	if not _is_face_overlay_expression(expression_name):
+		return
+	if _expression_visible and active_expression == expression_name and not _expression_replaces_body and is_instance_valid(expression_sprite) and expression_sprite.visible:
+		return
+	# A missing/evicted source sheet can become available later. Retry at a
+	# bounded cadence, not at the physics solver's event rate.
+	_expression_retry_after_ms = Time.get_ticks_msec() + MOVEMENT_EXPRESSION_RETRY_MS
+	_maybe_restore_expression("movement-face-overlay")
+
+
 func _on_character_disappear(_payload: Dictionary) -> void:
+	_movement_restore_pending = false
 	_clear_expression()
 
 
 func _maybe_restore_expression(source: String) -> void:
-	if speech_active or movement_state != "stationary" or not _body_is_expression_safe():
-		return
 	var expression_name := _preferred_expression([current_emotion, "neutral"])
+	var face_overlay := _is_face_overlay_expression(expression_name)
+	if not face_overlay and (speech_active or movement_state != "stationary" or not _body_is_expression_safe()):
+		return
 	var rendered := _show_expression(expression_name)
 	event_bus.publish(&"expression.changed", {
 		"companion_id": "default",
@@ -179,6 +226,22 @@ func _preferred_expression(candidates: Array[String]) -> String:
 		if not normalized.is_empty() and expressions.has(normalized):
 			return normalized
 	return ""
+
+
+func _is_face_overlay_expression(expression_name: String) -> bool:
+	if expression_name.is_empty():
+		return false
+	var expression_value: Variant = _expressions().get(expression_name, {})
+	if not (expression_value is Dictionary):
+		return false
+	return str((expression_value as Dictionary).get("presentation", "full-character")).strip_edges().to_lower() == "face-overlay"
+
+
+func _expression_offset(expression: Dictionary) -> Vector2:
+	var value: Variant = expression.get("offsetPx", [0, 0])
+	if value is Array and (value as Array).size() >= 2:
+		return Vector2(float((value as Array)[0]), float((value as Array)[1]))
+	return Vector2.ZERO
 
 
 func _show_expression(expression_name: String) -> bool:
@@ -232,9 +295,14 @@ func _show_expression(expression_name: String) -> bool:
 		_clear_expression()
 		return false
 
-	if not _expression_visible:
-		_body_visibility_before_expression = body_sprite.visible
-	body_sprite.visible = false
+	# Reset the prior presentation first so switching from a full-character
+	# replacement to a face overlay restores the body before compositing.
+	_clear_expression()
+	_body_visibility_before_expression = body_sprite.visible
+	_expression_replaces_body = not _is_face_overlay_expression(expression_name)
+	_expression_offset_px = _expression_offset(expression)
+	if _expression_replaces_body:
+		body_sprite.visible = false
 	expression_sprite.sprite_frames = frames
 	_sync_expression_transform()
 	expression_sprite.visible = true
@@ -308,15 +376,17 @@ func _sync_expression_transform() -> void:
 	expression_sprite.scale = body_sprite.scale
 	expression_sprite.flip_h = body_sprite.flip_h
 	expression_sprite.flip_v = body_sprite.flip_v
-	expression_sprite.offset = body_sprite.offset
+	expression_sprite.offset = body_sprite.offset + _expression_offset_px
 	expression_sprite.modulate = body_sprite.modulate
 
 
 func _clear_expression() -> void:
 	active_expression = ""
-	if _expression_visible and is_instance_valid(body_sprite):
+	if _expression_visible and _expression_replaces_body and is_instance_valid(body_sprite):
 		body_sprite.visible = _body_visibility_before_expression
 	_expression_visible = false
+	_expression_replaces_body = false
+	_expression_offset_px = Vector2.ZERO
 	if is_instance_valid(expression_sprite):
 		expression_sprite.stop()
 		expression_sprite.visible = false

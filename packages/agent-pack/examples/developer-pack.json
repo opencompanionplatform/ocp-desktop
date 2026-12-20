@@ -1,0 +1,10 @@
+{
+  "schema": "ocp.agent-pack/1",
+  "packId": "developer-pack",
+  "version": "0.1.0",
+  "skills": [
+    "code-review",
+    "test-plan"
+  ],
+  "mcpTools": []
+}

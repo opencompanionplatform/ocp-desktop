@@ -3,13 +3,16 @@ use ocp_desktop_physics::{
     JumpDirection, PhysicsBody, PhysicsCommand, PhysicsRuntimeError, PhysicsSurface,
     PhysicsWorldQuery, RuntimeBodyState, SurfaceAttachment, WalkDirection, WalkEdgeBehavior,
 };
-use ocp_shared_types::{Orientation, Point2, SurfaceCapabilities, SurfaceId, SurfaceKind, Vector2};
+use ocp_shared_types::{
+    Orientation, Point2, SurfaceCapabilities, SurfaceId, SurfaceKind, Vector2, WorldEntityId,
+};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[derive(Default)]
 struct TestWorld {
     surfaces: BTreeMap<SurfaceId, PhysicsSurface>,
+    owners: BTreeMap<SurfaceId, WorldEntityId>,
 }
 
 impl TestWorld {
@@ -21,6 +24,10 @@ impl TestWorld {
 impl PhysicsWorldQuery for TestWorld {
     fn surface(&self, id: SurfaceId) -> Option<PhysicsSurface> {
         self.surfaces.get(&id).copied()
+    }
+
+    fn surface_owner(&self, id: SurfaceId) -> Option<WorldEntityId> {
+        self.owners.get(&id).copied()
     }
 
     fn candidate_surfaces(&self, _from: Point2, _to: Point2) -> Vec<PhysicsSurface> {
@@ -283,6 +290,52 @@ fn climb_remains_active_until_stop() {
 }
 
 #[test]
+fn middle_fall_passes_window_and_lands_on_monitor_floor() {
+    let top = hangable_top();
+    let floor = floor();
+    let owner = WorldEntityId::new();
+    let mut window = floor;
+    window.id = SurfaceId::new();
+    window.kind = SurfaceKind::WindowTop;
+    window.start.y = 130.0;
+    window.end.y = 130.0;
+    let mut world = TestWorld::default();
+    world.insert(top);
+    world.insert(window);
+    world.insert(floor);
+    world.owners.insert(top.id, owner);
+    world.owners.insert(floor.id, owner);
+    let mut runtime = DesktopPhysicsRuntime::new(FixedStepConfig::default());
+    let body = hanging_body(top, 150.0);
+    let id = body.id;
+    runtime.insert_body(body).unwrap();
+    runtime.enqueue(id, PhysicsCommand::Detach).unwrap();
+    let step = Duration::from_millis(10);
+    runtime.tick(step, &world);
+    let falling = runtime.body(id).unwrap();
+    assert!(falling.velocity.y > 0.0 && falling.position.y > 100.0);
+    for _ in 0..150 {
+        runtime.tick(step, &world);
+    }
+    assert_eq!(
+        runtime.body(id).unwrap().attachment.surface_id(),
+        Some(floor.id)
+    );
+    // Replacing a body (manual drag) restores ordinary window collisions.
+    runtime.replace_body(id, hanging_body(top, 150.0)).unwrap();
+    runtime.enqueue(id, PhysicsCommand::Detach).unwrap();
+    runtime.tick(step, &world);
+    let mut dropped = hanging_body(top, 150.0);
+    dropped.attachment = AttachmentState::Detached;
+    runtime.replace_body(id, dropped).unwrap();
+    runtime.tick(step, &world);
+    assert_eq!(
+        runtime.body(id).unwrap().attachment.surface_id(),
+        Some(window.id)
+    );
+}
+
+#[test]
 fn hang_traverse_moves_left_and_right_on_top_edge() {
     let top = hangable_top();
     let mut world = TestWorld::default();
@@ -409,13 +462,36 @@ fn hang_traverse_stops_and_remains_hanging_at_top_corner() {
 fn climb_down_from_either_top_corner_transfers_to_connected_wall() {
     let top = hangable_top();
     let left_wall = left_climbable_wall();
-    let right_wall = climbable_wall();
+    let right_wall = PhysicsSurface {
+        kind: SurfaceKind::MonitorEdge,
+        ..climbable_wall()
+    };
     let mut world = TestWorld::default();
     world.insert(top);
     world.insert(left_wall);
     world.insert(right_wall);
 
-    for (start_x, expected_wall) in [(20.0, left_wall), (280.0, right_wall)] {
+    // Closer window and different-owner monitor walls must never win.
+    let owner = WorldEntityId::new();
+    let other_owner = WorldEntityId::new();
+    for surface in [top, left_wall, right_wall] {
+        world.owners.insert(surface.id, owner);
+    }
+    for (wall, offset) in [(left_wall, 0.5), (right_wall, -0.5)] {
+        let mut window = wall;
+        window.id = SurfaceId::new();
+        window.kind = SurfaceKind::WindowLeft;
+        window.start.x += offset;
+        window.end.x += offset;
+        world.insert(window);
+        world.owners.insert(window.id, other_owner);
+        let mut other_monitor = window;
+        other_monitor.id = SurfaceId::new();
+        other_monitor.kind = SurfaceKind::MonitorEdge;
+        world.insert(other_monitor);
+        world.owners.insert(other_monitor.id, other_owner);
+    }
+    for (start_x, expected_wall) in [(20.5, left_wall), (279.5, right_wall)] {
         let body = hanging_body(top, start_x);
         let body_id = body.id;
         let mut runtime = DesktopPhysicsRuntime::new(FixedStepConfig {

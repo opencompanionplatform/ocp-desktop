@@ -1,0 +1,18 @@
+[package]
+name = "ocp-proactive-engine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OCP Sprint 3 consent-first proactive suggestion engine."
+
+[dependencies]
+ocp-shared-types = { path = "../shared-types" }
+ocp-trigger-registry = { path = "../trigger-registry" }
+serde.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+ocp-event-bus = { path = "../event-bus" }
+ocp-watcher-api = { path = "../watcher-api" }
+serde_json.workspace = true

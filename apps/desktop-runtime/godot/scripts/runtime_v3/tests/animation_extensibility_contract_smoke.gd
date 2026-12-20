@@ -67,6 +67,7 @@ func _run() -> void:
 		and animation_controller_source.contains("presentation_priority") \
 		and animation_controller_source.contains("canonical Physics always remains authoritative")
 	var optional_catalog_ok := LocalBehaviorCatalogScript.owner_for("hang_left") == "physics-directional-optional" \
+		and LocalBehaviorCatalogScript.owner_for("hang_traverse") == "physics-directional-optional" \
 		and LocalBehaviorCatalogScript.owner_for("drag_hold") == "interaction-optional" \
 		and LocalBehaviorCatalogScript.owner_for("idle") == "ambient"
 

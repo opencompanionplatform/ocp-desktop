@@ -32,6 +32,12 @@ class FakeEventBus:
 			ordering_ok = false
 			return
 		var command := value as Dictionary
+		# The native UI channel is a latest-by-status snapshot since 172d9a5.
+		# Inspect the retained visibility command, not the outer envelope.
+		for entry in command.get("commands", []):
+			if entry is Dictionary and str(entry.get("status", "")) == "visibility-request":
+				command = entry
+				break
 		var expected_visible := not bool(payload.get("suppressed", false))
 		var actual_visible := bool(command.get("visibility_desired", command.get("visible", false)))
 		if actual_visible != expected_visible:
@@ -40,6 +46,16 @@ class FakeEventBus:
 
 func _initialize() -> void:
 	call_deferred("_run")
+
+
+func _ui_state(value: Variant, status: String) -> Dictionary:
+	if not value is Dictionary:
+		return {}
+	var snapshot := value as Dictionary
+	for command in snapshot.get("commands", []):
+		if command is Dictionary and str(command.get("status", "")) == status:
+			return command
+	return snapshot if str(snapshot.get("status", "")) == status else {}
 
 
 func _run() -> void:
@@ -69,13 +85,13 @@ func _run() -> void:
 	lifecycle.event_bus = event_bus
 	lifecycle._prehide_native_for_shell_launch("test")
 	var prehide_payload_value: Variant = JSON.parse_string(FileAccess.get_file_as_string(focus_command_path))
-	var prehide_payload: Dictionary = prehide_payload_value if prehide_payload_value is Dictionary else {}
+	var prehide_payload := _ui_state(prehide_payload_value, "visibility-request")
 	var shell_launch_prehide: bool = prehide_payload.get("status", "") == "visibility-request" \
 		and not bool(prehide_payload.get("visibility_desired", true))
 	lifecycle.pending_bubble_payload = {"text": "stale"}
 	lifecycle.set_chat_focus_active(true)
 	var hidden_payload_value: Variant = JSON.parse_string(FileAccess.get_file_as_string(focus_command_path))
-	var hidden_payload: Dictionary = hidden_payload_value if hidden_payload_value is Dictionary else {}
+	var hidden_payload := _ui_state(hidden_payload_value, "visibility-request")
 	lifecycle._on_bubble_requested({"text": "must-not-render"})
 	var chat_focus_hidden: bool = lifecycle.chat_focus_active \
 		and lifecycle.pending_bubble_payload.is_empty() \
@@ -95,20 +111,20 @@ func _run() -> void:
 		and int(move_payload.get("visibility_generation", 0)) == lifecycle.native_visibility_generation
 	lifecycle.set_chat_focus_active(false)
 	var restored_payload_value: Variant = JSON.parse_string(FileAccess.get_file_as_string(focus_command_path))
-	var restored_payload: Dictionary = restored_payload_value if restored_payload_value is Dictionary else {}
+	var restored_payload := _ui_state(restored_payload_value, "visibility-request")
 	var chat_focus_restored: bool = not lifecycle.chat_focus_active \
 		and bool(restored_payload.get("visibility_desired", false))
 	lifecycle.pending_bubble_payload = {"text": "stale-manager-bubble"}
 	lifecycle.set_shell_companion_suppressed(true)
 	var manager_hidden_payload_value: Variant = JSON.parse_string(FileAccess.get_file_as_string(focus_command_path))
-	var manager_hidden_payload: Dictionary = manager_hidden_payload_value if manager_hidden_payload_value is Dictionary else {}
+	var manager_hidden_payload := _ui_state(manager_hidden_payload_value, "visibility-request")
 	var manager_suppressed: bool = lifecycle.shell_companion_suppressed \
 		and lifecycle.pending_bubble_payload.is_empty() \
 		and manager_hidden_payload.get("status", "") == "visibility-request" \
 		and not bool(manager_hidden_payload.get("visibility_desired", true))
 	lifecycle.set_shell_companion_suppressed(false)
 	var manager_restored_payload_value: Variant = JSON.parse_string(FileAccess.get_file_as_string(focus_command_path))
-	var manager_restored_payload: Dictionary = manager_restored_payload_value if manager_restored_payload_value is Dictionary else {}
+	var manager_restored_payload := _ui_state(manager_restored_payload_value, "visibility-request")
 	var manager_native_restored: bool = not lifecycle.shell_companion_suppressed \
 		and bool(manager_restored_payload.get("visibility_desired", false))
 	DirAccess.remove_absolute(focus_command_path)
@@ -139,9 +155,10 @@ func _run() -> void:
 	picker._sync_companion_preview_visibility()
 	var restored_after_manager_close := companion.visible
 
-	var native_source := FileAccess.get_file_as_string(ProjectSettings.globalize_path(
-		"res://../../../spike/native-companion-window/src/main.rs"
-	))
+	var native_source_path := OS.get_environment("OCP_TEST_NATIVE_HOST_SOURCE").strip_edges()
+	if native_source_path.is_empty():
+		native_source_path = ProjectSettings.globalize_path("res://../../../spike/native-companion-window/src/main.rs")
+	var native_source := FileAccess.get_file_as_string(native_source_path)
 	var native_recovery_contract := native_source.contains("WM_SHOWWINDOW") \
 		and native_source.contains("LAST_VISIBILITY_GENERATION") \
 		and native_source.contains("RUNTIME_VISIBILITY_DESIRED") \

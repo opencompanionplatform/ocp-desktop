@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { isCharacterPreviewActive, isChatPresentationActive, isCompanionSuppressionActive, shouldSynchronizeChatPresentation } from "./chat-focus-policy";
+import { isCharacterPreviewActive, isChatPresentationActive, isCompanionSuppressionActive, isPetMiniChatActive, shouldSynchronizeChatPresentation } from "./chat-focus-policy";
 
 describe("Chat presentation ownership policy", () => {
   it("suppresses native presentation for the whole visible non-minimized Chat lifecycle", () => {
@@ -19,6 +19,14 @@ describe("Chat presentation ownership policy", () => {
     expect(isCharacterPreviewActive({ view: "characters", visible: true, focused: false, minimized: false })).toBe(false);
     expect(isCharacterPreviewActive({ view: "characters", visible: true, focused: true, minimized: true })).toBe(false);
     expect(isChatPresentationActive({ view: "chat", visible: true, focused: true, minimized: false }, false)).toBe(true);
+  });
+
+  it("keeps Pet Mini Chat on native presentation while pausing only locomotion", () => {
+    const visibleChat = { view: "chat", visible: true, focused: true, minimized: false } as const;
+    expect(isPetMiniChatActive(visibleChat, true)).toBe(true);
+    expect(isPetMiniChatActive(visibleChat, false)).toBe(false);
+    expect(isPetMiniChatActive({ ...visibleChat, minimized: true }, true)).toBe(false);
+    expect(isPetMiniChatActive(visibleChat, true, true)).toBe(false);
   });
 
   it("repairs Chat presentation ownership when a visibility command was missed", () => {

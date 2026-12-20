@@ -9,7 +9,11 @@ class FakeContext:
 		"theme_preset": "solid", "font_family": "Inter", "text_scale": 1.15,
 		"bubble_style": "Rounded", "language": "en", "show_bubbles": true,
 		"click_through_enabled": true, "start_with_windows": false,
-		"offline_presence_enabled": true, "llm_companion_mode_enabled": false, "update_channel": "stable", "automatic_update_checks": true, "reduce_motion": false,
+		"offline_presence_enabled": true, "llm_companion_mode_enabled": false,
+		"proactive_companion_enabled": false, "proactive_allowed_skill_ids": [], "proactive_quiet_hours_enabled": false,
+		"proactive_quiet_start_minute": 1320, "proactive_quiet_end_minute": 420, "proactive_cooldown_minutes": 30,
+		"proactive_suppress_when_do_not_disturb": true, "proactive_suppress_when_session_locked": true,
+		"update_channel": "stable", "automatic_update_checks": true, "reduce_motion": false,
 	}
 	var runtime_config: Dictionary = {
 		"click_through_enabled": true,
@@ -77,8 +81,13 @@ class FakeStartup:
 	extends Node
 	var enabled := false
 	var calls := 0
+	var last_error := ""
+	var reject_portable := false
 
 	func set_enabled(value: bool) -> bool:
+		if reject_portable:
+			last_error = "Start with Windows requires an installed OCP build, not a portable QA candidate"
+			return false
 		enabled = value
 		calls += 1
 		return true
@@ -147,7 +156,7 @@ class FakeCharacterService:
 			loops[animation_name] = animation_name not in ["wave", "climb_ready", "climb_top"]
 		return {"ok": true, "animations": animations, "loops": loops, "default_animation": "idle", "prepared_entry": {"ok": true}}
 
-	func build_preview_animation_payload(_package_info: Dictionary, animation_name: String, _prepared_entry: Dictionary = {}) -> Dictionary:
+	func build_preview_animation_payload(_package_info: Dictionary, animation_name: String, _prepared_entry: Dictionary = {}, _canceled: Callable = Callable()) -> Dictionary:
 		animation_requests.append(animation_name)
 		OS.delay_msec(5)
 		return {
@@ -185,9 +194,22 @@ class FakeCloudAuth:
 	extends Node
 	var signed_in_email := ""
 	var signed_out := false
+	var handoff_requested := ""
+	var issue_handoff_calls := 0
+	var issued_handoff_grant := ""
 	func sign_in_with_password(email: String, _password: String) -> Dictionary:
 		signed_in_email = email
 		return {"ok": true, "status": "loading"}
+	func redeem_handoff(grant: String) -> Dictionary:
+		handoff_requested = grant
+		return {"ok": true, "status": "loading"}
+	func issue_desktop_handoff() -> Dictionary:
+		issue_handoff_calls += 1
+		return {"ok": true, "status": "loading"}
+	func take_issued_desktop_handoff() -> String:
+		var grant := issued_handoff_grant
+		issued_handoff_grant = ""
+		return grant
 	func sign_out() -> void:
 		signed_out = true
 
@@ -245,6 +267,58 @@ class FakeCloudProgression:
 		return {"status": "synced", "progressionRevision": 4}
 
 
+class FakeNativeSkillBridge:
+	extends Node
+	var catalog_notifications: Array[Dictionary] = []
+	var uninstall_calls := 0
+	var notify_ok := true
+
+	func install_local_creator_skill_package(
+		_archive_path: String,
+		_packages_root: String,
+		_expected_sha256: String,
+		_publisher_id: String,
+		_key_id: String,
+		_public_key_hex: String
+	) -> Dictionary:
+		return {
+			"ok": true,
+			"package_id": "skill.local-contract",
+			"version": "1.0.0",
+			"package_type": "skill",
+			"already_installed": false,
+		}
+
+	func notify_skill_catalog_changed(package_id: String, version: String, action: String) -> bool:
+		catalog_notifications.append({"packageId": package_id, "version": version, "action": action})
+		return notify_ok
+
+	func uninstall_store_skill_package(_packages_root: String, package_id: String, version: String) -> Dictionary:
+		uninstall_calls += 1
+		return {"ok": true, "package_id": package_id, "version": version, "skill_id": "local-contract"}
+
+
+class FakeBridgeAdapter:
+	extends Node
+	var bridge := FakeNativeSkillBridge.new()
+
+
+class FakeEffectPackService:
+	extends Node
+	var body_aura_enabled := false
+	var set_calls := 0
+
+	func is_slot_enabled(slot_name: String) -> bool:
+		return body_aura_enabled if slot_name == "bodyAura" else true
+
+	func set_slot_enabled(slot_name: String, enabled: bool) -> bool:
+		if slot_name != "bodyAura":
+			return false
+		body_aura_enabled = enabled
+		set_calls += 1
+		return true
+
+
 class FakeServices:
 	extends Node
 	var settings_service := FakeSettings.new()
@@ -258,6 +332,8 @@ class FakeServices:
 	var startup_registration_service := FakeStartup.new()
 	var theme_service := FakeTheme.new()
 	var localization_service := FakeLocalization.new()
+	var bridge_adapter := FakeBridgeAdapter.new()
+	var effect_pack_service := FakeEffectPackService.new()
 
 
 func _wait_for_preview(adapter: Node, frame_limit: int = 120) -> bool:
@@ -293,8 +369,12 @@ func _run() -> void:
 	services.add_child(services.startup_registration_service)
 	services.add_child(services.theme_service)
 	services.add_child(services.localization_service)
+	services.add_child(services.bridge_adapter)
+	services.bridge_adapter.add_child(services.bridge_adapter.bridge)
+	services.add_child(services.effect_pack_service)
 	services.settings_service.target_context = context
 	adapter.configure(context, bus)
+	adapter._prepare_session()
 	adapter.bind_services(services)
 
 	adapter._handle_command({
@@ -323,6 +403,14 @@ func _run() -> void:
 			"startWithWindows": true,
 			"offlinePresenceEnabled": false,
 			"llmCompanionModeEnabled": true,
+			"proactiveCompanionEnabled": true,
+			"proactiveAllowedSkillIds": ["meeting-notes"],
+			"proactiveQuietHoursEnabled": true,
+			"proactiveQuietStartMinute": 1320,
+			"proactiveQuietEndMinute": 420,
+			"proactiveCooldownMinutes": 30,
+			"proactiveSuppressWhenDoNotDisturb": true,
+			"proactiveSuppressWhenSessionLocked": true,
 			"updateChannel": "preview",
 			"automaticUpdateChecks": false,
 			"reduceMotion": true,
@@ -338,12 +426,76 @@ func _run() -> void:
 		and bool(services.settings_service.saved.get("start_with_windows", false)) \
 		and not bool(services.settings_service.saved.get("offline_presence_enabled", true)) \
 		and bool(services.settings_service.saved.get("llm_companion_mode_enabled", false)) \
+		and bool(services.settings_service.saved.get("proactive_companion_enabled", false)) \
+		and services.settings_service.saved.get("proactive_allowed_skill_ids", []) == ["meeting-notes"] \
+		and bool(services.settings_service.saved.get("proactive_quiet_hours_enabled", false)) \
+		and int(services.settings_service.saved.get("proactive_quiet_start_minute", -1)) == 1320 \
+		and int(services.settings_service.saved.get("proactive_quiet_end_minute", -1)) == 420 \
+		and int(services.settings_service.saved.get("proactive_cooldown_minutes", -1)) == 30 \
+		and bool(services.settings_service.saved.get("proactive_suppress_when_do_not_disturb", false)) \
+		and bool(services.settings_service.saved.get("proactive_suppress_when_session_locked", false)) \
 		and services.settings_service.saved.get("update_channel", "") == "preview" \
 		and not bool(services.settings_service.saved.get("automatic_update_checks", true)) \
 		and bool(services.settings_service.saved.get("reduce_motion", false)) \
 		and services.startup_registration_service.enabled \
 		and services.theme_service.selected == "liquid" \
 		and services.localization_service.selected == "th"
+	# Simulate a portable-QA startup rejection: do not persist the toggle,
+	# and propagate a distinct code so Settings can explain the limitation.
+	var portable_settings: Dictionary = adapter._control_settings_snapshot()
+	portable_settings["startWithWindows"] = false
+	services.startup_registration_service.reject_portable = true
+	var portable_save_result: Dictionary = adapter._apply_control_settings({
+		"type": "control.settings.update", "settings": portable_settings,
+	})
+	var portable_save_guard_ok: bool = portable_save_result.get("status", "") == "failed" \
+		and portable_save_result.get("errorCode", "") == "startup-portable-not-supported" \
+		and bool(services.settings_service.saved.get("start_with_windows", false))
+	services.startup_registration_service.reject_portable = false
+	# Real Electron commands cross JSON.stringify -> Godot JSON.parse_string.
+	# Godot represents whole-number JSON tokens as TYPE_FLOAT. Test that wire
+	# representation succeeds without loosening rejection of fractional inputs.
+	var wire_settings_value: Variant = JSON.parse_string(JSON.stringify(adapter._control_settings_snapshot()))
+	var wire_settings: Dictionary = wire_settings_value if wire_settings_value is Dictionary else {}
+	var wire_settings_result: Dictionary = adapter._apply_control_settings({
+		"type": "control.settings.update", "settings": wire_settings,
+	})
+	var json_whole_numbers_ok: bool = typeof(wire_settings.get("proactiveCooldownMinutes")) == TYPE_FLOAT \
+		and str(wire_settings_result.get("status", "")) == "succeeded" \
+		and int(services.settings_service.saved.get("proactive_cooldown_minutes", -1)) == 30
+	var fractional_wire_settings: Dictionary = wire_settings.duplicate(true)
+	fractional_wire_settings["proactiveCooldownMinutes"] = 30.5
+	var fractional_wire_result: Dictionary = adapter._apply_control_settings({
+		"type": "control.settings.update", "settings": fractional_wire_settings,
+	})
+	var invalid_fractional_number_rejected: bool = str(fractional_wire_result.get("errorCode", "")) == "invalid-settings" \
+		and int(services.settings_service.saved.get("proactive_cooldown_minutes", -1)) == 30
+	var invalid_string_settings: Dictionary = wire_settings.duplicate(true)
+	invalid_string_settings["proactiveQuietStartMinute"] = "1320"
+	var invalid_string_result: Dictionary = adapter._apply_control_settings({
+		"type": "control.settings.update", "settings": invalid_string_settings,
+	})
+	var invalid_numeric_type_rejected: bool = str(invalid_string_result.get("errorCode", "")) == "invalid-settings"
+	# Aura compatibility must project and mutate the authoritative Effect Pack
+	# bodyAura slot. A stale legacy progression_aura_enabled value must never
+	# disagree with the checkbox or visible desktop companion.
+	context.settings["progression_aura_enabled"] = true
+	services.effect_pack_service.body_aura_enabled = false
+	var aura_alias_prefers_slot: bool = not bool(adapter._progression_effects_snapshot().get("auraEnabled", true))
+	var aura_alias_enable_result := adapter._apply_progression_effect_settings({
+		"type": "character.effects.update",
+		"levelUpEnabled": true,
+		"auraEnabled": true,
+	})
+	var aura_alias_enables_slot: bool = str(aura_alias_enable_result.get("status", "")) == "succeeded" 		and services.effect_pack_service.body_aura_enabled 		and bool(adapter._progression_effects_snapshot().get("auraEnabled", false))
+	var aura_alias_disable_result := adapter._apply_progression_effect_settings({
+		"type": "character.effects.update",
+		"levelUpEnabled": true,
+		"auraEnabled": false,
+	})
+	var aura_alias_disables_slot: bool = str(aura_alias_disable_result.get("status", "")) == "succeeded" 		and not services.effect_pack_service.body_aura_enabled 		and not bool(adapter._progression_effects_snapshot().get("auraEnabled", true)) 		and services.effect_pack_service.set_calls == 2
+	var aura_single_authority_ok := aura_alias_prefers_slot and aura_alias_enables_slot and aura_alias_disables_slot
+
 	var control_snapshot := adapter._control_settings_snapshot()
 	var resource_snapshot := adapter._resource_snapshot()
 	var projection_ok: bool = control_snapshot.get("fontFamily", "") == "Leelawadee UI" \
@@ -357,6 +509,16 @@ func _run() -> void:
 		and is_equal_approx(float(resource_snapshot.get("desktopShellMemoryMb", 0.0)), 326.0) \
 		and is_equal_approx(float(resource_snapshot.get("aiMemoryMb", 0.0)), 4820.0) \
 		and resource_snapshot.get("pressure", "") == "normal"
+	var prior_context_settings: Dictionary = context.settings.duplicate(true)
+	context.settings["theme_preset"] = "auto"
+	context.settings["language"] = "th-TH"
+	var legacy_appearance := adapter._appearance_snapshot()
+	var legacy_control_settings := adapter._control_settings_snapshot()
+	var legacy_shell_projection_ok: bool = legacy_appearance.get("theme", "") == "solid" \
+		and legacy_appearance.get("locale", "") == "th" \
+		and legacy_control_settings.get("themePreset", "") == "solid" \
+		and legacy_control_settings.get("language", "") == "th"
+	context.settings = prior_context_settings
 	var projected_characters: Array = adapter._build_character_snapshot()
 	var active_reuse_ok: bool = projected_characters.size() == 1 \
 		and str(services.package_service.last_verified_reuse.get("packageId", "")) == "character.scifi" \
@@ -543,6 +705,40 @@ func _run() -> void:
 		"grant": "short",
 	})
 	var malformed_handoff_rejected: bool = services.cloud_download_service.handoff_requested == "character.sabai@1.2.0"
+	adapter._handle_command({"type": "account.auth-handoff", "grant": "B".repeat(64)}, "auth-handoff-1")
+	var auth_handoff_requested_ok: bool = services.cloud_auth_service.handoff_requested == "B".repeat(64)
+	var auth_handoff_result_accepted: bool = adapter.command_results.any(func(entry: Dictionary) -> bool:
+		return entry.get("id", "") == "auth-handoff-1" and entry.get("status", "") == "accepted"
+	)
+	var auth_handoff_accepted := auth_handoff_requested_ok and auth_handoff_result_accepted
+	adapter._on_account_projection_changed({"status": "signed-in"})
+	var auth_handoff_completed: bool = adapter.command_results.any(func(entry: Dictionary) -> bool:
+		return entry.get("id", "") == "auth-handoff-1" and entry.get("status", "") == "succeeded"
+	)
+	adapter._handle_command({"type": "studio.auth-handoff-request"}, "studio-auth-handoff-1")
+	var studio_handoff_accepted: bool = services.cloud_auth_service.issue_handoff_calls == 1
+	studio_handoff_accepted = studio_handoff_accepted and adapter.command_results.any(func(entry: Dictionary) -> bool:
+		return entry.get("id", "") == "studio-auth-handoff-1" and entry.get("status", "") == "accepted"
+	)
+	services.cloud_auth_service.issued_handoff_grant = "C".repeat(64)
+	adapter._on_studio_auth_handoff_issued({"status": "succeeded"})
+	var studio_handoff_result_path := adapter.system_result_directory.path_join("studio-auth-handoff-1.json")
+	var studio_handoff_file_ok := FileAccess.file_exists(studio_handoff_result_path)
+	var studio_handoff_payload: Dictionary = {}
+	if studio_handoff_file_ok:
+		var studio_handoff_file := FileAccess.open(studio_handoff_result_path, FileAccess.READ)
+		if studio_handoff_file != null:
+			var parsed_studio_handoff: Variant = JSON.parse_string(studio_handoff_file.get_as_text())
+			studio_handoff_file.close()
+			if parsed_studio_handoff is Dictionary:
+				studio_handoff_payload = parsed_studio_handoff as Dictionary
+	var studio_handoff_completed: bool = studio_handoff_file_ok
+	studio_handoff_completed = studio_handoff_completed and str(studio_handoff_payload.get("grant", "")) == "C".repeat(64)
+	studio_handoff_completed = studio_handoff_completed and str(studio_handoff_payload.get("token", "")) == adapter.token
+	studio_handoff_completed = studio_handoff_completed and adapter.command_results.any(func(entry: Dictionary) -> bool:
+		return entry.get("id", "") == "studio-auth-handoff-1" and entry.get("status", "") == "succeeded" and not entry.has("grant")
+	)
+	DirAccess.remove_absolute(studio_handoff_result_path)
 	var activation_count_before_preview := bus.published.filter(func(entry: Dictionary) -> bool:
 		return entry.get("topic", &"") == &"character.activate_requested"
 	).size()
@@ -644,6 +840,8 @@ func _run() -> void:
 	var invalid_speed_rejected: bool = is_equal_approx(float(adapter.preview_state.get("speed", 0.0)), 1.5)
 	# Warm-up is allowed while Chat is still hidden. It must prepare the bounded
 	# core cache without claiming Chat presentation ownership.
+	var prior_prefetch_setting := OS.get_environment("OCP_PREVIEW_BACKGROUND_PREFETCH")
+	OS.set_environment("OCP_PREVIEW_BACKGROUND_PREFETCH", "1")
 	var warm_preview_requested: bool = adapter.warm_chat_preview()
 	for _index in range(120):
 		adapter._poll_preview_load()
@@ -664,9 +862,22 @@ func _run() -> void:
 	var get_active_calls_before_chat := services.package_service.get_active_calls
 	var get_active_candidate_calls_before_chat := services.package_service.get_active_candidate_calls
 	adapter._handle_command({"type": "shell.chat-visibility", "active": true})
+	var snapshot_open_failure_logged: bool = adapter.snapshot_write_failure_active
 	adapter.session_directory = ""
 	var chat_preview_settled: bool = await _wait_for_preview(adapter)
 	adapter._write_snapshot()
+	# G3: a failed state.json.tmp open must not be silent. Once the directory
+	# becomes valid, the next snapshot must succeed and clear the failure flag.
+	var snapshot_contract_dir := ProjectSettings.globalize_path("user://qa-shell-bridge-snapshot-writer")
+	DirAccess.make_dir_recursive_absolute(snapshot_contract_dir)
+	adapter.session_directory = snapshot_contract_dir
+	adapter._write_snapshot()
+	var snapshot_writer_recovered: bool = snapshot_open_failure_logged \
+		and not adapter.snapshot_write_failure_active \
+		and FileAccess.file_exists(snapshot_contract_dir.path_join("state.json"))
+	adapter.session_directory = ""
+	DirAccess.remove_absolute(snapshot_contract_dir.path_join("state.json"))
+	DirAccess.remove_absolute(snapshot_contract_dir)
 	var chat_preview_reentrant_safe: bool = chat_preview_settled \
 		and str(adapter.preview_state.get("selectedAnimation", "")) == "idle" \
 		and str(adapter.preview_state.get("status", "")) == "playing" \
@@ -680,6 +891,15 @@ func _run() -> void:
 	var chat_preview_avoids_reverify: bool = services.package_service.get_active_calls == get_active_calls_before_chat 		and services.package_service.get_active_candidate_calls == get_active_candidate_calls_before_chat
 	adapter._handle_command({"type": "shell.chat-visibility", "active": false})
 	var system_command_coalesce_ok: bool = adapter._is_redundant_system_command({"type": "shell.chat-visibility", "active": false}) 		and not adapter._is_redundant_system_command({"type": "shell.chat-visibility", "active": true}) 		and AdapterScript.MAX_COMMANDS_PER_POLL == 32
+	adapter._handle_command({"type": "shell.pet-mini-chat", "active": true})
+	var pet_mini_on := adapter.pet_mini_chat_active \
+		and bool(context.runtime_config.get("pet_mini_chat_active", false)) \
+		and not bool(context.runtime_config.get("chat_presentation_active", false))
+	var pet_mini_coalesced := adapter._is_redundant_system_command({"type": "shell.pet-mini-chat", "active": true})
+	adapter._handle_command({"type": "shell.pet-mini-chat", "active": false})
+	var pet_mini_ok := pet_mini_on and pet_mini_coalesced \
+		and not adapter.pet_mini_chat_active \
+		and not bool(context.runtime_config.get("pet_mini_chat_active", true))
 	adapter._handle_command({"type": "shell.companion-suppression", "active": true})
 	var companion_suppression_on := bool(context.runtime_config.get("shell_companion_suppressed", false))
 	adapter._handle_command({"type": "shell.companion-suppression", "active": false})
@@ -719,22 +939,70 @@ func _run() -> void:
 			local_effect_install_ok = true
 			break
 	DirAccess.remove_absolute(local_effect_path)
+	var local_skill_path := ProjectSettings.globalize_path("user://desktop-shell-local-skill-contract.ocp")
+	var local_skill_file := FileAccess.open(local_skill_path, FileAccess.WRITE)
+	if local_skill_file != null:
+		local_skill_file.store_string("local-skill-contract")
+		local_skill_file.close()
+	var native_skill_bridge: FakeNativeSkillBridge = services.bridge_adapter.bridge
+	var local_skill_result: Dictionary = adapter._install_local_skill({
+		"type": "local.install-skill",
+		"path": local_skill_path,
+		"sha256": "a".repeat(64),
+		"publisherId": "creator.contract",
+		"keyId": "ed25519:contract",
+		"publicKeyHex": "b".repeat(64),
+	})
+	var local_skill_refreshes_kernel: bool = str(local_skill_result.get("status", "")) == "succeeded" \
+		and native_skill_bridge.catalog_notifications.size() == 1 \
+		and str(native_skill_bridge.catalog_notifications[0].get("packageId", "")) == "skill.local-contract" \
+		and str(native_skill_bridge.catalog_notifications[0].get("version", "")) == "1.0.0" \
+		and str(native_skill_bridge.catalog_notifications[0].get("action", "")) == "installed"
+	native_skill_bridge.notify_ok = false
+	var rollback_result: Dictionary = adapter._install_local_skill({
+		"type": "local.install-skill",
+		"path": local_skill_path,
+		"sha256": "c".repeat(64),
+		"publisherId": "creator.contract",
+		"keyId": "ed25519:contract",
+		"publicKeyHex": "d".repeat(64),
+	})
+	var local_skill_refresh_failure_rolls_back: bool = str(rollback_result.get("errorCode", "")) == "skill-catalog-refresh-unavailable" \
+		and native_skill_bridge.uninstall_calls == 1
+	DirAccess.remove_absolute(local_skill_path)
 	# Shutdown must be terminal for preview work. A deferred warm-up may resume on
 	# the same frame that Runtime begins shutdown; it must not start a Thread
 	# after stop() has already joined the previous worker.
+	var terminal_dir := ProjectSettings.globalize_path("user://shutdown-snapshot-contract-%d" % Time.get_ticks_usec())
+	DirAccess.make_dir_recursive_absolute(terminal_dir)
+	adapter.session_directory = terminal_dir
 	adapter.stop()
-	var shutdown_preview_guard_ok: bool = adapter.stopping \
+	var terminal_path := terminal_dir.path_join("state.json")
+	var terminal_before := FileAccess.get_file_as_string(terminal_path)
+	var terminal_document: Variant = JSON.parse_string(terminal_before)
+	adapter._write_snapshot()
+	adapter._sync_chat_preview("idle")
+	adapter.stop()
+	var terminal_ok: bool = terminal_document is Dictionary and terminal_document.get("status") == "unavailable" and FileAccess.get_file_as_string(terminal_path) == terminal_before and adapter.preview_load_thread == null
+	print("[ShutdownTerminalSnapshot] immutable=%s" % terminal_ok)
+	adapter.session_directory = ""
+	DirAccess.remove_absolute(terminal_path)
+	DirAccess.remove_absolute(terminal_dir)
+	OS.set_environment("OCP_PREVIEW_BACKGROUND_PREFETCH", prior_prefetch_setting)
+	var shutdown_preview_guard_ok: bool = terminal_ok and adapter.stopping \
 		and not adapter.is_processing() \
 		and not adapter.warm_chat_preview()
 	adapter._start_preview_load_if_idle()
 	shutdown_preview_guard_ok = shutdown_preview_guard_ok and adapter.preview_load_thread == null
-	var ok: bool = settings_ok and full_settings_ok and projection_ok and active_reuse_ok and cloud_projection_ok and result_ok and invalid_control_rejected \
+	var ok: bool = settings_ok and full_settings_ok and portable_save_guard_ok and json_whole_numbers_ok and invalid_fractional_number_rejected and invalid_numeric_type_rejected and aura_single_authority_ok and projection_ok and legacy_shell_projection_ok and active_reuse_ok and cloud_projection_ok and result_ok and invalid_control_rejected \
 		and activation_ok and uninstall_ok and uninstall_preview_released and uninstall_pending_result and uninstall_result_ok and chat_ok and stream_snapshot_throttle_ok and feedback_and_read_ok and rate_limit_guard_ok and stale_edit_event_ignored \
 		and regenerate_ok and cancel_late_event_ok and new_session_and_revision_ok and cloud_commands_rejected and cloud_s6_commands_ok and async_install_failure_propagated \
-		and system_handoff_ok and malformed_handoff_rejected and preview_open_lazy and preview_background_ok and preview_cache_bounded and preview_ok and preview_isolated \
+		and system_handoff_ok and malformed_handoff_rejected and auth_handoff_accepted and auth_handoff_completed and studio_handoff_accepted and studio_handoff_completed and preview_open_lazy and preview_background_ok and preview_cache_bounded and preview_ok and preview_isolated \
 		and frame_bounded and thumbnail_page_ok and invalid_thumbnail_page_rejected \
-		and invalid_speed_rejected and warm_preview_ready and chat_preview_reentrant_safe and chat_preview_avoids_reverify and system_command_coalesce_ok and companion_suppression_ok and close_cleanup_ok and rejected_ok and local_effect_install_ok and shutdown_preview_guard_ok
-	print("[G16.25B] shell adapter legacy_settings=", settings_ok, " full_settings=", full_settings_ok, " projection=", projection_ok, " active_reuse=", active_reuse_ok, " result=", result_ok, " invalid_rejected=", invalid_control_rejected, " activation=", activation_ok, " uninstall=", uninstall_ok, " uninstall_preview_released=", uninstall_preview_released, " uninstall_pending=", uninstall_pending_result, " uninstall_result=", uninstall_result_ok, " chat=", chat_ok, " stream_throttle=", stream_snapshot_throttle_ok, " feedback_read=", feedback_and_read_ok, " rate_limit_guard=", rate_limit_guard_ok, " stale_edit_ignored=", stale_edit_event_ignored, " regenerate=", regenerate_ok, " cancel_late=", cancel_late_event_ok, " new_session_revision=", new_session_and_revision_ok, " cloud_rejected=", cloud_commands_rejected, " cloud_s6=", cloud_s6_commands_ok, " system_handoff=", system_handoff_ok, " preview_open_lazy=", preview_open_lazy, " preview_background=", preview_background_ok, " preview_atomic_hold=", preview_atomic_hold, " preview_select_play_pending=", preview_select_play_targets_pending, " preview_angry_settled=", preview_angry_settled, " preview_stale_discarded=", preview_stale_result_discarded, " preview_inflight_reattached=", preview_inflight_reattached, " preview_cache_bounded=", preview_cache_bounded, " preview=", preview_ok, " isolated=", preview_isolated, " frame_bounded=", frame_bounded, " thumbnail_page=", thumbnail_page_ok, " invalid_thumbnail_page_rejected=", invalid_thumbnail_page_rejected, " warm_preview_ready=", warm_preview_ready, " chat_preview_reentrant_safe=", chat_preview_reentrant_safe, " chat_preview_avoids_reverify=", chat_preview_avoids_reverify, " command_coalesce=", system_command_coalesce_ok, " companion_suppression=", companion_suppression_ok, " cleanup=", close_cleanup_ok, " rejection=", rejected_ok, " local_effect_install=", local_effect_install_ok, " shutdown_preview_guard=", shutdown_preview_guard_ok, " ok=", ok)
+		and invalid_speed_rejected and warm_preview_ready and chat_preview_reentrant_safe and chat_preview_avoids_reverify and system_command_coalesce_ok and pet_mini_ok and companion_suppression_ok and close_cleanup_ok and rejected_ok and local_effect_install_ok \
+		and local_skill_refreshes_kernel and local_skill_refresh_failure_rolls_back and shutdown_preview_guard_ok \
+		and snapshot_writer_recovered
+	print("[G16.25B] shell adapter legacy_settings=", settings_ok, " full_settings=", full_settings_ok, " json_numbers=", json_whole_numbers_ok, " fractional_rejected=", invalid_fractional_number_rejected, " invalid_numeric_type_rejected=", invalid_numeric_type_rejected, " aura_single_authority=", aura_single_authority_ok, " projection=", projection_ok, " legacy_shell_projection=", legacy_shell_projection_ok, " active_reuse=", active_reuse_ok, " result=", result_ok, " invalid_rejected=", invalid_control_rejected, " activation=", activation_ok, " uninstall=", uninstall_ok, " uninstall_preview_released=", uninstall_preview_released, " uninstall_pending=", uninstall_pending_result, " uninstall_result=", uninstall_result_ok, " chat=", chat_ok, " stream_throttle=", stream_snapshot_throttle_ok, " feedback_read=", feedback_and_read_ok, " rate_limit_guard=", rate_limit_guard_ok, " stale_edit_ignored=", stale_edit_event_ignored, " regenerate=", regenerate_ok, " cancel_late=", cancel_late_event_ok, " new_session_revision=", new_session_and_revision_ok, " cloud_rejected=", cloud_commands_rejected, " cloud_s6=", cloud_s6_commands_ok, " system_handoff=", system_handoff_ok, " auth_handoff=", auth_handoff_accepted and auth_handoff_completed, " studio_auth_handoff=", studio_handoff_accepted and studio_handoff_completed, " preview_open_lazy=", preview_open_lazy, " preview_background=", preview_background_ok, " preview_atomic_hold=", preview_atomic_hold, " preview_select_play_pending=", preview_select_play_targets_pending, " preview_angry_settled=", preview_angry_settled, " preview_stale_discarded=", preview_stale_result_discarded, " preview_inflight_reattached=", preview_inflight_reattached, " preview_cache_bounded=", preview_cache_bounded, " preview=", preview_ok, " isolated=", preview_isolated, " frame_bounded=", frame_bounded, " thumbnail_page=", thumbnail_page_ok, " invalid_thumbnail_page_rejected=", invalid_thumbnail_page_rejected, " warm_preview_ready=", warm_preview_ready, " chat_preview_reentrant_safe=", chat_preview_reentrant_safe, " chat_preview_avoids_reverify=", chat_preview_avoids_reverify, " command_coalesce=", system_command_coalesce_ok, " pet_mini=", pet_mini_ok, " companion_suppression=", companion_suppression_ok, " cleanup=", close_cleanup_ok, " rejection=", rejected_ok, " local_effect_install=", local_effect_install_ok, " local_skill_refresh=", local_skill_refreshes_kernel, " local_skill_rollback=", local_skill_refresh_failure_rolls_back, " shutdown_preview_guard=", shutdown_preview_guard_ok, " bridge_writer_recovery=", snapshot_writer_recovered, " ok=", ok)
 	holder.free()
 	await process_frame
 	quit(0 if ok else 1)

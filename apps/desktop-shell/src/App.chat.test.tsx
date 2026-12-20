@@ -29,6 +29,70 @@ const runtime: RuntimeSnapshot = {
 };
 
 describe("G16.26 Runtime-owned companion Chat view", () => {
+  it("reports Cloud/Proxy failure instead of microphone failure when Windows capture worked", () => {
+    const failed: RuntimeSnapshot = {
+      ...runtime,
+      voice: { ...runtime.voice!, inputState: "degraded", inputReason: "live-voice-connect-failed" },
+    };
+    const markup = renderToStaticMarkup(<Chat locale="th" runtime={failed} />);
+    expect(markup).toContain("เชื่อมต่อบริการเสียง Cloud ไม่สำเร็จ");
+    expect(markup).not.toContain("ไมโครโฟนมีปัญหา");
+  });
+
+  it("preserves a microphone-specific warning for an actual microphone error", () => {
+    const failed: RuntimeSnapshot = {
+      ...runtime,
+      voice: { ...runtime.voice!, inputState: "error", inputReason: "microphone-unavailable" },
+    };
+    const markup = renderToStaticMarkup(<Chat locale="en" runtime={failed} />);
+    expect(markup).toContain("Microphone needs attention");
+    expect(markup).not.toContain("Cloud voice connection failed");
+  });
+  it("hides unverified Live Voice transcript bubbles by default while preserving text chat", () => {
+    const live: RuntimeSnapshot = {
+      ...runtime,
+      chat: { ...runtime.chat, messages: [
+        ...runtime.chat.messages,
+        { id: "live-18884548-5-turn-42", role: "user", text: "LIVE_VOICE_INPUT_ONLY", status: "complete", feedback: "none", origin: "live-voice", transcriptStatus: "unverified" },
+        { id: "live-18884548-5-turn-42:assistant", role: "assistant", text: "LIVE_VOICE_OUTPUT_ONLY", status: "complete", feedback: "none", origin: "live-voice", transcriptStatus: "unverified" },
+      ] },
+      voice: { ...runtime.voice!, inputState: "listening", liveInputTranscript: "LIVE_CAPTION_INPUT", liveOutputTranscript: "LIVE_CAPTION_OUTPUT" },
+    };
+    const markup = renderToStaticMarkup(<Chat locale="th" runtime={live} />);
+    expect(markup).toContain("A complete Runtime-owned answer");
+    expect(markup).toContain("แสดงคำบรรยาย");
+    expect(markup).toContain("แสดงประวัติเสียง");
+    expect(markup).not.toContain("LIVE_VOICE_INPUT_ONLY");
+    expect(markup).not.toContain("LIVE_VOICE_OUTPUT_ONLY");
+    expect(markup).not.toContain("LIVE_CAPTION_INPUT");
+    expect(markup).not.toContain("LIVE_CAPTION_OUTPUT");
+  });
+
+  it("shows a localized quota warning without disabling Ollama text chat", () => {
+    const quota: RuntimeSnapshot = {
+      ...runtime,
+      chat: { ...runtime.chat, messages: [
+        ...runtime.chat.messages,
+        { id: "live-18884548-5-turn-42", role: "user", text: "hidden voice", status: "complete", feedback: "none", origin: "live-voice", transcriptStatus: "unverified" },
+      ] },
+      voice: { ...runtime.voice!, inputState: "degraded", inputReason: "live-voice-quota-exceeded" },
+    };
+    const markup = renderToStaticMarkup(<Chat locale="th" runtime={quota} />);
+    expect(markup).toContain("Gemini Live ใช้โควต้าครบแล้ว");
+    expect(markup).toContain("A complete Runtime-owned answer");
+    expect(markup).toContain("AI Chat: ollama");
+  });
+
+  it("renders Pet Mini Chat from the same Runtime session without the full Desktop chrome", () => {
+    const markup = renderToStaticMarkup(<Chat compact locale="en" runtime={runtime} />);
+    expect(markup).toContain("gpt-mini-chat");
+    expect(markup).toContain("A complete Runtime-owned answer");
+    expect(markup).toContain("Start voice input");
+    expect(markup).toContain("Open full chat");
+    expect(markup).not.toContain("gpt-shell");
+    expect(markup).not.toContain("gpt-companion-panel");
+  });
+
   it("renders one full-window ChatGPT composition with one left Companion panel", () => {
     const markup = renderToStaticMarkup(<Chat locale="en" runtime={runtime} />);
     expect(markup).toContain("gpt-shell");
@@ -141,7 +205,7 @@ describe("G16.26 Runtime-owned companion Chat view", () => {
       },
     };
     const markup = renderToStaticMarkup(<Chat locale="en" runtime={limited} />);
-    expect(markup).toContain("Voice is temporarily rate-limited. Retry in");
+    expect(markup).toContain("Voice is temporarily rate-limited. OCP will use the fallback chain and retry the cloud provider after cooldown (30s).");
     expect(markup).toContain("Retry in 30s");
     expect(markup).toContain("is-cooldown");
     expect(markup).toContain("is-rate-limited");

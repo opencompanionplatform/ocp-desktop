@@ -281,6 +281,7 @@ func restore() -> void:
 	if not is_instance_valid(window):
 		return
 
+	var was_hidden := bool(context.window.get("hidden_to_tray", false))
 	var native_enabled := bool(context.runtime_config.get("native_presentation_enabled", false))
 	if not native_enabled:
 		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
@@ -299,7 +300,10 @@ func restore() -> void:
 	window.grab_focus()
 	context.update_window({"hidden_to_tray": false})
 	state_machine.transition(&"ready", {}, true)
-	event_bus.publish(&"character.appear_requested", {})
+	# A focus/restore notification for an already visible companion is
+	# not another hide-to-show transition. Native placement still reconciles.
+	if was_hidden:
+		event_bus.publish(&"character.appear_requested", {})
 	event_bus.publish(&"window.restored", {})
 
 

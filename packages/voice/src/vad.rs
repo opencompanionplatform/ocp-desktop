@@ -21,8 +21,14 @@ pub struct VadConfig {
 impl Default for VadConfig {
     fn default() -> Self {
         Self {
-            start_threshold: 0.018,
-            continue_threshold: 0.010,
+            // Laptop microphone arrays, especially Windows-on-ARM endpoints, can
+            // expose clean near-field speech around RMS 0.012..0.020. The old
+            // 0.018 gate required three consecutive unusually-hot frames and
+            // could leave real speech permanently below the turn-open threshold.
+            // Keep transient rejection via the three-frame debounce while using
+            // a lower floor that still sits well above ordinary digital silence.
+            start_threshold: 0.010,
+            continue_threshold: 0.006,
             start_frames: 3,
             end_frames: 12,
         }
@@ -69,6 +75,7 @@ pub struct VoiceActivityDetector {
     state: VadState,
     voiced_run: u16,
     quiet_run: u16,
+    noise_floor: f32,
 }
 
 impl VoiceActivityDetector {
@@ -79,6 +86,7 @@ impl VoiceActivityDetector {
             state: VadState::Silence,
             voiced_run: 0,
             quiet_run: 0,
+            noise_floor: 0.0,
         }
     }
 
@@ -91,6 +99,18 @@ impl VoiceActivityDetector {
         self.state = VadState::Silence;
         self.voiced_run = 0;
         self.quiet_run = 0;
+    }
+
+    /// Set the calibrated microphone noise floor for adaptive energy gating.
+    /// The configured thresholds remain hard minimums; a noisy environment can
+    /// only raise them, never make VAD more permissive than the profile asks.
+    pub fn set_noise_floor(&mut self, noise_floor: f32) {
+        self.noise_floor = noise_floor.clamp(0.0, 1.0);
+    }
+
+    #[must_use]
+    pub fn noise_floor(&self) -> f32 {
+        self.noise_floor
     }
 
     /// Update thresholds/debounce without resetting the current speech state.
@@ -118,9 +138,16 @@ impl VoiceActivityDetector {
     fn process_energy(&mut self, rms: f32, peak: f32) -> VadDecision {
         let mut transition = None;
 
+        let adaptive_start = (self.noise_floor * 2.0)
+            .max(self.config.start_threshold)
+            .min(0.25);
+        let adaptive_continue = (self.noise_floor * 1.3)
+            .max(self.config.continue_threshold)
+            .min(adaptive_start);
+
         match self.state {
             VadState::Silence => {
-                if rms >= self.config.start_threshold {
+                if rms >= adaptive_start {
                     self.voiced_run = self.voiced_run.saturating_add(1);
                 } else {
                     self.voiced_run = 0;
@@ -133,8 +160,15 @@ impl VoiceActivityDetector {
                 }
             }
             VadState::Speech => {
-                if rms >= self.config.continue_threshold {
-                    self.quiet_run = 0;
+                if rms >= adaptive_continue {
+                    // Do not let a single keyboard/click/room transient erase the
+                    // entire release window. Laptop microphone arrays often have
+                    // isolated energy spikes after the user has already stopped
+                    // speaking; resetting quiet_run to zero can then keep a turn
+                    // open indefinitely. A leaky release counter preserves real
+                    // continuous speech while still allowing sustained quiet to
+                    // close the utterance deterministically.
+                    self.quiet_run = self.quiet_run.saturating_sub(2);
                 } else {
                     self.quiet_run = self.quiet_run.saturating_add(1);
                 }
@@ -181,7 +215,7 @@ pub fn pcm16_le_energy(pcm_le: &[u8]) -> (f32, f32) {
     let mut sum_squares = 0.0_f64;
     let mut peak = 0.0_f32;
     let mut count = 0usize;
-    for bytes in pcm_le.chunks_exact(2) {
+    for bytes in pcm_le.as_chunks::<2>().0 {
         let sample = i16::from_le_bytes([bytes[0], bytes[1]]);
         let normalized = f32::from(sample) / 32768.0;
         peak = peak.max(normalized.abs());
@@ -233,6 +267,19 @@ mod tests {
     }
 
     #[test]
+    fn default_profile_detects_low_gain_laptop_speech() {
+        let mut vad = VoiceActivityDetector::new(VadConfig::default());
+        // 500 / 32768 ~= 0.015 RMS: representative of the Qualcomm laptop
+        // microphone array measured during RC6 physical acceptance.
+        assert_eq!(vad.process_pcm16(&frame(500)).transition, None);
+        assert_eq!(vad.process_pcm16(&frame(500)).transition, None);
+        assert_eq!(
+            vad.process_pcm16(&frame(500)).transition,
+            Some(VadTransition::SpeechStarted)
+        );
+    }
+
+    #[test]
     fn short_transient_is_rejected() {
         let mut vad = VoiceActivityDetector::new(VadConfig::default());
         let _ = vad.process_pcm16(&frame(4000));
@@ -275,6 +322,36 @@ mod tests {
         let decision = vad.process_pcm16(&frame(0));
         assert_eq!(decision.transition, Some(VadTransition::SpeechEnded));
         assert_eq!(decision.state, VadState::Silence);
+    }
+
+    #[test]
+    fn isolated_transients_do_not_hold_a_finished_utterance_open_forever() {
+        let mut vad = VoiceActivityDetector::new(VadConfig {
+            start_threshold: 0.02,
+            continue_threshold: 0.01,
+            start_frames: 1,
+            end_frames: 6,
+        });
+        assert_eq!(
+            vad.process_pcm16(&frame(3000)).transition,
+            Some(VadTransition::SpeechStarted)
+        );
+
+        // Model the physical RC9 tail: mostly quiet frames with occasional
+        // keyboard/window/microphone-array transients. The old consecutive-only
+        // release counter reset to zero on every transient and could stay in
+        // Speech forever. The leaky counter must eventually close the turn.
+        let mut ended = false;
+        for index in 0..32 {
+            let amplitude = if index % 7 == 6 { 900 } else { 120 };
+            let decision = vad.process_pcm16(&frame(amplitude));
+            if decision.transition == Some(VadTransition::SpeechEnded) {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended);
+        assert_eq!(vad.state(), VadState::Silence);
     }
 
     #[test]
@@ -321,6 +398,45 @@ mod tests {
         assert_eq!(vad.state(), VadState::Speech);
         let decision = vad.process_pcm16(&frame(2000));
         assert_eq!(decision.state, VadState::Speech);
+    }
+
+    #[test]
+    fn calibrated_noise_floor_rejects_noisy_room_but_allows_near_field_speech() {
+        let mut vad = VoiceActivityDetector::new(VadConfig::default());
+        // About RMS 0.018: representative of the noisy-room floor measured on
+        // the RC8 Qualcomm microphone array. Calibration raises the effective
+        // start gate above this floor instead of treating room noise as speech.
+        vad.set_noise_floor(600.0 / 32768.0);
+        for _ in 0..20 {
+            let decision = vad.process_pcm16(&frame(650));
+            assert_eq!(decision.state, VadState::Silence);
+            assert_eq!(decision.transition, None);
+        }
+        for _ in 0..2 {
+            assert_eq!(vad.process_pcm16(&frame(2200)).transition, None);
+        }
+        assert_eq!(
+            vad.process_pcm16(&frame(2200)).transition,
+            Some(VadTransition::SpeechStarted)
+        );
+    }
+
+    #[test]
+    fn calibrated_noise_floor_allows_speech_to_end_back_at_room_floor() {
+        let mut vad = VoiceActivityDetector::new(VadConfig::default());
+        vad.set_noise_floor(600.0 / 32768.0);
+        for _ in 0..3 {
+            let _ = vad.process_pcm16(&frame(2200));
+        }
+        assert_eq!(vad.state(), VadState::Speech);
+        for _ in 0..11 {
+            let decision = vad.process_pcm16(&frame(600));
+            assert_eq!(decision.state, VadState::Speech);
+            assert_eq!(decision.transition, None);
+        }
+        let decision = vad.process_pcm16(&frame(600));
+        assert_eq!(decision.transition, Some(VadTransition::SpeechEnded));
+        assert_eq!(decision.state, VadState::Silence);
     }
 
     #[test]

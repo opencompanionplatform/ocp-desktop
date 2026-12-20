@@ -81,6 +81,7 @@ const stepLabels: Record<ControlLanguage, readonly string[]> = {
   en: ["Language", "Companion", "AI", "Voice", "Ready"],
   th: ["ภาษา", "คู่หู", "AI", "เสียง", "พร้อมใช้"],
 };
+const VOICE_MODEL_ID = "qwen3.5:2b";
 
 type PendingProbe = Readonly<{ id: string; kind: "ai" | "voice" }>;
 
@@ -97,18 +98,21 @@ export function FirstRunWizard({ runtime, initialLanguage, initialStep = 0, stor
   const [pendingFinish, setPendingFinish] = useState<{ ids: string[]; reason: OnboardingCompletionReason } | null>(null);
   const [pendingProbe, setPendingProbe] = useState<PendingProbe | null>(null);
   const [pendingDiscoveryId, setPendingDiscoveryId] = useState<string | null>(null);
+  const [pendingVoiceModelInstallId, setPendingVoiceModelInstallId] = useState<string | null>(null);
   const [pendingStarterInstallId, setPendingStarterInstallId] = useState<string | null>(null);
   const [discoveredModels, setDiscoveredModels] = useState<readonly string[]>([]);
+  const [voiceModelReady, setVoiceModelReady] = useState<boolean | null>(null);
   const [startWithWindows, setStartWithWindows] = useState(runtime.controlCenter?.settings.startWithWindows ?? false);
   const copy = copies[language];
   const ai = runtime.controlCenter?.ai ?? null;
+  const cloudVoiceSelected = Boolean(draftAI?.ttsEnabled && (draftAI.ttsProviderId === "gemini" || draftAI.ttsProviderId === "auto"));
   const signedIn = runtime.account?.signedIn === true;
   const sabaiInstalled = starterCharacterInstalled(runtime);
   const sabaiThumbnail = starterCharacterThumbnailSource(runtime);
   const sabaiDownloading = runtime.cloud?.download.packageId === STARTER_CHARACTER_ID && ["authorizing", "downloading"].includes(runtime.cloud.download.status);
   const sabaiInstalling = pendingStarterInstallId !== null || sabaiDownloading;
-  const interactionBusy = busy || pendingProbe !== null || sabaiInstalling;
-  const aiInteractionBusy = pendingProbe !== null || pendingDiscoveryId !== null;
+  const interactionBusy = busy || pendingProbe !== null || sabaiInstalling || pendingVoiceModelInstallId !== null;
+  const aiInteractionBusy = pendingProbe !== null || pendingDiscoveryId !== null || pendingVoiceModelInstallId !== null;
   const feedback = status || credentialStatus;
 
   useEffect(() => {
@@ -239,14 +243,17 @@ export function FirstRunWizard({ runtime, initialLanguage, initialStep = 0, stor
     if (resolution.status === "pending") return;
     setPendingDiscoveryId(null);
     if (resolution.status === "failed") {
+      setVoiceModelReady(false);
       if (step === 2) setStatus(language === "th" ? `ค้นหาโมเดลไม่สำเร็จ (${resolution.errorCode})` : `Model discovery failed (${resolution.errorCode}).`);
       return;
     }
     setDiscoveredModels(resolution.models);
+    setVoiceModelReady(resolution.models.includes(VOICE_MODEL_ID));
     if (resolution.models.length > 0) {
       setDraftAI((current) => {
         if (!current || current.providerId !== "ollama" || resolution.models.includes(current.model)) return current;
-        return { ...current, model: resolution.models[0] };
+        const preferred = resolution.models.includes(VOICE_MODEL_ID) ? VOICE_MODEL_ID : resolution.models[0];
+        return { ...current, model: preferred };
       });
       if (step === 2) setStatus(language === "th" ? `พบโมเดล Ollama ${resolution.models.length} รายการ` : `Found ${resolution.models.length} installed Ollama model${resolution.models.length === 1 ? "" : "s"}.`);
       return;
@@ -263,6 +270,32 @@ export function FirstRunWizard({ runtime, initialLanguage, initialStep = 0, stor
     return () => window.clearTimeout(timeout);
   }, [language, pendingDiscoveryId, step]);
 
+  useEffect(() => {
+    if (!pendingVoiceModelInstallId) return;
+    const result = runtime.commandResults.find((candidate) => candidate.id === pendingVoiceModelInstallId && candidate.type === "control.ai.install-voice-model");
+    if (!result || result.status === "accepted") return;
+    setPendingVoiceModelInstallId(null);
+    if (result.status === "failed") {
+      setVoiceModelReady(false);
+      const code = result.errorCode || "runtime-error";
+      const detail = code === "ollama-cli-not-found"
+        ? (language === "th" ? "ยังไม่พบ Ollama ในเครื่อง ติดตั้ง Ollama for Windows ก่อน แล้วเปิด OCP ใหม่" : "Ollama is not installed. Install Ollama for Windows first, then restart OCP.")
+        : code === "voice-model-pull-failed" || code === "voice-model-install-timeout"
+          ? (language === "th" ? "ดาวน์โหลด Voice model ไม่สำเร็จ ตรวจ Registry, Internet หรือ corporate proxy แล้วลองใหม่" : "Voice model download failed. Check registry access, Internet or the corporate proxy, then retry.")
+          : code === "voice-model-warmup-failed"
+            ? (language === "th" ? "ติดตั้งโมเดลแล้วแต่ warm-up ไม่สำเร็จ ลอง restart Ollama แล้วตรวจหน่วยความจำ" : "The model installed but warm-up failed. Restart Ollama and check available memory.")
+            : (language === "th" ? `ติดตั้ง ${VOICE_MODEL_ID} ไม่สำเร็จ (${code})` : `Could not install ${VOICE_MODEL_ID} (${code}).`);
+      setStatus(detail);
+      return;
+    }
+    setVoiceModelReady(true);
+    setDiscoveredModels((current) => current.includes(VOICE_MODEL_ID) ? current : [VOICE_MODEL_ID, ...current]);
+    setDraftAI((current) => current?.providerId === "ollama" ? { ...current, model: VOICE_MODEL_ID } : current);
+    setStatus(language === "th"
+      ? `ติดตั้งและ warm-up ${VOICE_MODEL_ID} สำเร็จ Hover Voice พร้อมใช้งาน`
+      : `${VOICE_MODEL_ID} installed and warmed. Hover Voice is ready.`);
+  }, [language, pendingVoiceModelInstallId, runtime.commandResults]);
+
   const providerDetail = useMemo(() => {
     if (!draftAI) return "";
     if (draftAI.providerId === "offline") return language === "th" ? "ไม่ส่งข้อความออกจากเครื่อง" : "No provider connection required";
@@ -274,10 +307,22 @@ export function FirstRunWizard({ runtime, initialLanguage, initialStep = 0, stor
     if (settings.providerId !== "ollama" || pendingDiscoveryId || pendingProbe) return;
     setCredentialStatus("");
     setDiscoveredModels([]);
+    setVoiceModelReady(null);
     setStatus(copies[language].detectingModels);
     void window.ocpShell.sendRuntimeCommand({ type: "control.ai.discover", settings })
       .then((id) => setPendingDiscoveryId(id))
       .catch(() => setStatus(language === "th" ? "เริ่มค้นหาโมเดล Ollama ไม่ได้" : "Could not start Ollama model discovery."));
+  };
+
+  const installVoiceModel = (): void => {
+    if (!draftAI || draftAI.providerId !== "ollama" || pendingVoiceModelInstallId || pendingDiscoveryId || pendingProbe) return;
+    setCredentialStatus("");
+    setStatus(language === "th"
+      ? `กำลังติดตั้งและ warm-up ${VOICE_MODEL_ID}… อาจใช้เวลาหลายนาที`
+      : `Installing and warming ${VOICE_MODEL_ID}… this may take several minutes.`);
+    void window.ocpShell.sendRuntimeCommand({ type: "control.ai.install-voice-model", settings: { ...draftAI, model: VOICE_MODEL_ID } })
+      .then((id) => setPendingVoiceModelInstallId(id))
+      .catch(() => setStatus(language === "th" ? "เริ่มติดตั้ง Voice model ไม่ได้" : "Could not start Voice model installation."));
   };
 
   const patchProvider = (providerId: AIControlSettings["providerId"]): void => {
@@ -294,7 +339,7 @@ export function FirstRunWizard({ runtime, initialLanguage, initialStep = 0, stor
         ...draftAI,
         providerId,
         baseUrl: draftAI.providerId === "ollama" && draftAI.baseUrl ? draftAI.baseUrl : "http://127.0.0.1:11434",
-        model: draftAI.providerId === "ollama" && draftAI.model ? draftAI.model : "qwen3.5:latest",
+        model: draftAI.providerId === "ollama" && draftAI.model ? draftAI.model : VOICE_MODEL_ID,
       } as AIControlSettings;
       setDraftAI(next);
       discoverOllamaModels(next);
@@ -350,7 +395,7 @@ export function FirstRunWizard({ runtime, initialLanguage, initialStep = 0, stor
   };
 
   const testVoice = (): void => {
-    if (!draftAI?.ttsEnabled || pendingProbe) return;
+    if (!draftAI?.ttsEnabled || pendingProbe || (cloudVoiceSelected && !ai?.credentials.geminiPresent)) return;
     setCredentialStatus("");
     setStatus(language === "th" ? "กำลังทดสอบเสียง…" : "Testing voice…");
     void window.ocpShell.sendRuntimeCommand({ type: "control.voice.test", settings: draftAI })
@@ -385,7 +430,7 @@ export function FirstRunWizard({ runtime, initialLanguage, initialStep = 0, stor
     setCredentialStatus("");
     if (mode === "off") setDraftAI({ ...draftAI, ttsEnabled: false, chatVoiceMode: "off" });
     else if (mode === "system") setDraftAI({ ...draftAI, ttsEnabled: true, chatVoiceMode: "on-demand", ttsProviderId: "system" });
-    else setDraftAI({ ...draftAI, ttsEnabled: true, chatVoiceMode: "on-demand", ttsProviderId: "auto" });
+    else setDraftAI({ ...draftAI, ttsEnabled: true, chatVoiceMode: "on-demand", ttsProviderId: "gemini" });
     setStatus("");
   };
 
@@ -432,6 +477,8 @@ export function FirstRunWizard({ runtime, initialLanguage, initialStep = 0, stor
               <label>{copy.model}<input disabled={aiInteractionBusy} maxLength={160} onChange={(event) => { setDraftAI({ ...draftAI, model: event.target.value }); setStatus(""); }} value={draftAI.model} /></label>
               {draftAI.providerId === "ollama" && <>
                 <button className="button first-run-detect" disabled={aiInteractionBusy || !draftAI.baseUrl.trim()} onClick={() => discoverOllamaModels(draftAI)} type="button">{pendingDiscoveryId ? copy.detectingModels : copy.detectModels}</button>
+                {voiceModelReady === false && <div className="first-run-model-required"><div><strong>{language === "th" ? "Hover Voice ต้องใช้ Voice model" : "Hover Voice requires a Voice model"}</strong><span>{VOICE_MODEL_ID} · {language === "th" ? "ยังไม่ได้ติดตั้งใน Ollama" : "not installed in Ollama"}</span></div><button className="button primary" disabled={aiInteractionBusy} onClick={installVoiceModel} type="button"><Download size={16} />{pendingVoiceModelInstallId ? (language === "th" ? "กำลังติดตั้ง…" : "Installing…") : (language === "th" ? "ติดตั้ง Voice model" : "Install Voice model")}</button></div>}
+                {voiceModelReady === true && <div className="first-run-model-ready"><Check size={15} /><span>{VOICE_MODEL_ID} · {language === "th" ? "พร้อมสำหรับ Hover Voice" : "ready for Hover Voice"}</span></div>}
                 {discoveredModels.length > 0 && <div className="first-run-model-suggestions"><span>{copy.detectedModels}</span><div>{discoveredModels.map((model) => <button aria-pressed={draftAI.model === model} className={draftAI.model === model ? "selected" : ""} disabled={aiInteractionBusy} key={model} onClick={() => { setDraftAI({ ...draftAI, model }); setStatus(""); }} type="button">{model}</button>)}</div></div>}
               </>}
               {draftAI.providerId === "openai-compatible" && <div className="first-run-credential"><label>{copy.apiKey}<input autoComplete="off" disabled={aiInteractionBusy} maxLength={4096} onChange={(event) => setCloudKey(event.target.value)} type="password" value={cloudKey} /></label><button className="button" disabled={!cloudKey.trim() || !ai?.credentials.brokerAvailable || aiInteractionBusy} onClick={() => saveCredential("openai-compatible", cloudKey, () => setCloudKey(""))} type="button">{copy.saveKey}</button></div>}
@@ -440,9 +487,9 @@ export function FirstRunWizard({ runtime, initialLanguage, initialStep = 0, stor
           </> : <p>{language === "th" ? "Runtime AI ยังไม่พร้อม คุณสามารถข้ามและตั้งค่าภายหลังได้" : "Runtime AI is not ready yet. You can continue and configure it later."}</p>}
         </div>}
 
-        {step === 3 && <div className="first-run-step"><div className="first-run-step-icon"><Mic2 size={28} /></div><span className="first-run-kicker">VOICE</span><h1>{copy.voiceTitle}</h1><p>{copy.voiceDetail}</p>{draftAI && <><div className="first-run-choice-grid three"><button aria-pressed={!draftAI.ttsEnabled} className={!draftAI.ttsEnabled ? "selected" : ""} disabled={pendingProbe !== null} onClick={() => chooseVoice("off")} type="button"><WifiOff size={20} /><strong>{copy.voiceOff}</strong></button><button aria-pressed={draftAI.ttsEnabled && draftAI.ttsProviderId === "system"} className={draftAI.ttsEnabled && draftAI.ttsProviderId === "system" ? "selected" : ""} disabled={pendingProbe !== null} onClick={() => chooseVoice("system")} type="button"><MonitorSpeaker size={20} /><strong>{copy.systemVoice}</strong></button><button aria-pressed={draftAI.ttsEnabled && draftAI.ttsProviderId === "auto"} className={draftAI.ttsEnabled && draftAI.ttsProviderId === "auto" ? "selected" : ""} disabled={pendingProbe !== null} onClick={() => chooseVoice("cloud")} type="button"><Cloud size={20} /><strong>{copy.cloudVoice}</strong></button></div>{draftAI.ttsEnabled && draftAI.ttsProviderId === "auto" && <><div className="first-run-credential"><label>Gemini API key<input autoComplete="off" disabled={pendingProbe !== null} maxLength={4096} onChange={(event) => setGeminiKey(event.target.value)} type="password" value={geminiKey} /></label><button className="button" disabled={!geminiKey.trim() || !ai?.credentials.brokerAvailable || pendingProbe !== null} onClick={() => saveCredential("gemini-cloud", geminiKey, () => setGeminiKey(""))} type="button">{copy.saveKey}</button></div><div className="first-run-cloud-key-help">{ai?.credentials.geminiPresent && <span><Check size={15} /> {copy.geminiKeyStored}</span>}<button className="button first-run-link" disabled={pendingProbe !== null} onClick={() => void window.ocpShell.openGeminiApiKeys().catch(() => setStatus(language === "th" ? "ยังเปิด Google AI Studio ไม่ได้" : "Could not open Google AI Studio."))} type="button"><Cloud size={15} /> {copy.manageGeminiKey}</button></div></>}<button className="button first-run-test" disabled={!draftAI.ttsEnabled || pendingProbe !== null} onClick={testVoice} type="button">{pendingProbe?.kind === "voice" ? (language === "th" ? "กำลังทดสอบ…" : "Testing…") : copy.testVoice}</button></>}</div>}
+        {step === 3 && <div className="first-run-step"><div className="first-run-step-icon"><Mic2 size={28} /></div><span className="first-run-kicker">VOICE</span><h1>{copy.voiceTitle}</h1><p>{copy.voiceDetail}</p>{draftAI && <><div className="first-run-choice-grid three"><button aria-pressed={!draftAI.ttsEnabled} className={!draftAI.ttsEnabled ? "selected" : ""} disabled={pendingProbe !== null} onClick={() => chooseVoice("off")} type="button"><WifiOff size={20} /><strong>{copy.voiceOff}</strong></button><button aria-pressed={draftAI.ttsEnabled && draftAI.ttsProviderId === "system"} className={draftAI.ttsEnabled && draftAI.ttsProviderId === "system" ? "selected" : ""} disabled={pendingProbe !== null} onClick={() => chooseVoice("system")} type="button"><MonitorSpeaker size={20} /><strong>{copy.systemVoice}</strong></button><button aria-pressed={cloudVoiceSelected} className={cloudVoiceSelected ? "selected" : ""} disabled={pendingProbe !== null} onClick={() => chooseVoice("cloud")} type="button"><Cloud size={20} /><strong>{copy.cloudVoice}</strong>{cloudVoiceSelected && <span><Check size={13} /> {language === "th" ? "เลือกแล้ว" : "Selected"}</span>}</button></div>{cloudVoiceSelected && <><p className="first-run-selection-detail" role="status">Gemini · {draftAI.ttsModel} · {ai?.credentials.geminiPresent ? copy.geminiKeyStored : language === "th" ? "ยังไม่ได้ตั้งค่า API key (ตั้งค่าภายหลังได้)" : "API key not configured (can be set up later)"}</p><div className="first-run-credential"><label>Gemini API key<input autoComplete="off" disabled={pendingProbe !== null} maxLength={4096} onChange={(event) => setGeminiKey(event.target.value)} type="password" value={geminiKey} /></label><button className="button" disabled={!geminiKey.trim() || !ai?.credentials.brokerAvailable || pendingProbe !== null} onClick={() => saveCredential("gemini-cloud", geminiKey, () => setGeminiKey(""))} type="button">{copy.saveKey}</button></div><div className="first-run-cloud-key-help">{ai?.credentials.geminiPresent && <span><Check size={15} /> {copy.geminiKeyStored}</span>}<button className="button first-run-link" disabled={pendingProbe !== null} onClick={() => void window.ocpShell.openGeminiApiKeys().catch(() => setStatus(language === "th" ? "ยังเปิด Google AI Studio ไม่ได้" : "Could not open Google AI Studio."))} type="button"><Cloud size={15} /> {copy.manageGeminiKey}</button></div></>}<button className="button first-run-test" disabled={!draftAI.ttsEnabled || pendingProbe !== null || (cloudVoiceSelected && !ai?.credentials.geminiPresent)} onClick={testVoice} type="button">{pendingProbe?.kind === "voice" ? (language === "th" ? "กำลังทดสอบ…" : "Testing…") : copy.testVoice}</button></>}</div>}
 
-        {step === 4 && <div className="first-run-step"><div className="first-run-step-icon success"><Check size={28} /></div><span className="first-run-kicker">READY</span><h1>{copy.readyTitle}</h1><p>{copy.readyDetail}</p><div className="first-run-summary"><div><Languages size={18} /><span>{copy.language}</span><strong>{language === "th" ? "ไทย" : "English"}</strong></div><div><Sparkles size={18} /><span>{language === "th" ? "คู่หู" : "Companion"}</span><strong>{sabaiInstalled ? "Sabai Sompoo" : sabaiDownloading ? copy.installing : copy.chooseLater}</strong></div><div><Bot size={18} /><span>AI</span><strong>{draftAI?.providerId === "ollama" ? copy.ollama : draftAI?.providerId === "openai-compatible" ? copy.cloud : copy.offline}</strong></div><div><Volume2 size={18} /><span>Voice</span><strong>{!draftAI?.ttsEnabled ? copy.voiceOff : draftAI.ttsProviderId === "system" ? copy.systemVoice : copy.cloudVoice}</strong></div></div><label className="first-run-startup"><input checked={startWithWindows} disabled={interactionBusy} onChange={(event) => setStartWithWindows(event.target.checked)} type="checkbox" />{copy.startup}</label></div>}
+        {step === 4 && <div className="first-run-step"><div className="first-run-step-icon success"><Check size={28} /></div><span className="first-run-kicker">READY</span><h1>{copy.readyTitle}</h1><p>{copy.readyDetail}</p><div className="first-run-summary"><div><Languages size={18} /><span>{copy.language}</span><strong>{language === "th" ? "ไทย" : "English"}</strong></div><div><Sparkles size={18} /><span>{language === "th" ? "คู่หู" : "Companion"}</span><strong>{sabaiInstalled ? "Sabai Sompoo" : sabaiDownloading ? copy.installing : copy.chooseLater}</strong></div><div><Bot size={18} /><span>AI</span><strong>{draftAI?.providerId === "ollama" ? copy.ollama : draftAI?.providerId === "openai-compatible" ? copy.cloud : copy.offline}</strong></div><div><Volume2 size={18} /><span>Voice</span><strong>{!draftAI?.ttsEnabled ? copy.voiceOff : draftAI.ttsProviderId === "system" ? copy.systemVoice : copy.cloudVoice}{cloudVoiceSelected && !ai?.credentials.geminiPresent ? (language === "th" ? " · ตั้งค่าภายหลัง" : " · Setup pending") : ""}</strong></div></div><label className="first-run-startup"><input checked={startWithWindows} disabled={interactionBusy} onChange={(event) => setStartWithWindows(event.target.checked)} type="checkbox" />{copy.startup}</label></div>}
 
         {feedback && <div aria-live="polite" className="first-run-status" role="status">{feedback}</div>}
         <footer className="first-run-footer"><button className="button" disabled={step === 0 || interactionBusy} onClick={() => moveStep(step - 1)} type="button"><ChevronLeft size={16} /> {copy.back}</button><span>{step + 1} / 5</span>{step < 4 ? <button className="button primary" disabled={interactionBusy} onClick={() => moveStep(step + 1)} type="button">{copy.next} <ChevronRight size={16} /></button> : <button className="button primary" disabled={interactionBusy} onClick={() => void finish("completed")} type="button"><Check size={16} /> {copy.finish}</button>}</footer>

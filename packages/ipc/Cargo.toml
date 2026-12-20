@@ -5,6 +5,22 @@ edition.workspace = true
 license.workspace = true
 description = "OCP IPC bridge tier (ADR-0005 tier 2): length-prefixed JSON envelope frames, SEC-040 token handshake, SEC-041 boundary validation"
 
+[features]
+# Agent peer OS SID probe is opt-in; normal IPC/installed local.63 keeps
+# its original startup, dependency graph and idle memory path unchanged.
+agent-peer-windows = ["dep:sysinfo"]
+# Sprint 1.1L: dedicated cancellable Windows Agent pipe; disabled by default.
+agent-peer-async = ["agent-peer-windows", "interprocess/tokio", "dep:tokio", "dep:zeroize"]
+# Opt-in bounded task frames only after real Cloud verification.
+agent-task-preview = ["agent-peer-async"]
+# S7 read-only delegation wire on verified Agent preview pipe only.
+agent-delegation-experimental = ["agent-task-preview"]
+# ADR-0067 exact Scheduler wire only; no listener/session activation.
+agent-scheduler-experimental = ["agent-task-preview", "dep:chrono"]
+# Sprint 2: separate single-use Kernel -> pinned Electron MAIN native dialog.
+# Never compiled in default/installed Kernel.
+agent-native-approval = ["agent-peer-async", "dep:getrandom", "dep:chrono"]
+
 [dependencies]
 ocp-shared-types = { path = "../shared-types" }
 serde.workspace = true
@@ -15,3 +31,13 @@ interprocess = "2"
 
 [target.'cfg(windows)'.dependencies]
 widestring = "1"
+# Agent-only OS peer SID verification uses sysinfo's safe Windows token reader.
+# This is lazy on accepting an Agent peer; normal IPC connections are unchanged.
+sysinfo = { version = "0.39.6", default-features = false, features = ["system"], optional = true }
+tokio = { version = "1.53", default-features = false, features = ["rt", "time", "net", "io-util"], optional = true }
+zeroize = { version = "1.9", optional = true }
+getrandom = { version = "0.2", optional = true }
+chrono = { version = "0.4", features = ["serde"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.53", features = ["rt", "time", "macros", "io-util"] }

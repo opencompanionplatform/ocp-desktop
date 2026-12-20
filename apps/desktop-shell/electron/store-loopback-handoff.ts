@@ -7,6 +7,9 @@ const LOOPBACK_HOST = "127.0.0.1";
 const HANDOFF_PATH = "/v1/install-handoff";
 const AUTH_HANDOFF_PATH = "/v1/auth-handoff";
 const RUNTIME_STATE_PATH = "/v1/runtime-state";
+const SKILL_UNINSTALL_PATH = "/v1/uninstall-skill";
+const SKILL_PACKAGE_ID_PATTERN = /^skill\.[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const AUTH_GRANT_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
 const MAX_BODY_BYTES = 2_048;
 
@@ -16,11 +19,14 @@ export type StoreLoopbackServer = Readonly<{
 }>;
 
 export type DesktopAuthHandoff = Readonly<{ grant: string }>;
+export type StoreSkillUninstall = Readonly<{ packageId: string; version: string }>;
 
 export type StoreRuntimeState = Readonly<{
   runtimeAvailable: boolean;
+  account: Readonly<{ signedIn: boolean }>;
   characters: readonly Readonly<{ packageId: string; version: string; active: boolean }>[];
   effectPacks: readonly Readonly<{ packageId: string; version: string }>[];
+  skills: readonly Readonly<{ packageId: string; version: string }>[];
   download: Readonly<{ status: string; packageId: string; version: string }> | null;
 }>;
 
@@ -31,6 +37,7 @@ export type StoreLoopbackServerOptions = Readonly<{
   runtimeState?: () => StoreRuntimeState;
   onHandoff: (handoff: InstallHandoff) => void;
   onAuthHandoff?: (handoff: DesktopAuthHandoff) => void;
+  onSkillUninstall?: (request: StoreSkillUninstall) => void;
 }>;
 
 function setCors(response: ServerResponse, origin: string): void {
@@ -58,6 +65,14 @@ function sanitizeDesktopAuthHandoff(value: unknown): DesktopAuthHandoff | null {
   const record = value as Record<string, unknown>;
   if (Object.keys(record).length !== 1 || typeof record.grant !== "string" || !AUTH_GRANT_PATTERN.test(record.grant)) return null;
   return { grant: record.grant };
+}
+
+function sanitizeSkillUninstall(value: unknown): StoreSkillUninstall | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).length !== 2 || typeof record.packageId !== "string" || typeof record.version !== "string") return null;
+  if (!SKILL_PACKAGE_ID_PATTERN.test(record.packageId) || !VERSION_PATTERN.test(record.version)) return null;
+  return { packageId: record.packageId, version: record.version };
 }
 
 function readJsonBody(request: IncomingMessage): Promise<unknown> {
@@ -100,7 +115,7 @@ export async function startStoreLoopbackHandoffServer(options: StoreLoopbackServ
     }
     setCors(response, origin);
 
-    if (request.url !== HANDOFF_PATH && request.url !== AUTH_HANDOFF_PATH && request.url !== RUNTIME_STATE_PATH) {
+    if (request.url !== HANDOFF_PATH && request.url !== AUTH_HANDOFF_PATH && request.url !== RUNTIME_STATE_PATH && request.url !== SKILL_UNINSTALL_PATH) {
       respondJson(response, 404, { ok: false });
       return;
     }
@@ -118,8 +133,10 @@ export async function startStoreLoopbackHandoffServer(options: StoreLoopbackServ
       }
       const state = options.runtimeState?.() ?? {
         runtimeAvailable: options.runtimeAvailable(),
+        account: { signedIn: false },
         characters: [],
         effectPacks: [],
+        skills: [],
         download: null,
       };
       respondJson(response, 200, { ok: true, ...state });
@@ -157,6 +174,26 @@ export async function startStoreLoopbackHandoffServer(options: StoreLoopbackServ
       }
       try {
         options.onAuthHandoff(handoff);
+      } catch {
+        respondJson(response, 503, { ok: false });
+        return;
+      }
+      respondJson(response, 202, { ok: true });
+      return;
+    }
+
+    if (request.url === SKILL_UNINSTALL_PATH) {
+      const uninstall = sanitizeSkillUninstall(candidate);
+      if (!uninstall || !options.onSkillUninstall) {
+        respondJson(response, 400, { ok: false });
+        return;
+      }
+      if (!options.runtimeAvailable()) {
+        respondJson(response, 503, { ok: false });
+        return;
+      }
+      try {
+        options.onSkillUninstall(uninstall);
       } catch {
         respondJson(response, 503, { ok: false });
         return;

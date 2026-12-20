@@ -1,0 +1,22 @@
+[package]
+name = "ocp-meeting-notes"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sprint 1 offline, read-only Meeting Notes Skill vertical-slice reference (no tool effects)"
+
+[dependencies]
+ocp-agent-runtime = { path = "../agent-runtime" }
+ocp-agent-task-store = { path = "../agent-task-store" }
+ocp-local-router = { path = "../local-router" }
+ocp-skill-loader = { path = "../skill-loader" }
+ocp-skill-registry = { path = "../skill-registry" }
+serde.workspace = true
+sha2 = "0.10"
+serde_json.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"
+sha2 = "0.10"

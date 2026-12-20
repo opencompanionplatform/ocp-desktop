@@ -94,6 +94,26 @@ describe("First Run Wizard", () => {
     expect(markup).toContain('aria-pressed="true"');
   });
 
+  it.each(["gemini", "auto"] as const)("renders the selected %s cloud voice and key setup", (ttsProviderId) => {
+    const voiceRuntime = {
+      ...runtime,
+      controlCenter: {
+        ...runtime.controlCenter,
+        ai: {
+          ...runtime.controlCenter?.ai,
+          settings: { ...runtime.controlCenter?.ai?.settings, ttsEnabled: true, ttsProviderId },
+        },
+      },
+    } as unknown as RuntimeSnapshot;
+    const markup = renderToStaticMarkup(<FirstRunWizard initialLanguage="en" initialStep={3} onComplete={async () => undefined} runtime={voiceRuntime} storeAvailable />);
+    expect(markup).toContain("Gemini API key");
+    expect(markup).toContain("API key not configured");
+    expect(markup).toContain('aria-pressed="true" class="selected"');
+    expect(markup).toContain('class="button first-run-test" disabled=""');
+    const ready = renderToStaticMarkup(<FirstRunWizard initialLanguage="en" initialStep={4} onComplete={async () => undefined} runtime={voiceRuntime} storeAvailable />);
+    expect(ready).toContain("Setup pending");
+  });
+
   it("keeps Skip setup available and step content scrollable in the narrow-window layout", () => {
     const css = readFileSync(path.resolve(process.cwd(), "src/styles.css"), "utf8");
     expect(css).toContain("@media(max-width:820px)");

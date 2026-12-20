@@ -14,7 +14,7 @@ serde_json.workspace = true
 # of the archive, proving the character-interior pipeline against the loader's
 # actual types. The envelope's own validation is package-loader's test surface.
 ocp-package-loader = { path = "../package-loader" }
-zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.0", default-features = false, features = ["deflate"] }
 # examples/pack_character.rs builds a real signed .ocp from the baked sprite.
 ocp-package-builder = { path = "../package-builder" }
-ed25519-dalek = "2"
+ed25519-dalek = "3.0.0"

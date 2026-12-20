@@ -18,7 +18,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{connect, Error as WebSocketError, Message, WebSocket};
+use tungstenite::{Error as WebSocketError, Message, WebSocket};
+
+use super::gemini_ws_proxy::{connect_gemini_ws, GeminiConnectError};
 
 pub const LIVE_TRANSCRIBE_MODEL: &str = "gemini-3.5-transcribe-live";
 pub const LIVE_TRANSCRIBE_SAMPLE_RATE: u32 = 16_000;
@@ -86,7 +88,7 @@ impl GeminiLiveAsrControl {
     }
 
     pub fn send_pcm16(&self, pcm_le: Vec<u8>) -> bool {
-        if pcm_le.is_empty() || pcm_le.len() % 2 != 0 {
+        if pcm_le.is_empty() || !pcm_le.len().is_multiple_of(2) {
             return false;
         }
         self.commands.send(GeminiAsrCommand::Audio(pcm_le)).is_ok()
@@ -157,9 +159,18 @@ fn run_worker(
     events: Sender<GeminiAsrEvent>,
 ) {
     let url = format!("{LIVE_WS_ENDPOINT}?key={api_key}");
-    let Ok((mut socket, response)) = connect(url.as_str()) else {
-        let _ = events.send(GeminiAsrEvent::Error("asr-connect-failed"));
-        return;
+    let (mut socket, response) = match connect_gemini_ws(url.as_str()) {
+        Ok(value) => value,
+        Err(error) => {
+            let reason = match error {
+                GeminiConnectError::ProxyAuthRequired => "asr-proxy-auth-required",
+                GeminiConnectError::ProxyConnectFailed => "asr-proxy-connect-failed",
+                GeminiConnectError::ProxyConfigInvalid => "asr-proxy-config-invalid",
+                _ => "asr-connect-failed",
+            };
+            let _ = events.send(GeminiAsrEvent::Error(reason));
+            return;
+        }
     };
     trace(format!(
         "websocket connected status={}",

@@ -11,6 +11,14 @@ var player: AudioStreamPlayer
 var active_animation: String = ""
 var active_clip: Dictionary = {}
 var volume_tween: Tween
+# SFX assets belong to the active character generation. Cache bounded stream
+# resources, never TTS/voice or resources from a previous character.
+const SFX_CACHE_MAX_ENTRIES := 24
+const SFX_CACHE_MAX_BYTES := 8 * 1024 * 1024
+var sfx_cache: Dictionary = {}
+var sfx_cache_order: Array[String] = []
+var sfx_cache_bytes := 0
+var sfx_cache_root := ""
 
 
 func bind_player(target: AudioStreamPlayer) -> void:
@@ -24,6 +32,7 @@ func start() -> void:
 	event_bus.subscribe(&"animation.started", Callable(self, "_on_animation_started"))
 	event_bus.subscribe(&"animation.finished", Callable(self, "_on_animation_finished"))
 	event_bus.subscribe(&"character.changed", Callable(self, "_on_character_changed"))
+	event_bus.subscribe(&"character.loaded", Callable(self, "_on_character_loaded"))
 	_apply_initial_sound_state()
 
 
@@ -34,7 +43,9 @@ func stop() -> void:
 	event_bus.unsubscribe(&"animation.started", Callable(self, "_on_animation_started"))
 	event_bus.unsubscribe(&"animation.finished", Callable(self, "_on_animation_finished"))
 	event_bus.unsubscribe(&"character.changed", Callable(self, "_on_character_changed"))
+	event_bus.unsubscribe(&"character.loaded", Callable(self, "_on_character_loaded"))
 	_stop_active_sfx(0.0)
+	_clear_sfx_cache()
 
 
 func _on_sound_requested(payload: Dictionary) -> void:
@@ -100,6 +111,18 @@ func _on_animation_finished(payload: Dictionary) -> void:
 
 func _on_character_changed(_payload: Dictionary = {}) -> void:
 	_stop_active_sfx(0.0)
+	_clear_sfx_cache()
+
+
+func _on_character_loaded(_payload: Dictionary = {}) -> void:
+	_clear_sfx_cache()
+
+
+func _clear_sfx_cache() -> void:
+	sfx_cache.clear()
+	sfx_cache_order.clear()
+	sfx_cache_bytes = 0
+	sfx_cache_root = ""
 
 
 func _on_master_toggle_requested(_payload: Dictionary = {}) -> void:
@@ -170,15 +193,41 @@ func _load_character_audio(relative_path: String) -> AudioStream:
 	var root := str(context.package.get("installed_path", ""))
 	if root.is_empty():
 		return null
+	if sfx_cache_root != root:
+		_clear_sfx_cache()
+		sfx_cache_root = root
 	var audio_path := root.path_join(relative_path)
-	if not FileAccess.file_exists(audio_path):
-		return null
+	if sfx_cache.has(audio_path):
+		sfx_cache_order.erase(audio_path)
+		sfx_cache_order.append(audio_path)
+		return sfx_cache[audio_path]["stream"]
 	var lower := audio_path.to_lower()
+	if not lower.ends_with(".wav") and not lower.ends_with(".ogg"):
+		return null
+	var file := FileAccess.open(audio_path, FileAccess.READ)
+	if file == null:
+		return null
+	var source_bytes := file.get_length()
+	file.close()
+	var stream: AudioStream
 	if lower.ends_with(".wav"):
-		return AudioStreamWAV.load_from_file(audio_path)
-	if lower.ends_with(".ogg"):
-		return AudioStreamOggVorbis.load_from_file(audio_path)
-	return null
+		stream = AudioStreamWAV.load_from_file(audio_path)
+	else:
+		stream = AudioStreamOggVorbis.load_from_file(audio_path)
+	if stream == null:
+		return null
+	# WAV can expand during import; account for its actual sample data too.
+	var retained_bytes := maxi(source_bytes, (stream as AudioStreamWAV).data.size()) if stream is AudioStreamWAV else source_bytes
+	if retained_bytes <= 0 or retained_bytes > SFX_CACHE_MAX_BYTES:
+		return stream
+	while not sfx_cache_order.is_empty() and (sfx_cache_order.size() >= SFX_CACHE_MAX_ENTRIES or sfx_cache_bytes + retained_bytes > SFX_CACHE_MAX_BYTES):
+		var oldest: String = sfx_cache_order.pop_front()
+		sfx_cache_bytes -= int(sfx_cache[oldest]["bytes"])
+		sfx_cache.erase(oldest)
+	sfx_cache[audio_path] = {"stream": stream, "bytes": retained_bytes}
+	sfx_cache_order.append(audio_path)
+	sfx_cache_bytes += retained_bytes
+	return stream
 
 
 func _configure_loop(stream: AudioStream, enabled: bool) -> void:

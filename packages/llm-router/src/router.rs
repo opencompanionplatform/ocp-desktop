@@ -16,10 +16,33 @@ use crate::adapter::{ProviderAdapter, ProviderError};
 use crate::consent::ConsentStore;
 use crate::credentials::CredentialStore;
 use crate::health::ProviderHealth;
-use crate::types::{CallerContext, Capability, CostClass, Locality, RouterRequest, RouterResponse};
+use crate::types::{
+    CallerContext, Capability, CostClass, Locality, RouterRequest, RouterResponse, ToolCallOut,
+};
 
 /// Envelope `source` for everything this crate emits.
 pub const SOURCE: &str = "ai-router";
+
+/// Pure SEC-033 confused-deputy gate shared by the Router and higher-level
+/// orchestration that invokes a provider adapter directly. Only tool calls
+/// explicitly granted by the host-owned caller context survive.
+#[must_use]
+pub fn filter_tool_calls_for_context(
+    ctx: &CallerContext,
+    response: &mut RouterResponse,
+) -> Vec<ToolCallOut> {
+    let granted: std::collections::HashSet<&str> = ctx
+        .granted_capabilities
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let (allowed, denied): (Vec<_>, Vec<_>) = response
+        .tool_calls
+        .drain(..)
+        .partition(|call| granted.contains(call.name.as_str()));
+    response.tool_calls = allowed;
+    denied
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouterError {
@@ -306,9 +329,11 @@ impl Router {
         let target = match err {
             ProviderError::Unreachable
             | ProviderError::AuthFailed
+            | ProviderError::InvalidRequest
             | ProviderError::QuotaExceeded => ProviderHealth::Failed,
             ProviderError::Timeout
             | ProviderError::ElevatedErrorRate
+            | ProviderError::InvalidResponse
             | ProviderError::RateLimited => {
                 if current == ProviderHealth::Available {
                     ProviderHealth::Degraded
@@ -329,9 +354,11 @@ impl Router {
                 let reason = match err {
                     ProviderError::Timeout => "timeout",
                     ProviderError::ElevatedErrorRate => "error-rate",
+                    ProviderError::InvalidResponse => "invalid-response",
                     ProviderError::RateLimited => "rate-limit",
                     ProviderError::Unreachable
                     | ProviderError::AuthFailed
+                    | ProviderError::InvalidRequest
                     | ProviderError::QuotaExceeded => {
                         unreachable!("hard provider failures always target Failed")
                     }
@@ -363,16 +390,7 @@ impl Router {
         response: &mut RouterResponse,
         correlation: Option<Uuid>,
     ) {
-        let granted: std::collections::HashSet<&str> = ctx
-            .granted_capabilities
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let (allowed, denied): (Vec<_>, Vec<_>) = response
-            .tool_calls
-            .drain(..)
-            .partition(|tc| granted.contains(tc.name.as_str()));
-        response.tool_calls = allowed;
+        let denied = filter_tool_calls_for_context(ctx, response);
         for tc in denied {
             self.audit.push(format!(
                 "TOOL-DENY {}: {} exceeds granted capabilities (SEC-033 confused-deputy)",

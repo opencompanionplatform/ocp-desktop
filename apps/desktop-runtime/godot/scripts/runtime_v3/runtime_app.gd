@@ -59,6 +59,7 @@ const SoundControllerScript = preload("res://scripts/runtime_v3/controllers/soun
 const EffectControllerScript = preload("res://scripts/runtime_v3/controllers/effect_controller.gd")
 const ChatSessionOrchestratorScript = preload("res://scripts/runtime_v3/controllers/chat_session_orchestrator.gd")
 const ProactiveLocalLLMCompanionControllerScript = preload("res://scripts/runtime_v3/controllers/proactive_local_llm_companion_controller.gd")
+const ProactiveOfferControllerScript = preload("res://scripts/runtime_v3/controllers/proactive_offer_controller.gd")
 const EmbodimentControllerScript = preload("res://scripts/runtime_v3/controllers/embodiment_controller.gd")
 const NotificationControllerScript = preload("res://scripts/runtime_v3/controllers/notification_controller.gd")
 const ProgressionCelebrationControllerScript = preload("res://scripts/runtime_v3/controllers/progression_celebration_controller.gd")
@@ -84,6 +85,9 @@ var duplicate_instance: bool = false
 # Use the preloaded script as the construction authority. Avoid a global # class-name type dependency during the first project scan.
 var runtime_mode_authority: RefCounted = RuntimeModeAuthorityScript.new()
 var shutting_down: bool = false
+var shutdown_waiting_for_install := false
+var shell_warmup_thread: Thread
+var shell_warmup_launcher: Node
 var startup_visibility_controller: Node
 var startup_character_recovery_attempted: bool = false
 
@@ -110,9 +114,17 @@ func _ready() -> void:
 	if duplicate_instance:
 		return
 
+	_apply_brand_icons()
 	single_instance_guard.duplicate_launch_received.connect(_on_duplicate_launch_received)
 	_create_core()
 	_create_services()
+	# Load persisted user preferences before controllers start. In particular,
+	# ApplicationWindowController.start() reconciles HKCU Run from this state;
+	# starting controllers first used the default false and deleted the user's
+	# enabled Start with Windows entry on every cold start/update.
+	services.settings_service.load_settings()
+	# Services start with the build defaults. Honor the saved channel and opt-out.
+	services.update_service.refresh_policy()
 	_create_controllers()
 	_create_sdk()
 	_bind_ui()
@@ -123,8 +135,7 @@ func _ready() -> void:
 			event_bus.publish(&"desktop_world.debug_toggle_requested", {})
 		)
 
-	services.settings_service.load_settings()
-	# Services are created before persisted settings are loaded. Re-select and
+	# Controllers now start after persisted settings are loaded. Re-select and
 	# probe the saved provider now so Chat does not remain on the bootstrap
 	# Offline adapter until the user visits AI & Voice.
 	if is_instance_valid(services.ai_service):
@@ -146,6 +157,15 @@ func _ready() -> void:
 	var requested_mode: String = runtime_mode_authority.requested_mode()
 	var native_requested: bool = runtime_mode_authority.is_native_companion_requested()
 	var native_enabled: bool = runtime_mode_authority.is_native_companion_enabled()
+	# Isolated A/B diagnostic only. Keep the normal frame budget and do not
+	# change the shipping VSync policy until real native rendering is verified.
+	if native_enabled and OS.get_environment("OCP_SOURCE_QA_HARNESS") == "1" and OS.get_environment("OCP_SOURCE_QA_DEV_SMOKE") == "1":
+		var window_id := get_window().get_window_id()
+		var prior_vsync := DisplayServer.window_get_vsync_mode(window_id)
+		var disable_vsync := OS.get_environment("OCP_SOURCE_QA_DEV_VSYNC_DISABLED") == "1"
+		if disable_vsync:
+			DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED, window_id)
+		print("[SourceQAVSync] requested_disabled=%s before=%d after=%d max_fps=%d" % [disable_vsync, prior_vsync, DisplayServer.window_get_vsync_mode(window_id), Engine.max_fps])
 	context.update_runtime_config({
 		"overlay_enabled": start_overlay,
 		"presentation_mode": "native-companion" if native_enabled else ("overlay" if start_overlay else "debug"),
@@ -217,7 +237,9 @@ func _ready() -> void:
 		)
 		services.native_host_lifecycle.arm()
 	await bootstrap.start_system()
-	event_bus.publish(&"character.load_active_requested", {})
+	await _load_active_character({"startup": true})
+	if shutting_down:
+		return
 	if not native_enabled:
 		_write_update_health_marker("runtime-ready")
 	print("[RuntimeV3] Phase 6.1 ready — single instance, clean tests, headless monitor skip")
@@ -226,8 +248,63 @@ func _ready() -> void:
 	# startup path while making the first Chat click a reveal of an already-ready
 	# hidden window instead of a Chromium cold start.
 	call_deferred("_warm_desktop_shell_after_startup")
+	# Source QA diagnostic only: use the normal owner shutdown handshake.
+	# A standalone timing run is never a physical acceptance receipt.
+	if OS.get_environment("OCP_SOURCE_QA_HARNESS") == "1" and OS.get_environment("OCP_SOURCE_QA_DEV_SMOKE") == "1":
+		var smoke_seconds := int(OS.get_environment("OCP_SOURCE_QA_DEV_SECONDS"))
+		var endurance := OS.get_environment("OCP_SOURCE_QA_DEV_ENDURANCE") == "1" and smoke_seconds == 840
+		if native_enabled and ((smoke_seconds >= 20 and smoke_seconds <= 120) or endurance):
+			call_deferred("_run_source_qa_dev_smoke", smoke_seconds)
 	if OS.get_environment("OCP_CONTROL_CENTER_MAXIMIZE_SMOKE").strip_edges() in ["1", "true", "yes", "on"]:
 		call_deferred("_run_control_center_maximize_smoke")
+
+
+func _run_source_qa_dev_smoke(seconds: int) -> void:
+	var lifecycle: Node = services.native_host_lifecycle if is_instance_valid(services) else null
+	var deadline := Time.get_ticks_msec() + 15000
+	while not shutting_down and is_instance_valid(lifecycle) and not bool(lifecycle.get("attached")) and Time.get_ticks_msec() < deadline:
+		await get_tree().create_timer(0.1).timeout
+	if shutting_down or not is_instance_valid(lifecycle) or not bool(lifecycle.get("attached")):
+		return
+	# A native HWND adoption can change the effective presentation surface.
+	# Reapply only the explicit diagnostic VSync choice after attachment.
+	var window_id := get_window().get_window_id()
+	var requested_disabled := OS.get_environment("OCP_SOURCE_QA_DEV_VSYNC_DISABLED") == "1"
+	if requested_disabled:
+		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED, window_id)
+	print("[SourceQAVSyncAttached] requested_disabled=%s mode=%d max_fps=%d" % [requested_disabled, DisplayServer.window_get_vsync_mode(window_id), Engine.max_fps])
+	print("[SourceQADevSmoke] native-attached duration_seconds=%d" % seconds)
+	if OS.get_environment("OCP_SOURCE_QA_DEV_UI") == "1" and seconds >= 90:
+		_run_source_qa_ui_sequence()
+	await get_tree().create_timer(float(seconds)).timeout
+	if not shutting_down:
+		print("[SourceQADevSmoke] requesting-graceful-shutdown")
+		event_bus.publish(&"system.shutting_down", {})
+
+
+# This invokes the real authenticated shell launcher, not preview commands
+# directly. Only the explicitly isolated development runner can enable it.
+func _run_source_qa_ui_sequence() -> void:
+	# Endurance UI activity must occur inside the measured window, not warmup.
+	var delay := 240.0 if OS.get_environment("OCP_SOURCE_QA_DEV_ENDURANCE") == "1" else 30.0
+	await get_tree().create_timer(delay).timeout
+	if shutting_down:
+		return
+	var launcher_script := load("res://scripts/runtime_v3/services/desktop_shell_launcher.gd")
+	var launcher: Variant = launcher_script.new() if launcher_script != null else null
+	if launcher == null:
+		push_error("[SourceQAUi] launcher-unavailable")
+		return
+	for view in [&"chat", &"settings", &"characters"]:
+		if shutting_down:
+			break
+		var opened: bool = launcher.try_open(view)
+		print("[SourceQAUi] requested view=%s ok=%s timestamp_ms=%d" % [view, opened, Time.get_ticks_msec()])
+		if not opened:
+			break
+		await get_tree().create_timer(16.0).timeout
+	launcher.free()
+	print("[SourceQAUi] sequence-finished")
 
 
 func _warm_desktop_shell_after_startup() -> void:
@@ -241,16 +318,34 @@ func _warm_desktop_shell_after_startup() -> void:
 	if launcher_script == null:
 		return
 	var launcher: Variant = launcher_script.new()
-	if launcher == null or not launcher.has_method("try_warm"):
+	if launcher == null or not launcher.has_method("try_warm_async"):
 		if launcher is Object and is_instance_valid(launcher):
 			launcher.free()
 		return
-	var shell_started_at := Time.get_ticks_msec()
-	var shell_launched := bool(launcher.call("try_warm", &"chat"))
-	if launcher is Object and is_instance_valid(launcher):
+	if shell_warmup_thread != null:
 		launcher.free()
+		return
+	var shell_started_at := Time.get_ticks_msec()
+	shell_warmup_launcher = launcher
+	shell_warmup_thread = Thread.new()
+	if not bool(launcher.call("try_warm_async", shell_warmup_thread, &"chat")):
+		_join_shell_warmup()
+		return
+	print("[DesktopShellWarmup] owner_submit_ms=%d" % (Time.get_ticks_msec() - shell_started_at))
+	while not shutting_down and shell_warmup_thread != null and shell_warmup_thread.is_alive():
+		await get_tree().process_frame
+	if shutting_down:
+		return
+	var shell_launched := _join_shell_warmup()
 	print("[DesktopShellWarmup] shell_launch=%s elapsed_ms=%d" % [shell_launched, Time.get_ticks_msec() - shell_started_at])
 	if not shell_launched:
+		return
+	# Preview encoding/cached frame deserialization can allocate tens of MiB.
+	# On resource-constrained Windows QA hosts, eager preview loading must not
+	# jeopardize the native companion or Live Voice startup. The preview remains
+	# available on demand; explicitly opt in for dedicated performance QA.
+	if OS.get_environment("OCP_PREVIEW_BACKGROUND_PREFETCH") != "1":
+		print("[DesktopShellWarmup] preview_prefetch=deferred reason=memory-safety")
 		return
 	# Package activation is asynchronous. Retry a bounded number of times while
 	# Electron warms independently; each attempt only asks the adapter to queue
@@ -266,6 +361,18 @@ func _warm_desktop_shell_after_startup() -> void:
 			print("[DesktopShellWarmup] preview_queue=ready attempt=%d total_ms=%d" % [attempt + 1, Time.get_ticks_msec() - warm_started_at])
 			return
 	print("[DesktopShellWarmup] preview_queue=deferred total_ms=%d" % [Time.get_ticks_msec() - warm_started_at])
+
+
+func _join_shell_warmup() -> bool:
+	var launched := false
+	if shell_warmup_thread != null:
+		if shell_warmup_thread.is_started():
+			launched = bool(shell_warmup_thread.wait_to_finish())
+		shell_warmup_thread = null
+	if is_instance_valid(shell_warmup_launcher):
+		shell_warmup_launcher.free()
+	shell_warmup_launcher = null
+	return launched
 
 
 func _run_control_center_maximize_smoke() -> void:
@@ -344,6 +451,7 @@ func _write_update_health_marker(phase: String) -> void:
 		"version": version,
 		"phase": phase,
 		"pid": OS.get_process_id(),
+		"transactionId": OS.get_environment("OCP_UPDATE_TRANSACTION_ID"),
 		"updatedAt": Time.get_datetime_string_from_system(true),
 	}))
 	file.close()
@@ -386,15 +494,26 @@ func _on_system_exit_ready(_payload: Dictionary) -> void:
 
 
 func _graceful_shutdown_and_quit() -> void:
-	if shutting_down:
+	if shutting_down or shutdown_waiting_for_install:
 		return
+	shutdown_waiting_for_install = true
+	var shutdown_started_us := Time.get_ticks_usec()
+	print("[RuntimeShutdownStage] begin")
+	if is_instance_valid(services) and is_instance_valid(services.package_service):
+		await services.package_service.quiesce_install_worker()
 	_shutdown_runtime()
-	# Give deferred frees/resource releases scheduled by service stop() handlers
-	# two frames to settle before SceneTree destruction. This is especially
-	# important for DesktopShell preview Threads/SpriteFrames and HTTP resources.
+	print("[RuntimeShutdownStage] services-stopped elapsed_ms=%.3f" % ((Time.get_ticks_usec() - shutdown_started_us) / 1000.0))
+	# The active sprite can retain the Bible's GPU atlases after CharacterService
+	# has cleared its cache. Release it on the owner before SceneTree destruction.
+	AnimationControllerScript.release_shutdown_sprite(get_node_or_null("%CompanionSprite") as AnimatedSprite2D)
+	print("[RuntimeShutdownStage] sprite-resources-released elapsed_ms=%.3f" % ((Time.get_ticks_usec() - shutdown_started_us) / 1000.0))
+	# Allow deferred frees and pending rendering commands to settle while the
+	# engine still owns its render context. Never force the process to exit here.
 	await get_tree().process_frame
 	await get_tree().process_frame
+	print("[RuntimeShutdownStage] frames-drained elapsed_ms=%.3f" % ((Time.get_ticks_usec() - shutdown_started_us) / 1000.0))
 	print("[RuntimeV3] graceful shutdown cleanup complete")
+	print("[RuntimeShutdownStage] quit-requested")
 	get_tree().quit(0)
 
 
@@ -402,6 +521,9 @@ func _shutdown_runtime() -> void:
 	if shutting_down:
 		return
 	shutting_down = true
+	# The launch worker owns no SceneTree objects but its callable must finish
+	# before the launcher and authenticated bridge are destroyed.
+	_join_shell_warmup()
 
 	if event_bus != null and is_instance_valid(event_bus):
 		event_bus.publish(&"system.shutting_down", {})
@@ -559,7 +681,9 @@ func _create_controllers() -> void:
 		["SoundController", SoundControllerScript],
 		["EffectController", EffectControllerScript],
 		["ChatSessionOrchestrator", ChatSessionOrchestratorScript],
-		["ProactiveLocalLLMCompanionController", ProactiveLocalLLMCompanionControllerScript],
+		# Sprint 3 retires the legacy idle->LLM proactive controller. Proactive
+		# offers now originate from Kernel Watcher/Event/Fast-Gate policy only.
+		["ProactiveOfferController", ProactiveOfferControllerScript],
 		["EmbodimentController", EmbodimentControllerScript],
 		["NotificationController", NotificationControllerScript],
 		["ProgressionCelebrationController", ProgressionCelebrationControllerScript],
@@ -587,9 +711,10 @@ func _create_sdk() -> void:
 
 
 func _bind_ui() -> void:
-	_apply_brand_icons()
 	var desktop_shell_enabled := OS.get_environment("OCP_DESKTOP_SHELL_ENABLED") == "1"
 	_controller("CharacterController").bind_character(%CompanionHost, %CompanionSprite)
+	_controller("AutonomousFloorWalkController").bind_walk_pose_prepare(Callable(_controller("CharacterController"), "prepare_autonomous_walk"))
+	_controller("AutonomousFloorWalkController").bind_climb_pose_prepare(Callable(_controller("CharacterController"), "prepare_autonomous_climb"))
 	_controller("ExpressionController").bind_sprite(%CompanionSprite)
 	_controller("AnimationController").bind_sprite(%CompanionSprite)
 	_controller("BubbleController").bind_ui(%CompanionHost, %BubblePanel, %BubbleLabel)
@@ -695,26 +820,31 @@ func _bind_ui() -> void:
 
 
 func _apply_brand_icons() -> void:
-	# ResourceLoader is required for assets stored inside the exported PCK.
-	var branded_texture := load("res://assets/icons/ocp.svg") as Texture2D
-	if branded_texture != null:
-		var packed_image := branded_texture.get_image()
-		DisplayServer.window_set_icon(packed_image)
-		for window_name in ["ApplicationWindow", "ChatWindow", "CharacterManagerWindow"]:
-			var app_window := get_node_or_null(window_name)
-			if is_instance_valid(app_window) and app_window.has_method("set_icon"):
-				app_window.call("set_icon", packed_image)
-		return
-	# Development fallback when the imported SVG texture is not ready yet.
+	# The executable keeps its upstream Godot VersionInfo for release provenance,
+	# so its embedded taskbar icon is not OCP branding. Set the *application* icon
+	# (the Windows taskbar uses this), not only the current window's icon.
+	# A PNG is reliably imported for portable PCK builds; SVG is a fallback.
 	var icon_image := Image.new()
-	var icon_path := ProjectSettings.globalize_path("res://assets/icons/ocp.svg")
-	if icon_image.load(icon_path) != OK or icon_image.is_empty():
+	for resource_path in ["res://assets/icons/ocp.png", "res://assets/icons/ocp.svg"]:
+		var branded_texture := load(resource_path) as Texture2D
+		if branded_texture != null:
+			icon_image = branded_texture.get_image()
+			if not icon_image.is_empty():
+				break
+	if icon_image.is_empty():
+		var raw_png := FileAccess.get_file_as_bytes("res://assets/icons/ocp.png")
+		if not raw_png.is_empty():
+			icon_image.load_png_from_buffer(raw_png)
+	if icon_image.is_empty():
+		push_warning("OCP brand icon missing from runtime package; Windows may display the default Godot icon")
 		return
+	DisplayServer.set_icon(icon_image)
 	DisplayServer.window_set_icon(icon_image)
 	for window_name in ["ApplicationWindow", "ChatWindow", "CharacterManagerWindow"]:
 		var app_window := get_node_or_null(window_name)
 		if is_instance_valid(app_window) and app_window.has_method("set_icon"):
 			app_window.call("set_icon", icon_image)
+	print("[OCP Branding] application and window icons applied from packaged OCP artwork")
 
 
 func _connect_app_events() -> void:
@@ -774,8 +904,11 @@ func _on_startup_character_failed(payload: Dictionary) -> void:
 		startup_character_recovery_attempted = true
 		var rejected: Dictionary = services.package_service.get_active_candidate()
 		var rejected_id := str(rejected.get("packageId", "")).strip_edges()
-		if rejected_id != PackageServiceScript.EMBEDDED_STARTER_ID:
-			var recovery: Dictionary = services.package_service.recover_to_embedded_starter()
+		# Also repair a rejected local Bible once; the attempted flag prevents recursion.
+		if not shutting_down and not shutdown_waiting_for_install:
+			var recovery: Dictionary = await services.package_service.recover_to_embedded_starter()
+			if shutting_down or shutdown_waiting_for_install or bool(recovery.get("canceled", false)):
+				return
 			if bool(recovery.get("ok", false)):
 				var recovered: Dictionary = services.package_service.get_active_candidate()
 				if str(recovered.get("packageId", "")) == PackageServiceScript.EMBEDDED_STARTER_ID:
@@ -833,7 +966,9 @@ func _load_active_character(_payload: Dictionary) -> void:
 	var result: Dictionary
 
 	if active.is_empty():
-		var starter_result: Dictionary = services.package_service.ensure_embedded_starter()
+		var starter_result: Dictionary = await services.package_service.ensure_embedded_starter()
+		if shutting_down or shutdown_waiting_for_install or bool(starter_result.get("canceled", false)):
+			return
 		if bool(starter_result.get("ok", false)):
 			active = services.package_service.get_active_candidate()
 			if str(starter_result.get("status", "")) != "active-preserved":
@@ -854,7 +989,12 @@ func _load_active_character(_payload: Dictionary) -> void:
 			event_bus.publish(&"character.loaded", result)
 		%StatusLabel.text = "Emergency fallback — embedded Bible could not be loaded"
 	else:
-		result = services.character_service.load_active_character(active)
+		if bool(_payload.get("startup", false)) and services.character_service.threaded_animation_decode_enabled():
+			result = await services.character_service.load_initial_character_async(active)
+		else:
+			result = services.character_service.load_active_character(active)
+		if shutting_down or bool(result.get("canceled", false)):
+			return
 		%StatusLabel.text = "Loaded: %s" % context.character.get("name", "Character") if result.get("ok", false) else str(result.get("error", "Load failed"))
 
 	if is_instance_valid(services.effect_pack_service):
@@ -973,6 +1113,8 @@ func _bind_rust_bridge_if_present() -> void:
 			services.credential_service.bind_bridge(bridge)
 		if is_instance_valid(services.cloud_auth_service):
 			services.cloud_auth_service.bind_bridge(bridge)
+		if is_instance_valid(services.cloud_session_service):
+			services.cloud_session_service.bind_agent_bridge(bridge)
 		if is_instance_valid(services.cloud_device_service):
 			services.cloud_device_service.bind_bridge(bridge)
 		if is_instance_valid(services.cloud_download_service):

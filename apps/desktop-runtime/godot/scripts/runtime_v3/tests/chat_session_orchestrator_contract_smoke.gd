@@ -123,6 +123,43 @@ func _run() -> void:
 		and _topic_count(&"tts.requested") == 0 \
 		and not _has_animation("speak")
 
+	# Live Voice provider fallback uses ASR + normal LLM. Because the user
+	# explicitly started Hover Voice, this fallback must still speak even when
+	# the saved typed-Chat TTS toggle is off; typed Chat itself remains text-first.
+	events.clear()
+	context.update_settings({"chat_voice_mode": "live-voice", "tts_enabled": false})
+	bus.publish(&"ai.prompt_requested", {
+		"message_id": "msg-voice-fallback",
+		"prompt": "voice fallback should speak",
+		"source": "voice-asr",
+		"voice_session_id": "voice-fallback-1",
+	})
+	await process_frame
+	var voice_fallback_tts_ok := _has_topic(&"chat.assistant_message_received") \
+		and _topic_count(&"tts.requested") >= 1 \
+		and _has_animation("speak") \
+		and _message_id_for(&"tts.requested") == "msg-voice-fallback"
+
+	# Provider completion must be self-describing. A cancelled/superseded turn can
+	# clean up the in-memory origin map while the surviving Ollama request still
+	# carries its original voice-asr metadata. Rehydrate that intent from the
+	# provider response so Hover Voice never drops back to silent "Listening".
+	events.clear()
+	bus.publish(&"ai.response_received", {
+		"message_id": "msg-voice-origin-rehydrate",
+		"provider_id": "ollama",
+		"text": "voice origin survives cancellation cleanup",
+		"request": {
+			"message_id": "msg-voice-origin-rehydrate",
+			"source": "voice-asr",
+			"voice_session_id": "voice-rehydrate-1",
+		},
+	})
+	await process_frame
+	var voice_origin_rehydrate_ok := _topic_count(&"tts.requested") >= 1 \
+		and _message_id_for(&"tts.requested") == "msg-voice-origin-rehydrate" \
+		and _has_animation("speak")
+
 	events.clear()
 	bus.publish(&"tts.started", {
 		"message_id": "read_aloud-foreign",
@@ -136,8 +173,9 @@ func _run() -> void:
 		and _animation_count("think") == 0 \
 		and _animation_count("idle") == 0
 
-	var ok := base_ok and delta_accumulation_ok and tts_ok and chat_text_first_ok and foreign_read_aloud_guard_ok
-	print("[CHAT-P2] orchestrator base=", base_ok, " delta_accumulation=", delta_accumulation_ok, " native_tts=", tts_ok, " chat_text_first=", chat_text_first_ok, " foreign_read_aloud_guard=", foreign_read_aloud_guard_ok, " events=", events.size())
+	var ok := base_ok and delta_accumulation_ok and tts_ok and chat_text_first_ok \
+		and voice_fallback_tts_ok and voice_origin_rehydrate_ok and foreign_read_aloud_guard_ok
+	print("[CHAT-P2] orchestrator base=", base_ok, " delta_accumulation=", delta_accumulation_ok, " native_tts=", tts_ok, " chat_text_first=", chat_text_first_ok, " voice_fallback_tts=", voice_fallback_tts_ok, " voice_origin_rehydrate=", voice_origin_rehydrate_ok, " foreign_read_aloud_guard=", foreign_read_aloud_guard_ok, " events=", events.size())
 	orchestrator.stop()
 	ai_service.stop()
 	holder.free()

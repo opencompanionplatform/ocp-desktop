@@ -28,6 +28,20 @@ use std::io::{Read, Write};
 use ocp_shared_types::{Envelope, EnvelopeError};
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(windows, feature = "agent-peer-async"))]
+pub mod agent_async;
+#[cfg(all(windows, feature = "agent-scheduler-experimental"))]
+pub mod agent_scheduler_wire;
+#[cfg(all(windows, feature = "agent-task-preview"))]
+pub mod agent_task_wire;
+#[cfg(all(windows, feature = "agent-native-approval"))]
+pub mod desktop_pin;
+#[cfg(all(windows, feature = "agent-peer-async"))]
+pub mod host_bootstrap;
+#[cfg(all(windows, feature = "agent-native-approval"))]
+pub mod native_action_approval;
+#[cfg(all(windows, feature = "agent-peer-async"))]
+pub mod runtime_pin;
 pub mod transport;
 
 /// Handshake protocol identifier.

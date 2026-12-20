@@ -14,24 +14,41 @@ publish = false
 name = "ocp_runtime"
 crate-type = ["cdylib"]
 
+[[bin]]
+name = "sprint5_agent_pack_operator"
+path = "src/bin/sprint5_agent_pack_operator.rs"
+required-features = ["agent-pack-operator"]
+test = false
+bench = false
+
+[[bin]]
+name = "phase7_skill_store_install"
+path = "src/bin/phase7_skill_store_install.rs"
+test = false
+bench = false
+
 [dependencies]
 ocp-package-install = { path = "../../../packages/package-install" }
+ocp-agent-pack = { path = "../../../packages/agent-pack", optional = true }
 ocp-shared-types = { path = "../../../packages/shared-types" }
 ocp-runtime-api = { path = "../../../packages/runtime-api" }
 ocp-ipc = { path = "../../../packages/ipc" }
+tokio = { version = "1.53", features = ["rt", "time", "net", "io-util"], optional = true }
 ocp-package-loader = { path = "../../../packages/package-loader" }
 ocp-character-package = { path = "../../../packages/character-package" }
 ocp-effect-package = { path = "../../../packages/effect-package" }
+ocp-skill-loader = { path = "../../../packages/skill-loader" }
+ocp-skill-capability = { path = "../../../packages/skill-capability" }
 ocp-llm-router = { path = "../../../packages/llm-router" }
 ocp-voice = { path = "../../../packages/voice" }
 serde_json = "1"
 base64 = "0.22"
 chrono = "0.4"
 uuid = { version = "1.6", features = ["v7"] }
-ed25519-dalek = "2"
-zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
+ed25519-dalek = "3.0.0"
+zip = { version = "9.0.0", default-features = false, features = ["deflate"] }
 sysinfo = "0.39"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.42", features = ["bundled"] }
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 zeroize = "1"
@@ -39,8 +56,23 @@ semver = "1"
 
 [features]
 default = []
+# Explicit operator-only diagnostic binary. No Desktop IPC or automatic activation.
+agent-pack-operator = ["dep:ocp-agent-pack"]
+# QA-only Native Store/Runtime wiring; not part of default shipping builds.
+agent-pack-marketplace-preview = ["dep:ocp-agent-pack"]
+# Guarded independent Host bootstrap into the native extension; disabled in shipping RC.
+agent-host-bootstrap = ["ocp-ipc/agent-peer-async", "dep:tokio"]
+# Explicit new Preview only, not included in shipping local65.
+agent-task-preview = ["agent-host-bootstrap", "ocp-ipc/agent-task-preview"]
+agent-delegation-experimental = ["agent-task-preview", "ocp-ipc/agent-delegation-experimental"]
+agent-scheduler-experimental = ["agent-task-preview", "ocp-ipc/agent-scheduler-experimental", "tokio/sync"]
 local-beta-trust = []
 staging-marketplace-trust = []
+# Release-0.1 Store compatibility: retain signed Root/Publisher/package checks,
+# but allow a stale signed revocation snapshot (with explicit stale evidence).
+# Never affects the separate signed Runtime update installer.
+store-basic-trust = []
+wake-word-sherpa = ["ocp-voice/wake-word-sherpa"]
 
 # The desktop Runtime is launched from the development starter throughout RC
 # acceptance, but package verification is CPU-bound cryptography/ZIP work. Keep
@@ -53,6 +85,7 @@ opt-level = 3
 [target.'cfg(windows)'.dependencies]
 interprocess = "2"
 widestring = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 # Pin to a Godot 4.7.x-compatible gdext release (godotengine.org stable as of
 # 2026-07-19). Verify against `cargo search godot` / docs.rs before building —

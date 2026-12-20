@@ -67,6 +67,9 @@ function Run-RuntimeV3 {
 }
 
 function Test-RuntimeV3 {
+    # A fresh Git worktree has no .godot global class cache. Import once before
+    # running headless scripts, otherwise GDScript class_name references fail.
+    Invoke-GodotAndWait @("--headless","--path",$godotProject,"--editor","--import") "Runtime V3 class cache import"
     Invoke-GodotAndWait @("--headless","--path",$godotProject,"--script",$runtimeV3TestSuite) "Runtime V3 test suite"
     Write-Host "[PASS] Runtime V3 test process exited successfully." -ForegroundColor Green
 }

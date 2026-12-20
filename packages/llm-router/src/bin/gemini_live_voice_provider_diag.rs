@@ -45,6 +45,7 @@ fn main() {
     let (control, events) = start_live_voice(
         key,
         "ตอบกลับเป็นภาษาไทยสั้น ๆ หนึ่งประโยคอย่างเป็นธรรมชาติ".to_owned(),
+        "th-TH",
     )
     .unwrap_or_else(|error| fail(&format!("provider start failed: {error}")));
 

@@ -1,0 +1,19 @@
+[package]
+name = "ocp-skill-registry"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OCP Sprint 0.5 metadata-only Skill Registry integrating existing loader, security ceiling, Router and Trigger indexes."
+
+[dependencies]
+ocp-skill-loader = { path = "../skill-loader" }
+ocp-skill-capability = { path = "../skill-capability" }
+ocp-local-router = { path = "../local-router" }
+ocp-trigger-registry = { path = "../trigger-registry" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+ocp-event-bus = { path = "../event-bus" }
+ocp-shared-types = { path = "../shared-types" }

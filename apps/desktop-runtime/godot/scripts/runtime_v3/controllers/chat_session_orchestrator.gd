@@ -21,6 +21,9 @@ var _tts_response_complete: Dictionary = {}
 var _tts_dispatch_pending: Dictionary = {}
 var _tts_pause_generation: Dictionary = {}
 var _tts_speaking_latched: Dictionary = {}
+# Tracks ASR-originated fallback turns. A user who explicitly presses Hover
+# Voice expects an audible reply even when Live Voice falls back to ASR + LLM.
+var _voice_origin_by_message: Dictionary = {}
 
 
 func start() -> void:
@@ -57,6 +60,7 @@ func stop() -> void:
 	_tts_dispatch_pending.clear()
 	_tts_pause_generation.clear()
 	_tts_speaking_latched.clear()
+	_voice_origin_by_message.clear()
 
 
 func _interrupt_active_response(next_message_id: String) -> void:
@@ -92,11 +96,21 @@ func _interrupt_active_response(next_message_id: String) -> void:
 	_tts_dispatch_pending.erase(previous_message_id)
 	_tts_pause_generation.erase(previous_message_id)
 	_tts_speaking_latched.erase(previous_message_id)
+	_voice_origin_by_message.erase(previous_message_id)
 	_active_message_id = ""
 
 
 func _on_voice_user_speech_started(payload: Dictionary) -> void:
 	if _active_message_id.is_empty():
+		return
+	# Speech-start is noisy by design: VAD can fire on a cough, keyboard tap, or
+	# a short acknowledgement while the model is still thinking. Cancelling the
+	# active LLM here made Hover Voice repeatedly kill Ollama before it could
+	# answer. Keep immediate barge-in only once audible assistant speech has
+	# actually started. While THINK is active, a finalized ASR transcript will
+	# arrive as the next ai.prompt_requested and _interrupt_active_response() will
+	# then replace the old turn deterministically.
+	if not bool(_tts_speaking_latched.get(_active_message_id, false)):
 		return
 	var session_id := str(payload.get("session_id", "")).strip_edges()
 	if session_id.is_empty():
@@ -125,6 +139,8 @@ func _on_prompt_requested(payload: Dictionary) -> void:
 	_tts_response_complete[message_id] = false
 	_tts_pause_generation[message_id] = 0
 	_tts_speaking_latched[message_id] = false
+	_voice_origin_by_message[message_id] = str(request.get("source", "")) == "voice-asr" \
+		or not str(request.get("voice_session_id", "")).strip_edges().is_empty()
 
 	event_bus.publish(&"chat.response_started", {
 		"message_id": message_id,
@@ -152,6 +168,7 @@ func _on_stream_started(payload: Dictionary) -> void:
 	var message_id := str(payload.get("message_id", request.get("message_id", _active_message_id)))
 	if message_id.is_empty():
 		return
+	_remember_voice_origin_from_request(message_id, request)
 	_stream_text_by_message[message_id] = ""
 	event_bus.publish(&"chat.assistant_stream_started", {
 		"message_id": message_id,
@@ -165,6 +182,7 @@ func _on_stream_delta(payload: Dictionary) -> void:
 	var message_id := str(payload.get("message_id", request.get("message_id", _active_message_id)))
 	if message_id.is_empty():
 		return
+	_remember_voice_origin_from_request(message_id, request)
 	var delta := str(payload.get("delta", ""))
 	var full_text := str(payload.get("text", ""))
 	if full_text.is_empty():
@@ -183,7 +201,7 @@ func _on_stream_delta(payload: Dictionary) -> void:
 	# stable sentence/phrase boundaries, so neither Bubble nor TTS can regress to
 	# the old one-token/emoji-only replacement defect.
 	_emit_ready_bubble_chunks(message_id, full_text, false)
-	if _tts_enabled():
+	if _tts_enabled(message_id):
 		# Quality-first Auto Speak uses complete WAV segments rather than raw PCM
 		# chunks. Dispatch stable text early so the first short WAV can synthesize
 		# before the assistant reply has fully finished, while later WAVs prefetch.
@@ -194,6 +212,7 @@ func _on_stream_delta(payload: Dictionary) -> void:
 func _on_response_received(payload: Dictionary) -> void:
 	var request: Dictionary = payload.get("request", {}) if payload.get("request", {}) is Dictionary else {}
 	var message_id := str(payload.get("message_id", request.get("message_id", _active_message_id)))
+	_remember_voice_origin_from_request(message_id, request)
 	var text := str(payload.get("text", "")).strip_edges()
 	if text.is_empty():
 		text = str(_stream_text_by_message.get(message_id, "")).strip_edges()
@@ -211,11 +230,12 @@ func _on_response_received(payload: Dictionary) -> void:
 		"text": text,
 		"request": request,
 		"streamed": _stream_text_by_message.has(message_id),
+		"used_skill_tool": str(payload.get("used_skill_tool", "")),
 	})
 	_emit_ready_bubble_chunks(message_id, text, true)
 	_stream_text_by_message.erase(message_id)
 
-	if _tts_enabled():
+	if _tts_enabled(message_id):
 		# Finalize the same stable-segment queue used during streaming. TTSService
 		# overlaps synthesis of later whole-WAV segments with current playback,
 		# preserving quality while reducing first-audio latency.
@@ -236,11 +256,17 @@ func _on_response_failed(payload: Dictionary) -> void:
 	_tts_dispatch_pending.erase(message_id)
 	_tts_pause_generation.erase(message_id)
 	_tts_speaking_latched.erase(message_id)
+	_voice_origin_by_message.erase(message_id)
 	event_bus.publish(&"ai.thinking_finished", {"message_id": message_id})
-	event_bus.publish(&"chat.response_failed", {
+	var failure := {
 		"message_id": message_id,
 		"error": error_text,
-	})
+	}
+	if payload.has("error_code"):
+		failure["error_code"] = str(payload.get("error_code", ""))
+	if payload.has("required_model"):
+		failure["required_model"] = str(payload.get("required_model", ""))
+	event_bus.publish(&"chat.response_failed", failure)
 	_tts_response_complete[message_id] = true
 	_finish_tts_message_if_ready(message_id)
 
@@ -352,7 +378,7 @@ func _emit_ready_bubble_chunks(message_id: String, full_text: String, final: boo
 	if chunker == null:
 		chunker = SentenceChunkerScript.new()
 		_bubble_chunkers[message_id] = chunker
-	var chunks: Array[String] = chunker.take_ready(full_text, final)
+	var chunks: Array[String] = chunker.take_ready(full_text, final, false, false)
 	for chunk_position in range(chunks.size()):
 		var bubble_text := chunks[chunk_position].strip_edges()
 		if bubble_text.is_empty():
@@ -459,8 +485,17 @@ func _finish_tts_message_if_ready(message_id: String) -> void:
 	_tts_dispatched_chars.erase(message_id)
 	_tts_pause_generation.erase(message_id)
 	_tts_speaking_latched.erase(message_id)
+	_voice_origin_by_message.erase(message_id)
 	if _active_message_id == message_id:
 		_active_message_id = ""
+
+
+func _remember_voice_origin_from_request(message_id: String, request: Dictionary) -> void:
+	if message_id.is_empty():
+		return
+	if str(request.get("source", "")) == "voice-asr" \
+		or not str(request.get("voice_session_id", "")).strip_edges().is_empty():
+		_voice_origin_by_message[message_id] = true
 
 
 func _chat_voice_mode() -> String:
@@ -476,11 +511,21 @@ func _final_reply_tts_enabled() -> bool:
 		and _chat_voice_mode() == "auto-speak"
 
 
-func _tts_enabled() -> bool:
-	if not is_instance_valid(context) or not bool(context.settings.get("tts_enabled", false)):
+func _tts_enabled(message_id: String = "") -> bool:
+	if not is_instance_valid(context):
+		return false
+	# Clicking Hover Voice is an explicit request for an audible conversation.
+	# Preserve that per-turn intent even when the saved Chat/Read-Aloud TTS toggle
+	# is off: the toggle controls typed Chat auto-speak, while Hover Voice owns its
+	# own session and must not silently fall back to text-only after successful STT.
+	if not message_id.is_empty() and bool(_voice_origin_by_message.get(message_id, false)):
+		return true
+	if not bool(context.settings.get("tts_enabled", false)):
 		return false
 	var chat_mode := _chat_voice_mode()
-	if chat_mode in ["off", "live-voice"]:
+	if chat_mode == "off":
+		return false
+	if chat_mode == "live-voice":
 		return false
 	# Desktop Chat defaults to explicit Read Aloud. Auto Speak opts into the
 	# quality-first stable WAV queue; native companion presentation uses the same

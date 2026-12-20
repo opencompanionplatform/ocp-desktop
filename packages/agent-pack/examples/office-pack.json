@@ -1,0 +1,16 @@
+{
+  "schema": "ocp.agent-pack/1",
+  "packId": "office-pack",
+  "version": "0.1.0",
+  "skills": [
+    "meeting-notes",
+    "email-assistant",
+    "document-summary",
+    "task-prioritizer",
+    "translate-rewrite",
+    "weekly-report",
+    "pdf-assistant",
+    "personal-budget"
+  ],
+  "mcpTools": []
+}

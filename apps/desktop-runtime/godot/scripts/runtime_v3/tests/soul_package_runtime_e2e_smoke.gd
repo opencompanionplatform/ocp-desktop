@@ -28,6 +28,7 @@ func _run() -> void:
 		"schema": "soul/1",
 		"mode": "custom",
 		"source": "studio-custom-v1",
+		"relationshipArchetype": "mentor",
 		"identity": {
 			"name": "Soul E2E",
 			"descriptions": {
@@ -100,12 +101,15 @@ func _run() -> void:
 	var profile_traits: Dictionary = profile_traits_value if profile_traits_value is Dictionary else {}
 	var parse_ok: bool = str(profile.get("schema", "")) == "soul/1" \
 		and str(profile.get("mode", "")) == "custom" \
+		and str(profile.get("relationshipArchetype", "")) == "mentor" \
 		and is_equal_approx(float(profile_traits.get("warmth", 0.0)), 0.9) \
 		and str(profile.get("customText", "")).contains("never intrusive")
 	var prompt_ok: bool = prompt.contains("A warm, playful and proactive desktop companion") \
 		and prompt.contains("Custom SOUL.md notes") \
 		and prompt.contains("never intrusive") \
 		and prompt.contains("use 1 to 4 short sentences") \
+		and prompt.contains("Relationship archetype=mentor") \
+		and prompt.contains("never grants capabilities") \
 		and prompt.contains("warmth=0.90")
 	var behavior_ok: bool = float(tuned.get("walk_seconds", 0.0)) > 11.0 \
 		and float(tuned.get("rest_seconds", 99.0)) < 18.0 \

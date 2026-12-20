@@ -7,6 +7,7 @@ function candidateBridge(scope) {
   if (!bridge || typeof bridge !== "object") return null;
   const required = [
     "getEnvironment",
+    "requestDesktopHandoff",
     "beginOAuth",
     "openOAuth",
     "waitOAuth",
@@ -16,6 +17,7 @@ function candidateBridge(scope) {
     "getSigningIdentity",
     "provisionSigningIdentity",
     "signPackageDraft",
+    "authRequest",
     "cloudRequest",
     "uploadPresigned",
     "revealLastOutput",
@@ -67,6 +69,49 @@ export async function signPackageWithDesktop(blob, bridge = getDesktopStudioBrid
   const bytes = result.bytes instanceof Uint8Array ? result.bytes : new Uint8Array(result.bytes);
   if (bytes.byteLength < 1 || bytes.byteLength > MAX_PACKAGE_BYTES) throw new Error("Desktop signer returned invalid package");
   return new Blob([bytes], { type: "application/octet-stream" });
+}
+
+export function createDesktopCreatorAuthFetch(supabaseUrl, bridge = getDesktopStudioBridge(), fallbackFetch = fetch) {
+  if (!bridge || typeof bridge.authRequest !== "function") return fallbackFetch;
+  const base = new URL(supabaseUrl);
+
+  return async (resource, init = {}) => {
+    const requestUrl = resource instanceof Request ? resource.url : String(resource);
+    const url = new URL(requestUrl);
+    if (url.origin !== base.origin || !url.pathname.startsWith("/auth/v1/")) {
+      throw new Error("Desktop Studio Auth request is not allowlisted");
+    }
+
+    const method = String(init.method || (resource instanceof Request ? resource.method : "GET")).toUpperCase();
+    if (method !== "GET" && method !== "POST") throw new Error("Desktop Studio Auth method is not allowlisted");
+
+    const headers = new Headers(resource instanceof Request ? resource.headers : undefined);
+    new Headers(init.headers || {}).forEach((value, key) => headers.set(key, value));
+    let body = init.body == null
+      ? null
+      : typeof init.body === "string"
+        ? init.body
+        : (() => { throw new TypeError("Desktop Studio Auth request body must be JSON text"); })();
+    if (body === null && resource instanceof Request && method !== "GET") {
+      const requestBody = await resource.clone().text();
+      body = requestBody.length > 0 ? requestBody : null;
+    }
+
+    const result = await bridge.authRequest({
+      url: url.toString(),
+      method,
+      apiKey: headers.get("apikey") || "",
+      authorization: headers.get("authorization"),
+      contentType: headers.get("content-type"),
+      xClientInfo: headers.get("x-client-info"),
+      body,
+    });
+
+    return new Response(result.bodyText, {
+      status: result.status,
+      headers: { "content-type": result.contentType || "application/json" },
+    });
+  };
 }
 
 export function createDesktopCreatorCloudFetch(cloudApiUrl, bridge = getDesktopStudioBridge(), fallbackFetch = fetch) {
@@ -141,4 +186,34 @@ export async function revealDesktopStudioOutput(bridge = getDesktopStudioBridge(
 
 export async function installDesktopStudioBuildToRuntime(bridge = getDesktopStudioBridge()) {
   return bridge ? await bridge.installLastBuildToRuntime() : null;
+}
+
+export async function installDesktopSignedSkillToRuntime(expectedSha256, bridge = getDesktopStudioBridge()) {
+  if (!bridge || typeof bridge.installLastSignedSkillToRuntime !== "function") return null;
+  if (typeof expectedSha256 !== "string" || !/^[0-9a-f]{64}$/i.test(expectedSha256)) throw new TypeError("signed Skill digest is invalid");
+  return await bridge.installLastSignedSkillToRuntime({ expectedSha256: expectedSha256.toLowerCase() });
+}
+
+export async function startDesktopSkillRuntimeTest(input, bridge = getDesktopStudioBridge()) {
+  if (!bridge || typeof bridge.startSkillRuntimeTest !== "function") return null;
+  if (!input || typeof input !== "object") throw new TypeError("Skill Runtime test input is invalid");
+  return await bridge.startSkillRuntimeTest(input);
+}
+
+export async function invokeDesktopSkillRuntimeTest(input, bridge = getDesktopStudioBridge()) {
+  if (!bridge || typeof bridge.invokeSkillRuntimeTest !== "function") return null;
+  if (!input || typeof input !== "object") throw new TypeError("Skill Runtime invocation input is invalid");
+  return await bridge.invokeSkillRuntimeTest(input);
+}
+
+export async function respondDesktopSkillRuntimeConsent(input, bridge = getDesktopStudioBridge()) {
+  if (!bridge || typeof bridge.respondSkillRuntimeConsent !== "function") return null;
+  if (!input || typeof input !== "object") throw new TypeError("Skill Runtime consent input is invalid");
+  return await bridge.respondSkillRuntimeConsent(input);
+}
+
+export async function cancelDesktopSkillRuntimeTest(sessionId, bridge = getDesktopStudioBridge()) {
+  if (!bridge || typeof bridge.cancelSkillRuntimeTest !== "function") return null;
+  if (typeof sessionId !== "string" || !sessionId) throw new TypeError("Skill Runtime test session id is invalid");
+  return await bridge.cancelSkillRuntimeTest({ sessionId });
 }

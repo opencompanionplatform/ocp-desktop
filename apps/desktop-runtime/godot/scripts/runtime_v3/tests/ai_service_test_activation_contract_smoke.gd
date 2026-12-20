@@ -6,18 +6,18 @@ const AIServiceScript = preload("res://scripts/runtime_v3/services/ai_service.gd
 
 class FakeBridge:
 	extends Node
-	signal ai_response_received(message_id: String, text: String, provider_id: String, model: String)
+	signal ai_response_received(message_id: String, text: String, provider_id: String, model: String, semantic_emotion_json: String)
 	signal ai_response_failed(message_id: String, error: String, provider_id: String)
 
 	func provider_credential_present(provider_id: String) -> bool:
 		return provider_id == "openai-compatible"
 
-	func request_cloud_ai(message_id: String, _prompt: String, _system_prompt: String, provider_id: String, _base_url: String, model: String, _timeout_seconds: int) -> bool:
+	func request_cloud_ai(message_id: String, _prompt: String, _system_prompt: String, provider_id: String, _base_url: String, model: String, _timeout_seconds: int, _semantic_emotion_enabled: bool) -> bool:
 		call_deferred("_reply", message_id, provider_id, model)
 		return true
 
 	func _reply(message_id: String, provider_id: String, model: String) -> void:
-		ai_response_received.emit(message_id, "OK", provider_id, model)
+		ai_response_received.emit(message_id, "OK", provider_id, model, "")
 
 
 func _initialize() -> void:
@@ -58,6 +58,7 @@ func _run() -> void:
 	var status: Dictionary = service.provider_status()
 	var activated: bool = status.get("provider_id", "") == "openai-compatible" \
 		and bool(status.get("configured", false)) \
+		and bool(status.get("reachable", false)) \
 		and context.settings.get("ai_provider_id", "") == "openai-compatible" \
 		and context.settings.get("ai_model", "") == "activation-model"
 	var connection_ok := false

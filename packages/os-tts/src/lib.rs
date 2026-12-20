@@ -205,6 +205,7 @@ fn synthesize_windows(text: &str, preference: &VoicePreference) -> Result<Vec<u8
 
     let bytes = std::fs::read(&out_path).map_err(|e| TtsError::Io(e.to_string()))?;
     let _ = std::fs::remove_file(&out_path); // best-effort cleanup
+    verify_rendered_wav(&bytes)?;
     Ok(bytes)
 }
 
@@ -227,6 +228,19 @@ fn wait_for_child(
             return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Reject a header-only WAV even when the OS synthesizer returns success.
+/// The 46-byte zero-sample RIFF produced by System.Speech must never be
+/// published as a playable audio reference or mask a cloud-provider failure.
+#[cfg(any(windows, test))]
+fn verify_rendered_wav(wav: &[u8]) -> Result<(), TtsError> {
+    match wav_duration_ms(wav) {
+        Some(duration_ms) if duration_ms > 0 => Ok(()),
+        _ => Err(TtsError::SynthesisFailed(
+            "Windows voice generated a WAV without playable audio samples".to_owned(),
+        )),
     }
 }
 
@@ -256,6 +270,11 @@ pub fn wav_duration_ms(wav: &[u8]) -> Option<u32> {
                 wav[data_start + 11],
             ]));
         } else if id == b"data" {
+            // A declared data length larger than the file means an incomplete
+            // write. Do not mistake the header's claim for playable samples.
+            if data_start.checked_add(size)? > wav.len() {
+                return None;
+            }
             data_len = Some(size as u32);
         }
         // RIFF chunks are word-aligned: an odd size carries one pad byte.
@@ -311,6 +330,16 @@ mod tests {
             None,
             "a zero byte-rate can't yield a duration"
         );
+    }
+
+    #[test]
+    fn os_voice_rejects_header_only_and_truncated_wavs() {
+        assert!(verify_rendered_wav(&craft_wav(44_100, 0)).is_err());
+        assert!(verify_rendered_wav(&craft_wav(44_100, 44_100)).is_ok());
+        let mut incomplete = craft_wav(44_100, 44_100);
+        incomplete.truncate(44);
+        assert_eq!(wav_duration_ms(&incomplete), None);
+        assert!(verify_rendered_wav(&incomplete).is_err());
     }
 
     #[cfg(windows)]

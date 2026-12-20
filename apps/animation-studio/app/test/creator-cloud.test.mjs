@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { analyzeCreatorCloudVersionConflict, buildWebStudioOAuthRedirect, createStudioCreatorCloud, createStudioCreatorIdentity, readCreatorCloudConfig, readWebStudioOAuthCallback } from "../src/creator-cloud.js";
+import { analyzeCreatorCloudVersionConflict, buildWebStudioOAuthRedirect, createStudioCreatorCloud, createStudioCreatorIdentity, readCreatorCloudConfig, readWebStudioOAuthCallback, resolveExactCreatorCloudSubmission } from "../src/creator-cloud.js";
 import {
   characterScaleDeviation,
   computeSourceCropPlacement,
@@ -45,6 +45,43 @@ test("C6 Creator version preflight allows a new version and skips unrelated subm
   assert.equal(conflict, null);
 });
 
+test("Skill publication resumes the same review-ready signed archive instead of forcing a version bump", () => {
+  const sha256 = "7".repeat(64);
+  const submission = {
+    submissionId: SUBMISSION_ID,
+    packageId: "skill.thai-english-translator",
+    version: "1.0.0",
+    status: "review-ready",
+    archiveSha256: sha256,
+    sizeBytes: 3486,
+  };
+  const result = resolveExactCreatorCloudSubmission([submission], {
+    packageId: submission.packageId,
+    version: submission.version,
+    archiveSha256: sha256,
+    sizeBytes: 3486,
+  });
+  assert.equal(result.decision, "resume");
+  assert.equal(result.submission, submission);
+});
+
+test("Skill publication treats reused version with different signed bytes as a real conflict", () => {
+  const result = resolveExactCreatorCloudSubmission([{
+    submissionId: SUBMISSION_ID,
+    packageId: "skill.thai-english-translator",
+    version: "1.0.0",
+    status: "review-ready",
+    archiveSha256: "8".repeat(64),
+    sizeBytes: 3486,
+  }], {
+    packageId: "skill.thai-english-translator",
+    version: "1.0.0",
+    archiveSha256: "9".repeat(64),
+    sizeBytes: 3486,
+  });
+  assert.equal(result.decision, "conflict");
+});
+
 test("C6 Studio version conflict UI exposes the suggested patch action", () => {
   const source = readFileSync(new URL("../src/main.jsx", import.meta.url), "utf8");
   assert.match(source, /Suggested next version: \{creatorVersionConflict\.suggestedVersion\}/);
@@ -67,6 +104,67 @@ test("C6 Animation Studio accepts only browser-safe Creator Cloud URLs", () => {
   }), /HTTPS or local HTTP/);
 });
 
+
+test("Creator Cloud getSession refreshes an expired persisted Supabase session before projection", async () => {
+  const calls = [];
+  const expired = {
+    access_token: "expired-access-token",
+    expires_at: Math.floor(Date.now() / 1000) - 5,
+    user: { id: "22222222-2222-4222-8222-222222222222", email: "creator@example.com", user_metadata: {}, app_metadata: { provider: "google" } },
+  };
+  const refreshed = {
+    ...expired,
+    access_token: "refreshed-access-token",
+    expires_at: Math.floor(Date.now() / 1000) + 3600,
+  };
+  const identity = createStudioCreatorIdentity({
+    supabaseUrl: "https://example.supabase.co",
+    supabaseAnonKey: "public-anon-key",
+  }, () => ({
+    auth: {
+      async getSession() { calls.push("get"); return { data: { session: expired }, error: null }; },
+      async refreshSession() { calls.push("refresh"); return { data: { session: refreshed }, error: null }; },
+    },
+  }), async () => jsonResponse({ external: {} }));
+
+  const session = await identity.getSession();
+  assert.equal(session.accessToken, "refreshed-access-token");
+  assert.deepEqual(calls, ["get", "refresh"]);
+});
+
+test("Creator Cloud redeems only the one-time Desktop grant into the Studio-owned persisted Supabase session", async () => {
+  const calls = [];
+  const projected = {
+    access_token: "studio-session-access-token",
+    refresh_token: "studio-session-refresh-token",
+    expires_at: Math.floor(Date.now() / 1000) + 3600,
+    user: {
+      id: "33333333-3333-4333-8333-333333333333",
+      email: "creator@example.com",
+      user_metadata: {},
+      app_metadata: { provider: "google" },
+    },
+  };
+  const identity = createStudioCreatorIdentity({
+    supabaseUrl: "https://example.supabase.co",
+    supabaseAnonKey: "public-anon-key",
+  }, () => ({
+    auth: {
+      async verifyOtp(input) {
+        calls.push(input);
+        return { data: { session: projected }, error: null };
+      },
+    },
+  }), async () => jsonResponse({ external: {} }));
+
+  const grant = "g".repeat(48);
+  const session = await identity.redeemDesktopHandoff(grant);
+  assert.equal(session.accessToken, "studio-session-access-token");
+  assert.deepEqual(calls, [{
+    type: "magiclink",
+    token_hash: grant,
+  }]);
+});
 
 test("C6 Animation Studio OAuth uses a popup-safe non-redirect authorization URL", async () => {
   const calls = [];
@@ -185,6 +283,27 @@ test("C6 Animation Studio sends effect.* uploads as effect-pack", async () => {
   assert.equal(result.status, "validated");
   const authorization = calls.find((call) => call.url.endsWith("/v1/creator/uploads"));
   assert.equal(JSON.parse(authorization.options.body).packageType, "effect-pack");
+});
+
+test("PHASE7-7.8 Animation Studio sends skill.* uploads explicitly as skill", async () => {
+  const calls = [];
+  const client = createStudioCreatorCloud({
+    cloudApiUrl: "https://api.example/cloud-api",
+  }, async (url, options = {}) => {
+    calls.push({ url: String(url), options });
+    if (String(url).endsWith("/v1/creator/uploads")) {
+      return jsonResponse({ submission: { submissionId: SUBMISSION_ID }, upload: { url: "https://r2.example/private-upload?signature=ok" } }, 201);
+    }
+    if (String(url).startsWith("https://r2.example/")) return new Response(null, { status: 200 });
+    if (String(url).endsWith(`/${SUBMISSION_ID}/complete`)) return jsonResponse({ submission: { submissionId: SUBMISSION_ID, status: "uploaded" } });
+    if (String(url).endsWith(`/${SUBMISSION_ID}/validate`)) return jsonResponse({ submission: { submissionId: SUBMISSION_ID, packageId: "skill.demo-skill", packageType: "skill", version: "1.0.0", status: "validated" } });
+    throw new Error(`unexpected URL ${url}`);
+  });
+  const blob = new Blob([new Uint8Array([1, 2, 3])], { type: "application/octet-stream" });
+  const result = await client.uploadAndValidate(ACCESS, blob, "skill.demo-skill", "1.0.0");
+  assert.equal(result.status, "validated");
+  const authorization = calls.find((call) => call.url.endsWith("/v1/creator/uploads"));
+  assert.equal(JSON.parse(authorization.options.body).packageType, "skill");
 });
 
 test("C6 Animation Studio retries validation without re-uploading the package", async () => {

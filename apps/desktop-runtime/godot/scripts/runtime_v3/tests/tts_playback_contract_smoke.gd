@@ -37,6 +37,11 @@ func _run() -> void:
 	holder.add_child(bus)
 	holder.add_child(service)
 	holder.add_child(bridge)
+	var failed_payloads: Array[Dictionary] = []
+	bus.event_published.connect(func(topic: StringName, payload: Dictionary):
+		if topic == &"tts.failed":
+			failed_payloads.append(payload.duplicate(true))
+	)
 	service.configure(context, bus)
 	service.start()
 	service.bind_bridge(bridge)
@@ -49,10 +54,52 @@ func _run() -> void:
 	})
 	await process_frame
 	await process_frame
-	var ok: bool = bridge.reports.size() == 1 \
+
+	var zero_stream := AudioStreamWAV.new()
+	zero_stream.format = AudioStreamWAV.FORMAT_16_BITS
+	zero_stream.mix_rate = 16000
+	zero_stream.stereo = false
+	zero_stream.data = PackedByteArray()
+	var valid_stream := AudioStreamWAV.new()
+	valid_stream.format = AudioStreamWAV.FORMAT_16_BITS
+	valid_stream.mix_rate = 16000
+	valid_stream.stereo = false
+	var valid_pcm := PackedByteArray()
+	valid_pcm.resize(3200)
+	valid_stream.data = valid_pcm
+	var zero_duration_rejected := not service._is_playable_whole_clip_stream(zero_stream)
+	var valid_duration_accepted := service._is_playable_whole_clip_stream(valid_stream)
+
+	var before_credential_failure := failed_payloads.size()
+	service._playback = {
+		"speech_id": "credential-rejected",
+		"message_id": "msg-credential-rejected",
+		"route_reason": "",
+		"final": true,
+	}
+	service._route_reasons["credential-rejected"] = "provider-credential-required"
+	service._on_bridge_speech_finished("credential-rejected", "default", "tts-unavailable")
+	var credential_reason_preserved := failed_payloads.size() == before_credential_failure + 1 \
+		and str(failed_payloads[-1].get("reason_code", "")) == "provider-credential-required"
+
+	var before_default_failure := failed_payloads.size()
+	service._playback = {
+		"speech_id": "unknown-failure",
+		"message_id": "msg-unknown-failure",
+		"route_reason": "",
+		"final": true,
+	}
+	service._on_bridge_speech_finished("unknown-failure", "default", "tts-unavailable")
+	var default_reason_preserved := failed_payloads.size() == before_default_failure + 1 \
+		and str(failed_payloads[-1].get("reason_code", "")) == "tts-unavailable"
+
+	var ok: bool = credential_reason_preserved and default_reason_preserved \
+		and bridge.reports.size() == 1 \
 		and bridge.reports[0].get("speech_id") == "speech-contract" \
-		and bridge.reports[0].get("outcome") == "tts-unavailable"
-	print("[TTS-PLAYBACK-CONTRACT] reports=", bridge.reports.size(), " outcome=", bridge.reports[0].get("outcome", "") if bridge.reports.size() > 0 else "", " ok=", ok)
+		and bridge.reports[0].get("outcome") == "tts-unavailable" \
+		and zero_duration_rejected \
+		and valid_duration_accepted
+	print("[TTS-PLAYBACK-CONTRACT] reports=", bridge.reports.size(), " outcome=", bridge.reports[0].get("outcome", "") if bridge.reports.size() > 0 else "", " zero_duration_rejected=", zero_duration_rejected, " valid_duration_accepted=", valid_duration_accepted, " credential_reason_preserved=", credential_reason_preserved, " default_reason_preserved=", default_reason_preserved, " ok=", ok)
 	service.stop()
 	holder.free()
 	quit(0 if ok else 1)

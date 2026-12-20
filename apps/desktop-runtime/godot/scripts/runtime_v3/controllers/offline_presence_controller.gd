@@ -2,6 +2,8 @@ extends "res://scripts/runtime_v3/controllers/runtime_controller.gd"
 class_name RuntimeV3OfflinePresenceController
 
 const LocalBehaviorCatalogScript = preload("res://scripts/runtime_v3/core/local_behavior_catalog.gd")
+const QaMovementWorkload = preload("res://scripts/runtime_v3/core/qa_movement_workload.gd")
+var qa_movement_workload := false
 
 # Local-only, deterministic companion activity. This controller deliberately
 # emits presentation requests only: it never moves the character, opens a
@@ -45,6 +47,7 @@ var embodiment_ambient_interval_scale := 1.0
 func start() -> void:
 	if event_bus == null:
 		return
+	qa_movement_workload = QaMovementWorkload.enabled()
 	presence_was_enabled = _is_enabled()
 	if context != null and not context.context_changed.is_connected(_on_context_changed):
 		context.context_changed.connect(_on_context_changed)
@@ -87,6 +90,10 @@ func stop() -> void:
 
 
 func _process(delta: float) -> void:
+	# Only this diagnostic workload suppresses ambient sit/sleep scheduling.
+	# Manual and normal production behavior retain their existing rules.
+	if qa_movement_workload:
+		return
 	if user_action_hold_seconds > 0.0:
 		user_action_hold_seconds = maxf(0.0, user_action_hold_seconds - delta)
 	if not _is_allowed():
@@ -166,6 +173,12 @@ func _is_allowed() -> bool:
 		return false
 	if context == null:
 		return false
+	# Quiet Hours is the user's global silence window for autonomous companion
+	# presentation. Proactive offers are already blocked by the Kernel; apply the
+	# same boundary to local/offline presence so a generic status bubble cannot
+	# leak through while Meeting Notes is correctly suppressed.
+	if _is_quiet_hours_active():
+		return false
 	# Embodiment coordinates higher-level body ownership. Ambient presentation
 	# only runs in the idle body mode; thinking/speaking/reaction/interaction and
 	# locomotion keep their existing dedicated authorities.
@@ -179,9 +192,26 @@ func _is_allowed() -> bool:
 	# Offline Presence must not inject local presentation during that interval;
 	# it may resume only after Chat presentation releases ownership.
 	var runtime_config: Dictionary = context.runtime_config if context.get("runtime_config") is Dictionary else {}
-	if bool(runtime_config.get("chat_presentation_active", false)) or bool(runtime_config.get("chat_focus_active", false)):
+	if bool(runtime_config.get("chat_presentation_active", false)) or bool(runtime_config.get("chat_focus_active", false)) or bool(runtime_config.get("pet_mini_chat_active", false)):
 		return false
 	return not bool(context.window.get("hidden_to_tray", false))
+
+
+func _is_quiet_hours_active(local_minute_of_day: int = -1) -> bool:
+	if context == null or not bool(context.settings.get("proactive_quiet_hours_enabled", false)):
+		return false
+	var start_minute := clampi(int(context.settings.get("proactive_quiet_start_minute", 1320)), 0, 1439)
+	var end_minute := clampi(int(context.settings.get("proactive_quiet_end_minute", 420)), 0, 1439)
+	if start_minute == end_minute:
+		return true
+	var minute := local_minute_of_day
+	if minute < 0:
+		var local_time := Time.get_time_dict_from_system()
+		minute = int(local_time.get("hour", 0)) * 60 + int(local_time.get("minute", 0))
+	minute = clampi(minute, 0, 1439)
+	if start_minute < end_minute:
+		return minute >= start_minute and minute < end_minute
+	return minute >= start_minute or minute < end_minute
 
 
 func _is_enabled() -> bool:
@@ -268,7 +298,7 @@ func _can_present_reaction() -> bool:
 	if last_movement_state != "stationary" or last_surface_kind != "desktop_floor":
 		return false
 	var runtime_config: Dictionary = context.runtime_config if context.get("runtime_config") is Dictionary else {}
-	if bool(runtime_config.get("chat_presentation_active", false)) or bool(runtime_config.get("chat_focus_active", false)):
+	if bool(runtime_config.get("chat_presentation_active", false)) or bool(runtime_config.get("chat_focus_active", false)) or bool(runtime_config.get("pet_mini_chat_active", false)):
 		return false
 	return not bool(context.window.get("hidden_to_tray", false))
 

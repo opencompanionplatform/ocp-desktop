@@ -54,6 +54,45 @@ func show_bubble(text: String, duration: float = 4.0) -> void:
 	event_bus.publish(&"bubble.requested", {"text": text, "duration": duration})
 
 
+## Opt-in 0.5E adapter for the neutral ocp.presentation/1 data contract.
+## No presenter process/LLM runs here. All UI ownership and user settings
+## remain with the existing bubble controller / NativeHostLifecycle.
+func show_semantic_presentation(presentation: Dictionary) -> bool:
+	if not is_instance_valid(context) or not is_instance_valid(event_bus):
+		return false
+	if str(presentation.get("schema", "")) != "ocp.presentation/1":
+		return false
+	var target_id: String = str(presentation.get("characterId", "")).strip_edges()
+	var active_id: String = str(context.character.get("id", "")).strip_edges()
+	if target_id.is_empty() or active_id.is_empty() or target_id != active_id:
+		return false
+	var text_value: Variant = presentation.get("text", null)
+	if not (text_value is String):
+		return false
+	var content: String = str(text_value).strip_edges()
+	if content.is_empty() or content.length() > 320 or content.contains("<") or content.contains(">"):
+		return false
+	var duration_value: Variant = presentation.get("durationMs", null)
+	if not (duration_value is int or duration_value is float):
+		return false
+	var raw_ms: float = float(duration_value)
+	if not is_finite(raw_ms) or raw_ms < 1000.0 or raw_ms > 10000.0 or raw_ms != floorf(raw_ms):
+		return false
+	var duration_ms: int = int(raw_ms)
+	var locale: String = str(presentation.get("locale", "")).strip_edges()
+	if locale not in ["th", "en"]:
+		return false
+	event_bus.publish(&"bubble.requested", {
+		"text": content,
+		"duration": float(duration_ms) / 1000.0,
+		"durationMs": duration_ms,
+		"source": "semantic-presenter",
+		"characterId": target_id,
+		"locale": locale,
+	})
+	return true
+
+
 func show_notification(text: String, duration: float = 3.0) -> void:
 	event_bus.publish(&"notification.requested", {"text": text, "duration": duration})
 

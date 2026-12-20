@@ -2,15 +2,17 @@ import { StrictMode, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import JSZip from "jszip";
 import { exportStorePreview } from "./features/character/store-preview-export.js";
-import { buildSoulProfile, renderSoulMarkdown, SOUL_TRAIT_KEYS } from "./features/character/soul-profile.js";
+import { buildSoulProfile, renderSoulMarkdown, SOUL_TRAIT_KEYS, RELATIONSHIP_ARCHETYPES } from "./features/character/soul-profile.js";
 import { adaptiveConnectedGreenShadowCleanup } from "./features/character/cleanup-v4.js";
 import { unmixConnectedScreenColor } from "./features/character/cleanup-v5.js";
 import { autoSolidBackgroundMatte, estimateEdgeBackgroundKey, isClassicGreenKey } from "./features/character/cleanup-v6.js";
 import { hexToKeyColor, keyColorToHex, normalizeKeyColor, resolveCleanupKeyColor } from "./features/character/cleanup-v7.js";
 import StudioTopbar from "./components/StudioTopbar.jsx";
 import WorkflowSidebar from "./components/WorkflowSidebar.jsx";
-import { readSpriteFxAccess } from "./config/feature-flags.js";
+import CreatorReadinessCard from "./components/CreatorReadinessCard.jsx";
+import { readSkillStudioAccess, readSpriteFxAccess } from "./config/feature-flags.js";
 import { installStudioDomLocalization, readStudioLocale } from "./i18n/studio-i18n.js";
+import SkillStudio from "./features/skill/SkillStudio.jsx";
 import SpriteSheetEffectStudio from "./features/sprite-fx/SpriteSheetEffectStudio.jsx";
 import { ANIMATION_NAMES, ANIMATION_PROFILES, BUILTIN_ANIMATION_NAMES, OPTIONAL_ANIMATION_NAMES, MAX_SPRITE_FRAMES, SUPPORTED_PLAYBACK_FPS, animationProfileFor, framesFor, inferAnimationName, labelFor, normalizeSourceName } from "./features/character/catalog.js";
 import { buildWebStudioOAuthRedirect, checkCreatorCloudPackageIdentity, creatorCloudReady, creatorIdentity, creatorPortalUrl, createCreatorCloudWorkspace, findCreatorCloudProfile, findPendingCreatorCloudSubmission, getCreatorCloudProfile, linkCreatorCloudDesktopSigner, listCreatorCloudPublishers, preflightCreatorCloudVersion, readWebStudioOAuthCallback, releaseCreatorCloudPackageIdentity, reserveCreatorCloudPackageIdentity, signArchiveForCreatorCloud, submitCreatorCloudForReview, uploadSignedArchiveToCreatorCloud, validateCreatorCloudSubmission } from "./creator-cloud.js";
@@ -39,6 +41,8 @@ import {
   savePackageToDesktop,
   saveProjectToDesktop,
 } from "./desktop-bridge.js";
+import { isCloudVerificationRecent } from "./features/character/creator-readiness.js";
+import { readVerifiedCreatorPublishers, createCreatorCloudRequestGuard, createCreatorCloudExplicitAuthCoordinator, applyCurrentCreatorCloudResult, readCurrentDesktopEnvironment, createDesktopEnvironmentReadGate } from "./features/character/creator-cloud-verification.js";
 import "./styles.css";
 
 const STEPS = ["Project", "Import videos", "Timing & frames", "Clean & anchor", "Sheet composer", "Preview & QA", "Build .ocp"];
@@ -363,7 +367,7 @@ async function audioBlobForClip(clip, project) {
 }
 
 const PROJECT_STORAGE_KEY = "ocp.animation-studio.project.v1";
-const PROJECT_FILE_VERSION = 11;
+const PROJECT_FILE_VERSION = 13;
 const CURRENT_CHARACTER_SCHEMA = "character/3";
 const CHARACTER_LICENSE_OPTIONS = [
   { value: "All-Rights-Reserved", label: "All Rights Reserved" },
@@ -440,6 +444,9 @@ function defaultProject() {
     descriptionEn: "",
     descriptionTh: "",
     soulMode: "auto",
+    relationshipArchetype: "companion",
+    expressionPresentation: "body-animation",
+    expressionOffsetPx: [0, 0],
     soulTraits: {},
     soulCustomMarkdown: "",
     author: "",
@@ -452,7 +459,7 @@ function defaultProject() {
 }
 
 function normalizeProjectSnapshot(snapshot) {
-  if (!snapshot?.project || ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, PROJECT_FILE_VERSION].includes(snapshot.projectFileVersion)) return null;
+  if (!snapshot?.project || ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, PROJECT_FILE_VERSION].includes(snapshot.projectFileVersion)) return null;
   if (snapshot.projectFileVersion === PROJECT_FILE_VERSION) return snapshot;
 
   // v1/v2 projects predate duration-driven frame counts and voice metadata.
@@ -467,6 +474,9 @@ function normalizeProjectSnapshot(snapshot) {
       descriptionEn: String(snapshot.project.descriptionEn ?? snapshot.project.description ?? ""),
       descriptionTh: String(snapshot.project.descriptionTh ?? ""),
       soulMode: ["auto", "guided", "custom"].includes(snapshot.project.soulMode) ? snapshot.project.soulMode : "auto",
+      relationshipArchetype: RELATIONSHIP_ARCHETYPES.includes(snapshot.project.relationshipArchetype) ? snapshot.project.relationshipArchetype : "companion",
+      expressionPresentation: ["body-animation", "full-character", "face-overlay"].includes(snapshot.project.expressionPresentation) ? snapshot.project.expressionPresentation : "body-animation",
+      expressionOffsetPx: Array.isArray(snapshot.project.expressionOffsetPx) && snapshot.project.expressionOffsetPx.length >= 2 ? [Number(snapshot.project.expressionOffsetPx[0]) || 0, Number(snapshot.project.expressionOffsetPx[1]) || 0] : [0, 0],
       soulTraits: snapshot.project.soulTraits && typeof snapshot.project.soulTraits === "object" ? { ...snapshot.project.soulTraits } : {},
       soulCustomMarkdown: String(snapshot.project.soulCustomMarkdown ?? ""),
       publisherLocked: snapshot.project.publisherLocked === true,
@@ -1931,6 +1941,33 @@ function buildCharacterJson(clips, project, audioAvailableNames = null, thumbnai
       })
   );
 
+  const expressionPresentation = ["body-animation", "full-character", "face-overlay"].includes(project.expressionPresentation)
+    ? project.expressionPresentation
+    : "body-animation";
+  const expressionOffsetPx = Array.isArray(project.expressionOffsetPx) && project.expressionOffsetPx.length >= 2
+    ? [Math.round(Number(project.expressionOffsetPx[0]) || 0), Math.round(Number(project.expressionOffsetPx[1]) || 0)]
+    : [0, 0];
+  const expressions = {};
+  if (expressionPresentation !== "body-animation") {
+    for (const name of ["happy", "sad", "angry", "surprised"]) {
+      const clip = animations[name];
+      if (!clip || !Array.isArray(clip.frames) || clip.frames.length === 0) continue;
+      expressions[name] = {
+        ...(clip.sprite ? { sprite: clip.sprite } : {}),
+        frames: [...clip.frames],
+        presentation: expressionPresentation,
+        offsetPx: [...expressionOffsetPx],
+      };
+      // Face-only artwork must never be selected as the body animation. Full
+      // character expressions retain the legacy clip for packages that want a
+      // one-shot reaction before the resting expression replacement.
+      if (expressionPresentation === "face-overlay") {
+        delete animations[name];
+        delete animationFallbacks[name];
+      }
+    }
+  }
+
   const visualBase = { contentBounds: [0, 0, 1, 1], hitTestBounds: [0, 0, 1, 1], scale: 1, offset: [0, 0] };
   return {
     schema: CURRENT_CHARACTER_SCHEMA,
@@ -1961,6 +1998,7 @@ function buildCharacterJson(clips, project, audioAvailableNames = null, thumbnai
     },
     sprites: usable.map((clip) => ({ id: clip.name, path: "assets/" + clip.name + spriteAssetExtension(project), frameSize: [FRAME_WIDTH, FRAME_HEIGHT] })),
     animations,
+    expressions,
     animationFallbacks,
     animationRoles,
     actions,
@@ -2018,6 +2056,15 @@ function App() {
     ? "Loaded the last local Character Project. Source videos must be re-imported after a browser restart. Timing profiles use duration-driven Character/3 framing."
     : "Create a Character Project or import the " + SOURCE_ANIMATION_COUNT + " source videos. Progress: 0/" + SOURCE_ANIMATION_COUNT + " sources, 0/" + SOURCE_ANIMATION_COUNT + " sheets.");
   const [creatorCloudSession, setCreatorCloudSession] = useState(null);
+  const [creatorCloudVerifiedAt, setCreatorCloudVerifiedAt] = useState(0);
+  const creatorCloudRequestGuardRef = useRef(null);
+  if (!creatorCloudRequestGuardRef.current) creatorCloudRequestGuardRef.current = createCreatorCloudRequestGuard();
+  const desktopEnvironmentReadGateRef = useRef(null);
+  if (!desktopEnvironmentReadGateRef.current) desktopEnvironmentReadGateRef.current = createDesktopEnvironmentReadGate(() => creatorCloudRequestGuardRef.current.epoch());
+  const creatorCloudExplicitAuthRef = useRef(null);
+  if (!creatorCloudExplicitAuthRef.current) creatorCloudExplicitAuthRef.current = createCreatorCloudExplicitAuthCoordinator(creatorCloudRequestGuardRef.current);
+  const [, setCloudVerificationClock] = useState(Date.now());
+  useEffect(() => { const timer = window.setInterval(() => setCloudVerificationClock(Date.now()), 30000); return () => window.clearInterval(timer); }, []);
   const [creatorCloudPublishers, setCreatorCloudPublishers] = useState([]);
   const [creatorCloudProfile, setCreatorCloudProfile] = useState(null);
   const [creatorCloudState, setCreatorCloudState] = useState(() => creatorCloudReady
@@ -2031,6 +2078,7 @@ function App() {
   const [desktopEnvironment, setDesktopEnvironment] = useState(null);
   const [desktopActionBusy, setDesktopActionBusy] = useState("");
   const spriteFx = useMemo(() => readSpriteFxAccess(import.meta.env, creatorCloudProfile), [creatorCloudProfile]);
+  const skillStudio = useMemo(() => readSkillStudioAccess(import.meta.env, creatorCloudProfile), [creatorCloudProfile]);
   const active = clips[activeName];
   const animationNames = useMemo(() => animationNamesForClips(clips), [clips]);
   const readyCount = useMemo(() => Object.values(clips).filter((clip) => clip.sheet).length, [clips]);
@@ -2099,7 +2147,8 @@ function App() {
 
   useEffect(() => {
     if (studioMode === "sprite-fx" && !spriteFx.visible) setStudioMode("character");
-  }, [studioMode, spriteFx.visible]);
+    if (studioMode === "skill" && !skillStudio.visible) setStudioMode("character");
+  }, [studioMode, spriteFx.visible, skillStudio.visible]);
 
   useEffect(() => {
     try {
@@ -2132,27 +2181,28 @@ function App() {
   useEffect(() => {
     if (!desktopBridge) return undefined;
     let active = true;
-    readDesktopStudioEnvironment(desktopBridge)
-      .then((environment) => { if (active) setDesktopEnvironment(environment); })
-      .catch(() => { if (active) setDesktopEnvironment(null); });
-    return () => { active = false; };
+    void refreshDesktopEnvironment(() => active).catch(() => null);
+    return () => { active = false; desktopEnvironmentReadGateRef.current.invalidate(); };
   }, [desktopBridge]);
 
   useEffect(() => {
     if (!creatorIdentity) return undefined;
     let active = true;
     const wait = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
-    const readWithRetry = async (label, operation) => {
+    const readWithRetry = async (label, operation, isCurrent = () => active) => {
       let lastError = null;
       const delays = [250, 700, 1500];
       for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+        if (!active || !isCurrent()) throw new Error("STALE_CREATOR_LOOKUP");
         try {
-          return await operation();
+          const result = await operation();
+          if (!active || !isCurrent()) throw new Error("STALE_CREATOR_LOOKUP");
+          return result;
         } catch (error) {
           lastError = error;
           const retryable = error && typeof error === "object" && (Number(error.status) >= 500 || error.code === "service_unavailable");
-          if (!retryable || attempt === delays.length) throw error;
-          if (active) {
+          if (!active || !isCurrent() || !retryable || attempt === delays.length) throw error;
+          if (active && isCurrent()) {
             setCreatorCloudState((current) => ({
               ...current,
               status: "reconnecting",
@@ -2160,7 +2210,7 @@ function App() {
             }));
           }
           await wait(delays[attempt]);
-          if (!active) throw lastError;
+          if (!active || !isCurrent()) throw new Error("STALE_CREATOR_LOOKUP");
         }
       }
       throw lastError;
@@ -2168,7 +2218,13 @@ function App() {
 
     const sync = async (session) => {
       if (!active) return;
+      const ticket = creatorCloudRequestGuardRef.current.begin(session);
+      const current = () => active && creatorCloudRequestGuardRef.current.isCurrent(ticket);
+      setCreatorCloudVerifiedAt(0);
       setCreatorCloudSession(session);
+      setCreatorCloudPublishers([]);
+      setCreatorCloudProfile(null);
+      setMarketplaceIdentity(null);
       if (!session?.accessToken) {
         setCreatorCloudPublishers([]);
         setCreatorCloudProfile(null);
@@ -2185,9 +2241,9 @@ function App() {
 
       let publishers = [];
       try {
-        publishers = await readWithRetry("Creator publishers", () => readCreatorPublishers(session.accessToken));
+        publishers = await readWithRetry("Creator publishers", () => readCreatorPublishers(session.accessToken, ticket), current);
       } catch (error) {
-        if (!active) return;
+        if (!current()) return;
         setCreatorCloudState((current) => ({
           ...current,
           status: "error",
@@ -2196,7 +2252,7 @@ function App() {
         }));
         return;
       }
-      if (!active) return;
+      if (!current()) return;
       const profile = preferredCreatorPublisher(publishers);
       setCreatorCloudPublishers(publishers);
       setCreatorCloudProfile(profile);
@@ -2206,18 +2262,40 @@ function App() {
       }
       rememberActiveCreatorPublisher(profile);
 
+      // A persisted Creator session is not enough to call this PC ready to
+      // publish. The protected Desktop signer must belong to the active Cloud
+      // Publisher. This also recovers interrupted OAuth/link flows: if sign-in
+      // completed but signer provisioning did not, surface "Link this PC"
+      // instead of incorrectly reporting the Creator session as fully online.
+      if (desktopBridge) {
+        let environment = null;
+        try {
+          environment = await refreshDesktopEnvironment(current);
+        } catch {
+          environment = null;
+        }
+        if (!current()) return;
+        if (!environment?.signingAvailable || environment.signingPublisherId !== profile.publisherId) {
+          setCreatorCloudState({
+            status: "needs-signer",
+            message: `Creator Cloud · ${profile.publisherId} · link this PC to create the protected signing identity`,
+          });
+          return;
+        }
+      }
+
       let pending = null;
       try {
-        pending = await readWithRetry("Creator submissions", () => findPendingCreatorCloudSubmission(session.accessToken, profile.publisherId));
+        pending = await readWithRetry("Creator submissions", () => findPendingCreatorCloudSubmission(session.accessToken, profile.publisherId), current);
       } catch (error) {
-        if (!active) return;
+        if (!current()) return;
         setCreatorCloudState({
           status: "online",
           message: `Creator Cloud · ${profile.publisherId} · submission status temporarily unavailable`,
         });
         return;
       }
-      if (!active) return;
+      if (!current()) return;
 
       if (!pending) {
         setCreatorCloudState({ status: "online", message: `Creator Cloud · ${profile.publisherId}` });
@@ -2240,7 +2318,7 @@ function App() {
       if (pending.status === "validated") {
         const submissionId = pending.submissionId;
         const updateProgress = (progress) => {
-          if (!active) return;
+          if (!current()) return;
           setCreatorCloudState({
             status: progress.stage,
             stage: progress.stage,
@@ -2253,7 +2331,7 @@ function App() {
         };
         try {
           const reviewSubmission = await submitCreatorCloudForReview(session.accessToken, submissionId, updateProgress);
-          if (!active) return;
+          if (!current()) return;
           setCreatorCloudState({
             status: "review-ready",
             stage: "review-ready",
@@ -2264,7 +2342,7 @@ function App() {
             message: `Waiting for C8 moderator review · ${(reviewSubmission.packageId ?? pending.packageId)} v${(reviewSubmission.version ?? pending.version)}`,
           });
         } catch (error) {
-          if (!active) return;
+          if (!current()) return;
           setCreatorCloudState({
             status: "error",
             stage: "submitting-review",
@@ -2294,8 +2372,12 @@ function App() {
 
     const refreshFromOAuthPopup = (event) => {
       if (event.origin !== window.location.origin || event.data?.type !== "ocp:creator-oauth-complete") return;
-      creatorIdentity.getSession().then(sync).catch((error) => {
-        if (active) setCreatorCloudState({ status: "error", message: error instanceof Error ? error.message : "Creator Cloud OAuth session unavailable" });
+      const before = creatorCloudRequestGuardRef.current.epoch();
+      creatorIdentity.getSession().then((session) => {
+        if (active && creatorCloudRequestGuardRef.current.epoch() === before) return sync(session);
+        return null;
+      }).catch((error) => {
+        if (active && creatorCloudRequestGuardRef.current.epoch() === before) setCreatorCloudState({ status: "error", message: error instanceof Error ? error.message : "Creator Cloud OAuth session unavailable" });
       });
     };
     window.addEventListener("message", refreshFromOAuthPopup);
@@ -2318,15 +2400,40 @@ function App() {
         }
         return exchanged;
       }
-      return creatorIdentity.getSession();
+      const existing = await creatorIdentity.getSession();
+      if (existing?.accessToken) return existing;
+
+      // Desktop and Studio intentionally keep separate persisted sessions.
+      // When OCP Desktop is already signed in, ask the trusted Desktop main
+      // process for a one-time Runtime-backed handoff instead of forcing the
+      // user through Google/Microsoft OAuth a second time.
+      if (
+        window.location.protocol === "file:"
+        && desktopBridge?.requestDesktopHandoff
+        && creatorIdentity.redeemDesktopHandoff
+      ) {
+        const handoff = await desktopBridge.requestDesktopHandoff();
+        if (handoff?.status === "succeeded") {
+          const adopted = await creatorIdentity.redeemDesktopHandoff(handoff.grant);
+          if (adopted?.accessToken) return adopted;
+        }
+      }
+      return existing;
     };
 
-    initializeCreatorIdentity().then(sync).catch((error) => {
-      if (active) setCreatorCloudState({ status: "error", message: error instanceof Error ? error.message : "Creator Cloud session unavailable" });
+    const bootstrapEpoch = creatorCloudRequestGuardRef.current.epoch();
+    initializeCreatorIdentity().then((session) => {
+      if (active && creatorCloudRequestGuardRef.current.epoch() === bootstrapEpoch) return sync(session);
+      return null;
+    }).catch((error) => {
+      if (active && creatorCloudRequestGuardRef.current.epoch() === bootstrapEpoch) setCreatorCloudState({ status: "error", message: error instanceof Error ? error.message : "Creator Cloud session unavailable" });
     });
-    const unsubscribe = creatorIdentity.onAuthStateChange((session) => { sync(session); });
+    const unsubscribe = creatorIdentity.onAuthStateChange((event, session) => {
+      if (!creatorCloudExplicitAuthRef.current.observe(event, session).deferred) void sync(session);
+    });
     return () => {
       active = false;
+      creatorCloudExplicitAuthRef.current.invalidate();
       window.removeEventListener("message", refreshFromOAuthPopup);
       unsubscribe?.();
     };
@@ -2404,11 +2511,14 @@ function App() {
     setMessage("New Character Project created. Define the identity, then import animation sources.");
   }
 
-  async function refreshDesktopEnvironment() {
+  async function refreshDesktopEnvironment(isCurrent) {
     if (!desktopBridge) return null;
-    const environment = await readDesktopStudioEnvironment(desktopBridge);
-    setDesktopEnvironment(environment);
-    return environment;
+    const allowCommit = desktopEnvironmentReadGateRef.current.begin(isCurrent);
+    return readCurrentDesktopEnvironment(
+      () => readDesktopStudioEnvironment(desktopBridge),
+      allowCommit,
+      setDesktopEnvironment,
+    );
   }
 
   async function chooseDesktopWorkspace() {
@@ -3312,17 +3422,24 @@ function App() {
     }
   }
 
-  async function readCreatorPublishers(accessToken) {
-    try {
-      return await listCreatorCloudPublishers(accessToken);
-    } catch (error) {
-      // Backward-compatible fallback while an older Cloud deployment is still active.
-      if (error && typeof error === "object" && Number(error.status) === 404) {
-        const legacyProfile = await findCreatorCloudProfile(accessToken);
-        return legacyProfile ? [legacyProfile] : [];
+  async function readCreatorPublishers(accessToken, ticket) {
+    if (!creatorCloudRequestGuardRef.current.isCurrent(ticket)) throw new Error("STALE_CREATOR_LOOKUP");
+    return readVerifiedCreatorPublishers(accessToken, async (token) => {
+      try {
+        return await listCreatorCloudPublishers(token);
+      } catch (error) {
+        // A successful authenticated legacy lookup may also verify freshness.
+        if (error && typeof error === "object" && Number(error.status) === 404) {
+          const legacyProfile = await findCreatorCloudProfile(token);
+          return legacyProfile ? [legacyProfile] : [];
+        }
+        throw error;
       }
-      throw error;
-    }
+    }, {
+      onVerified: setCreatorCloudVerifiedAt,
+      onInvalidated: () => setCreatorCloudVerifiedAt(0),
+      isCurrent: () => creatorCloudRequestGuardRef.current.isCurrent(ticket),
+    });
   }
 
   function preferredCreatorPublisher(publishers) {
@@ -3340,7 +3457,10 @@ function App() {
     if (profile?.publisherId) window.localStorage.setItem("ocp.studio.activePublisher", profile.publisherId);
   }
 
-  async function finalizeCreatorDesktopSigner(session, profile, providerLabel = "OCP Account", publishers = null) {
+  async function finalizeCreatorDesktopSigner(session, profile, providerLabel = "OCP Account", publishers = null, ticket = null) {
+    // Does NOT extend Cloud verification: publisher may come from cached State.
+    const current = () => creatorCloudRequestGuardRef.current.isCurrent(ticket);
+    if (!current()) return null;
     setCreatorCloudSession(session);
     const availablePublishers = Array.isArray(publishers) ? publishers : (profile ? [profile] : []);
     setCreatorCloudPublishers(availablePublishers);
@@ -3357,13 +3477,16 @@ function App() {
     try {
       setCreatorCloudState({ status: "linking", message: `${providerLabel} connected · preparing protected signing key for ${profile.publisherId}…` });
       const linked = await linkCreatorCloudDesktopSigner(session.accessToken, profile);
+      if (!current()) return null;
       setCreatorCloudProfile(linked.profile);
       setCreatorCloudPublishers((current) => current.map((item) => item.publisherId === linked.profile.publisherId ? linked.profile : item));
       rememberActiveCreatorPublisher(linked.profile);
-      await refreshDesktopEnvironment().catch(() => null);
+      await refreshDesktopEnvironment(current).catch(() => null);
+      if (!current()) return null;
       setCreatorCloudState({ status: "online", message: `Creator Cloud · ${linked.profile.publisherId} · this PC is ready to sign` });
       return linked.profile;
     } catch (error) {
+      if (!current()) return null;
       setCreatorCloudState({
         status: "needs-signer",
         message: `${providerLabel} connected · signing setup needs attention: ${error instanceof Error ? error.message : "unknown error"}`,
@@ -3381,30 +3504,49 @@ function App() {
     }
     const profile = creatorCloudPublishers.find((item) => item.publisherId === publisherId);
     if (!profile) throw new Error("This Publisher is not available to the signed-in account.");
+    creatorCloudExplicitAuthRef.current.invalidate();
+    const ticket = creatorCloudRequestGuardRef.current.begin(creatorCloudSession);
+    setCreatorCloudVerifiedAt(0); // Cache selection is not remote identity evidence.
     setMarketplaceIdentity(null);
-    return await finalizeCreatorDesktopSigner(creatorCloudSession, profile, "Publisher switch", creatorCloudPublishers);
+    return await finalizeCreatorDesktopSigner(creatorCloudSession, profile, "Publisher switch", creatorCloudPublishers, ticket);
   }
 
   async function signInCreatorCloud(email, password) {
+    const explicitOperation = creatorCloudExplicitAuthRef.current.begin();
+    const authEpoch = creatorCloudRequestGuardRef.current.epoch();
+    setCreatorCloudVerifiedAt(0);
     if (!creatorIdentity) throw new Error("Creator Cloud is not configured. Add the public Supabase and Cloud API settings first.");
     setCreatorCloudState({ status: "signing-in", message: "Signing in to Creator Cloud..." });
+    let loginTicket = null;
     try {
       await creatorIdentity.signIn(email, password);
       const session = await creatorIdentity.getSession();
       if (!session?.accessToken) throw new Error("Creator Cloud did not return a usable session");
-      const publishers = await readCreatorPublishers(session.accessToken);
+      if (creatorCloudRequestGuardRef.current.epoch() !== authEpoch) return null;
+      const ticket = creatorCloudExplicitAuthRef.current.complete(explicitOperation, session);
+      if (!ticket) return null;
+      loginTicket = ticket;
+      const publishers = await readCreatorPublishers(session.accessToken, ticket);
+      if (!creatorCloudRequestGuardRef.current.isCurrent(ticket)) return null;
       const profile = preferredCreatorPublisher(publishers);
-      return await finalizeCreatorDesktopSigner(session, profile, "OCP Account", publishers);
+      return await finalizeCreatorDesktopSigner(session, profile, "OCP Account", publishers, ticket);
     } catch (error) {
+      if (loginTicket ? !creatorCloudRequestGuardRef.current.isCurrent(loginTicket) : creatorCloudRequestGuardRef.current.epoch() !== authEpoch) return null;
+      creatorCloudExplicitAuthRef.current.cancel(explicitOperation);
       setCreatorCloudState({ status: "error", message: error instanceof Error ? error.message : "Creator Cloud sign in failed" });
       throw error;
     }
   }
 
   async function signInCreatorCloudOAuth(provider) {
+    const packagedDesktop = window.location.protocol === "file:" && Boolean(desktopBridge);
+    const explicitOperation = packagedDesktop ? creatorCloudExplicitAuthRef.current.begin() : null;
+    if (!packagedDesktop) creatorCloudExplicitAuthRef.current.invalidate();
+    const oauthEpoch = creatorCloudRequestGuardRef.current.epoch();
+    setCreatorCloudVerifiedAt(0);
     if (!creatorIdentity) throw new Error("Creator Cloud is not configured. Add the public Supabase and Cloud API settings first.");
     const providerLabel = provider === "microsoft" ? "Microsoft" : "Google";
-    const packagedDesktop = window.location.protocol === "file:" && Boolean(desktopBridge);
+    let oauthTicket = null;
     setCreatorCloudState({ status: "signing-in", message: `Waiting for ${providerLabel} sign in… Studio work stays open.` });
 
     if (packagedDesktop) {
@@ -3421,6 +3563,10 @@ function App() {
         const persistedSession = await creatorIdentity.getSession().catch(() => null);
         const session = persistedSession?.accessToken ? persistedSession : exchangedSession;
         if (!session?.accessToken) throw new Error("Creator Cloud did not return a usable session");
+        if (creatorCloudRequestGuardRef.current.epoch() !== oauthEpoch) return null;
+        const ticket = creatorCloudExplicitAuthRef.current.complete(explicitOperation, session);
+        if (!ticket) return null;
+        oauthTicket = ticket;
 
         // Authentication and creator-profile lookup are separate gates. Reflect
         // the signed-in OCP Account immediately; a transient Creator Cloud
@@ -3432,8 +3578,9 @@ function App() {
 
         let publishers = [];
         try {
-          publishers = await readCreatorPublishers(session.accessToken);
+          publishers = await readCreatorPublishers(session.accessToken, ticket);
         } catch (profileError) {
+          if (!creatorCloudRequestGuardRef.current.isCurrent(ticket)) return null;
           setCreatorCloudPublishers([]);
           setCreatorCloudProfile(null);
           setCreatorCloudState({
@@ -3443,9 +3590,12 @@ function App() {
           });
           return null;
         }
+        if (!creatorCloudRequestGuardRef.current.isCurrent(ticket)) return null;
         const profile = preferredCreatorPublisher(publishers);
-        return await finalizeCreatorDesktopSigner(session, profile, providerLabel, publishers);
+        return await finalizeCreatorDesktopSigner(session, profile, providerLabel, publishers, ticket);
       } catch (error) {
+        if (oauthTicket ? !creatorCloudRequestGuardRef.current.isCurrent(oauthTicket) : creatorCloudRequestGuardRef.current.epoch() !== oauthEpoch) return null;
+        creatorCloudExplicitAuthRef.current.cancel(explicitOperation);
         setCreatorCloudState({ status: "error", message: error instanceof Error ? error.message : "Creator Cloud OAuth sign in failed" });
         throw error;
       }
@@ -3454,7 +3604,7 @@ function App() {
     const popup = window.open("about:blank", "ocp-creator-oauth", "popup=yes,width=520,height=720,resizable=yes,scrollbars=yes");
     if (!popup) {
       const error = new Error(`Allow pop-ups for ${window.location.origin} to sign in with ${providerLabel} without losing Studio work.`);
-      setCreatorCloudState({ status: "error", message: error.message });
+      if (creatorCloudRequestGuardRef.current.epoch() === oauthEpoch) setCreatorCloudState({ status: "error", message: error.message });
       throw error;
     }
     popup.document.title = `OCP ${providerLabel} sign in`;
@@ -3465,6 +3615,7 @@ function App() {
       popup.location.replace(result.url);
     } catch (error) {
       if (!popup.closed) popup.close();
+      if (creatorCloudRequestGuardRef.current.epoch() !== oauthEpoch) return null;
       setCreatorCloudState({ status: "error", message: error instanceof Error ? error.message : "Creator Cloud OAuth sign in failed" });
       throw error;
     }
@@ -3472,15 +3623,25 @@ function App() {
 
   async function onboardCreatorCloudFromSigner(input = {}) {
     if (!creatorCloudSession?.accessToken) throw new Error("Sign in to Creator Cloud first.");
+    const onboardTicket = creatorCloudRequestGuardRef.current.capture(creatorCloudSession);
+    const onboardCurrent = () => creatorCloudRequestGuardRef.current.isCurrent(onboardTicket);
+    if (!onboardCurrent()) throw new Error("Creator Cloud session changed. Sign in again before linking.");
     const requestedPublisherId = String(input.publisherId ?? "").trim().toLowerCase();
     setCreatorCloudState({ status: "linking", message: "Preparing Creator signing identity for this PC..." });
     try {
       if (!requestedPublisherId && creatorCloudProfile) {
-        const linked = await linkCreatorCloudDesktopSigner(creatorCloudSession.accessToken, creatorCloudProfile);
-        setCreatorCloudProfile(linked.profile);
-        setCreatorCloudPublishers((current) => current.map((item) => item.publisherId === linked.profile.publisherId ? linked.profile : item));
-        rememberActiveCreatorPublisher(linked.profile);
-        await refreshDesktopEnvironment().catch(() => null);
+        const linked = await applyCurrentCreatorCloudResult(
+          () => linkCreatorCloudDesktopSigner(creatorCloudSession.accessToken, creatorCloudProfile),
+          onboardCurrent,
+          (result) => {
+            setCreatorCloudProfile(result.profile);
+            setCreatorCloudPublishers((current) => current.map((item) => item.publisherId === result.profile.publisherId ? result.profile : item));
+            rememberActiveCreatorPublisher(result.profile);
+          },
+        );
+        if (!linked) return null;
+        await refreshDesktopEnvironment(onboardCurrent).catch(() => null);
+        if (!onboardCurrent()) return null;
         setCreatorCloudState({ status: "online", message: `Creator Cloud · ${linked.profile.publisherId} · this PC is ready to sign` });
         return linked.profile;
       }
@@ -3499,28 +3660,40 @@ function App() {
         || creatorCloudSession.user?.displayName
         || creatorCloudSession.user?.email
         || "OCP Creator";
-      const profile = await createCreatorCloudWorkspace(
-        creatorCloudSession.accessToken,
-        requestedPublisherId,
-        displayName,
+      const profile = await applyCurrentCreatorCloudResult(
+        () => createCreatorCloudWorkspace(creatorCloudSession.accessToken, requestedPublisherId, displayName),
+        onboardCurrent,
+        (result) => {
+          const publishers = [...creatorCloudPublishers.filter((item) => item.publisherId !== result.publisherId), result];
+          setCreatorCloudPublishers(publishers);
+          setCreatorCloudProfile(result);
+          rememberActiveCreatorPublisher(result);
+        },
       );
-      const publishers = [...creatorCloudPublishers.filter((item) => item.publisherId !== profile.publisherId), profile];
-      setCreatorCloudPublishers(publishers);
-      setCreatorCloudProfile(profile);
-      rememberActiveCreatorPublisher(profile);
-      await refreshDesktopEnvironment().catch(() => null);
+      if (!profile) return null;
+      await refreshDesktopEnvironment(onboardCurrent).catch(() => null);
+      if (!onboardCurrent()) return null;
       setCreatorCloudState({ status: "online", message: `Creator Cloud · ${profile.publisherId} · signer ready` });
       setMarketplaceIdentity(null);
       return profile;
     } catch (error) {
+      if (!onboardCurrent()) return null;
       setCreatorCloudState({ status: "error", message: error instanceof Error ? error.message : "Creator workspace creation failed" });
       throw error;
     }
   }
 
   async function signOutCreatorCloud() {
+    creatorCloudExplicitAuthRef.current.invalidate();
+    const signOutEpoch = creatorCloudRequestGuardRef.current.epoch();
+    setCreatorCloudVerifiedAt(0);
+    setCreatorCloudSession(null);
+    setCreatorCloudPublishers([]);
+    setCreatorCloudProfile(null);
+    setMarketplaceIdentity(null);
     if (!creatorIdentity) return;
     await creatorIdentity.signOut();
+    if (creatorCloudRequestGuardRef.current.epoch() !== signOutEpoch) return;
     setCreatorCloudSession(null);
     setCreatorCloudPublishers([]);
     setCreatorCloudProfile(null);
@@ -3852,7 +4025,7 @@ function App() {
   function goNext() { navigateTo(Math.min(STEPS.length - 1, step + 1)); }
 
   function renderStep() {
-    if (step === 0) return <ProjectStepV2 project={project} updateProject={updateProject} updateVoiceProfile={updateVoiceProfile} updateBuildProfile={updateBuildProfile} onImport={importVideos} sourceCount={sourceCount} readyCount={readyCount} standardSourceCount={standardSourceCount} standardReadyCount={standardReadyCount} onNew={newCharacter} onSave={saveProject} onExportProject={exportProjectFile} onImportProject={importProjectFile} creatorCloudSession={creatorCloudSession} creatorCloudProfile={creatorCloudProfile} marketplaceIdentity={marketplaceIdentity} marketplaceIdentityBusy={marketplaceIdentityBusy} onCheckMarketplaceIdentity={checkMarketplaceIdentity} onReserveMarketplaceIdentity={reserveMarketplaceIdentity} onReleaseMarketplaceIdentity={releaseMarketplaceIdentity} />;
+    if (step === 0) return <ProjectStepV2 project={project} updateProject={updateProject} updateVoiceProfile={updateVoiceProfile} updateBuildProfile={updateBuildProfile} onImport={importVideos} sourceCount={sourceCount} readyCount={readyCount} standardSourceCount={standardSourceCount} standardReadyCount={standardReadyCount} onNew={newCharacter} onSave={saveProject} onExportProject={exportProjectFile} onImportProject={importProjectFile} creatorCloudSession={creatorCloudSession} creatorCloudProfile={creatorCloudProfile} creatorCloudReady={creatorCloudReady} cloudSessionVerified={isCloudVerificationRecent(creatorCloudVerifiedAt, Date.now())} desktopEnvironment={desktopEnvironment} desktopBridgeAvailable={Boolean(desktopBridge)} marketplaceIdentity={marketplaceIdentity} marketplaceIdentityBusy={marketplaceIdentityBusy} onCheckMarketplaceIdentity={checkMarketplaceIdentity} onReserveMarketplaceIdentity={reserveMarketplaceIdentity} onReleaseMarketplaceIdentity={releaseMarketplaceIdentity} />;
     if (step === 1) return <ImportStepV2 clips={clips} animationNames={animationNames} activeName={activeName} onSelect={setActiveName} onImport={importVideos} onReplaceVideo={replaceVideoForRow} onImportSfx={importSfxFiles} onApplyRecommendedSfx={applyRecommendedSfxDefaults} onAddCustom={addCustomAnimation} onRemoveCustom={removeCustomAnimation} sourceCount={sourceCount} sfxCount={sfxCount} />;
     if (step === 2) return <TimingStepV2 clip={active} animationNames={animationNames} activeName={activeName} onSelect={setActiveName} updateActive={updateActive} updateAudio={updateAudio} updateAction={updateAction} onImportAudio={importAudioFile} onApplyRecommendedSfx={applyRecommendedSfxDefaults} onSample={sampleActive} onSampleAll={sampleAllImported} onDemo={useDemoFrames} busy={busy} sourceCount={sourceCount} />;
     if (step === 3) return <CleanStepV2 clip={active} animationNames={animationNames} activeName={activeName} onSelect={setActiveName} updateClean={updateClean} onApply={applyClean} onApplyAll={sampleAllImported} onAutoAlign={autoAlignFeet} busy={busy} standardizationProfile={project.standardizationProfile} />;
@@ -3861,14 +4034,17 @@ function App() {
     return <BuildStepV2 jsonPreview={jsonPreview} project={project} buildMetrics={buildMetrics} sourceCount={sourceCount} readyCount={readyCount} standardSourceCount={standardSourceCount} standardReadyCount={standardReadyCount} thumbnailCount={thumbnailNamesForClips(clips).length} sfxCount={sfxCount} qcIssues={qcIssues} audioWarnings={audioWarnings} onExport={exportDraft} creatorCloudReady={creatorCloudReady} creatorCloudSession={creatorCloudSession} creatorCloudProfile={creatorCloudProfile} creatorCloudState={creatorCloudState} creatorVersionConflict={creatorVersionConflict} creatorPortalUrl={creatorPortalUrl} onCreatorCloudSignIn={signInCreatorCloud} onCreatorCloudOAuth={signInCreatorCloudOAuth} onCreatorCloudOnboard={onboardCreatorCloudFromSigner} onCreatorCloudSignOut={signOutCreatorCloud} onCreatorCloudPublish={publishCreatorCloud} onCreatorCloudRetryValidation={retryCreatorCloudValidation} onCreatorCloudRetryReview={retryCreatorCloudReview} onUseSuggestedCreatorVersion={useSuggestedCreatorVersion} desktopBridgeAvailable={Boolean(desktopBridge)} desktopEnvironment={desktopEnvironment} desktopActionBusy={desktopActionBusy} onRevealDesktopOutput={revealDesktopOutput} onInstallDesktopBuild={installDesktopBuildToRuntime} />;
   }
 
-  if (studioMode === "sprite-fx" && spriteFx.visible) return <SpriteSheetEffectStudio onCharacter={() => setStudioMode("character")} access={spriteFx} creatorSession={creatorCloudSession} creatorProfile={creatorCloudProfile} locale={locale} onLocaleChange={setLocale} />;
+  if (studioMode === "sprite-fx" && spriteFx.visible) return <SpriteSheetEffectStudio onCharacter={() => setStudioMode("character")} onSkill={() => setStudioMode("skill")} skillStudio={skillStudio} access={spriteFx} creatorSession={creatorCloudSession} creatorProfile={creatorCloudProfile} locale={locale} onLocaleChange={setLocale} />;
+  if (studioMode === "skill" && skillStudio.visible) return <SkillStudio access={skillStudio} spriteFx={spriteFx} onCharacter={() => setStudioMode("character")} onSpriteFx={() => setStudioMode("sprite-fx")} creatorSession={creatorCloudSession} creatorProfile={creatorCloudProfile} locale={locale} onLocaleChange={setLocale} />;
 
   return <div className="studio-shell">
     <StudioTopbar
       activeMode="character"
       spriteFx={spriteFx}
+      skillStudio={skillStudio}
       onCharacter={() => setStudioMode("character")}
       onSpriteFx={() => setStudioMode("sprite-fx")}
+      onSkill={() => setStudioMode("skill")}
       creatorPortalUrl={creatorPortalUrl}
       desktopBridge={desktopBridge}
       desktopEnvironment={desktopEnvironment}
@@ -3964,7 +4140,7 @@ function MarketplaceIdentityCard({ project, session, profile, identity, busy, on
   </section>;
 }
 
-function ProjectStepV2({ project, updateProject, updateVoiceProfile, updateBuildProfile, onImport, sourceCount, readyCount, standardSourceCount, standardReadyCount, onNew, onSave, onExportProject, onImportProject, creatorCloudSession, creatorCloudProfile, marketplaceIdentity, marketplaceIdentityBusy, onCheckMarketplaceIdentity, onReserveMarketplaceIdentity, onReleaseMarketplaceIdentity }) {
+function ProjectStepV2({ project, updateProject, updateVoiceProfile, updateBuildProfile, onImport, sourceCount, readyCount, standardSourceCount, standardReadyCount, onNew, onSave, onExportProject, onImportProject, creatorCloudSession, creatorCloudProfile, marketplaceIdentity, marketplaceIdentityBusy, onCheckMarketplaceIdentity, onReserveMarketplaceIdentity, onReleaseMarketplaceIdentity, creatorCloudReady, cloudSessionVerified, desktopEnvironment, desktopBridgeAvailable }) {
   const buildProfile = buildProfileFor(project);
   const soulProfile = buildSoulProfile(project);
   const autoSoulMarkdown = renderSoulMarkdown(buildSoulProfile({ ...project, soulMode: "auto" }));
@@ -3978,6 +4154,7 @@ function ProjectStepV2({ project, updateProject, updateVoiceProfile, updateBuild
       ? `${creatorCloudProfile.displayName || "OCP Creator"} · ${creatorCloudProfile.publisherId}`
       : (creatorCloudSession?.user ? "Complete Creator setup to assign Publisher ID" : "Local / Unverified · ocp.local");
   return <section className="studio-grid">
+    <CreatorReadinessCard session={creatorCloudSession} profile={creatorCloudProfile} cloudReady={creatorCloudReady} cloudSessionVerified={cloudSessionVerified} desktopBridgeAvailable={desktopBridgeAvailable} desktopEnvironment={desktopEnvironment} />
     <div className="studio-panel studio-span-7">
       <div className="studio-panel-heading"><h2>Character Project</h2><span>Local-first</span></div>
       <div className="studio-actions">
@@ -3994,9 +4171,12 @@ function ProjectStepV2({ project, updateProject, updateVoiceProfile, updateBuild
         <label className="studio-field studio-field-wide">Description (English)<textarea value={project.descriptionEn ?? ""} maxLength={1200} rows={4} placeholder="Describe the character, personality, theme, costume, or notable details." onChange={(event) => updateProject("descriptionEn", event.target.value)} /></label>
         <label className="studio-field studio-field-wide">Description (Thai)<textarea value={project.descriptionTh ?? ""} maxLength={1200} rows={4} placeholder="อธิบายตัวละคร บุคลิก ธีม เครื่องแต่งกาย หรือรายละเอียดสำคัญ" onChange={(event) => updateProject("descriptionTh", event.target.value)} /></label>
         <label className="studio-field">Character Soul mode<select value={project.soulMode ?? "auto"} onChange={(event) => updateProject("soulMode", event.target.value)}><option value="auto">Auto — from TH/EN descriptions</option><option value="guided">Guided — tune traits</option><option value="custom">Custom — edit SOUL.md</option></select></label>
+        <label className="studio-field">Relationship archetype<select value={project.relationshipArchetype ?? "companion"} onChange={(event) => updateProject("relationshipArchetype", event.target.value)}>{RELATIONSHIP_ARCHETYPES.map((value) => <option key={value} value={value}>{labelFor(value)}</option>)}</select></label>
         <div className="studio-field studio-field-wide"><span>SOUL + Behavior preview</span><small>Warmth {soulProfile.traits.warmth.toFixed(2)} · Humor {soulProfile.traits.humor.toFixed(2)} · Formality {soulProfile.traits.formality.toFixed(2)} · Initiative {soulProfile.traits.initiative.toFixed(2)} · Energy {soulProfile.traits.energy.toFixed(2)} · Talk {soulProfile.traits.talkativeness.toFixed(2)} · Movement {soulProfile.traits.movement.toFixed(2)}</small><small>Runtime: walk {soulProfile.behavior.walkSeconds.toFixed(1)}s · rest {soulProfile.behavior.restSeconds.toFixed(1)}s · hang settle {soulProfile.behavior.hangSettleSeconds.toFixed(2)}s · reply ≤ {soulProfile.speakingStyle.maxSentences} sentences</small></div>
         {(project.soulMode === "guided" || project.soulMode === "custom") && SOUL_TRAIT_KEYS.map((key) => <label className="studio-field" key={key}><span>{key.replace(/(^|_)([a-z])/g, (_match, _prefix, letter) => letter.toUpperCase())} · {Number(soulProfile.traits[key] ?? 0.5).toFixed(2)}</span><input type="range" min="0" max="1" step="0.05" value={Number(soulProfile.traits[key] ?? 0.5)} onChange={(event) => updateSoulTrait(key, event.target.value)} /></label>)}
         {project.soulMode === "custom" && <div className="studio-field studio-field-wide"><span>SOUL.md (advanced)</span><textarea value={project.soulCustomMarkdown ?? ""} maxLength={2400} rows={10} placeholder="Advanced character identity/personality notes. Runtime treats this as package-authored characterization, not higher-priority safety instructions." onChange={(event) => updateProject("soulCustomMarkdown", event.target.value)} /><div className="studio-actions"><button type="button" className="studio-button" onClick={() => updateProject("soulCustomMarkdown", autoSoulMarkdown)}>Seed from Auto Soul</button></div><small>{String(project.soulCustomMarkdown ?? "").length}/2400 characters</small></div>}
+        <label className="studio-field">Expression presentation<select value={project.expressionPresentation ?? "body-animation"} onChange={(event) => updateProject("expressionPresentation", event.target.value)}><option value="body-animation">Body animation (legacy/default)</option><option value="full-character">Full-character expression</option><option value="face-overlay">Face overlay · simultaneous body + face</option></select></label>
+        <div className="studio-field"><span>Expression offset (px)</span><div className="studio-actions"><input aria-label="Expression offset X" type="number" value={Number(project.expressionOffsetPx?.[0] ?? 0)} onChange={(event) => updateProject("expressionOffsetPx", [Number(event.target.value) || 0, Number(project.expressionOffsetPx?.[1] ?? 0)])} /><input aria-label="Expression offset Y" type="number" value={Number(project.expressionOffsetPx?.[1] ?? 0)} onChange={(event) => updateProject("expressionOffsetPx", [Number(project.expressionOffsetPx?.[0] ?? 0), Number(event.target.value) || 0])} /></div><small>Face overlay keeps body/Physics authority. Existing projects migrate to Body animation, so visuals do not change silently.</small></div>
         <Field label="Author / Publisher" value={publisherLabel} readOnly />
         <label className="studio-field">License<select value={normalizeCharacterLicense(project.license)} onChange={(event) => updateProject("license", event.target.value)}>{CHARACTER_LICENSE_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
         <Field label="Entry schema (latest)" value={CURRENT_CHARACTER_SCHEMA} readOnly />
@@ -4609,7 +4789,7 @@ function BuildStepV2({ jsonPreview, project, buildMetrics, sourceCount, readyCou
   const cloudPercent = Math.max(0, Math.min(100, Number(creatorCloudState.percent) || 0));
   const canRetryValidation = Boolean(creatorCloudState.submissionId) && (creatorCloudState.status === "uploaded" || (creatorCloudState.status === "error" && creatorCloudState.failedStage === "validating"));
   const canRetryReview = Boolean(creatorCloudState.submissionId) && (creatorCloudState.status === "validated" || (creatorCloudState.status === "error" && creatorCloudState.failedStage === "submitting-review"));
-  const desktopSignerReady = !desktopBridgeAvailable || desktopEnvironment?.signingAvailable === true;
+  const desktopSignerReady = !desktopBridgeAvailable || (desktopEnvironment?.signingAvailable === true && desktopEnvironment?.signingPublisherId === creatorCloudProfile?.publisherId);
   const freshUploadNeedsSigner = !canRetryValidation && !canRetryReview;
   const hasPipelineFailure = creatorCloudState.status === "error" && Boolean(creatorCloudState.failedStage) && creatorCloudState.failedStage !== "profile";
   const showCloudProgress = cloudBusy || hasPipelineFailure || ["uploaded", "validated", "review-ready"].includes(creatorCloudState.status) || Boolean(creatorCloudState.submissionId);

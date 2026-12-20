@@ -13,6 +13,12 @@ export function shouldShowFirstRunWizard(onboarding: OnboardingState | null, run
   return Boolean(onboarding && !onboarding.completed && runtime);
 }
 
+export function shouldRenderFirstRunWizard(manual: boolean, onboarding: OnboardingState | null, runtime: RuntimeSnapshot | null): boolean {
+  // First Run is a modal lifecycle gate, not a Home-page decoration. Route changes
+  // from auth/store handoffs must never hide an incomplete onboarding session.
+  return manual || shouldShowFirstRunWizard(onboarding, runtime);
+}
+
 export function shouldMigrateExistingLibrary(onboarding: OnboardingState | null, runtime: RuntimeSnapshot | null): boolean {
   return Boolean(
     onboarding

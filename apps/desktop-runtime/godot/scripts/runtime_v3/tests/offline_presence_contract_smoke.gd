@@ -63,6 +63,23 @@ func _run() -> void:
 		and received[1].topic == &"bubble.requested" \
 		and str(received[0].payload.get("source", "")) == "offline-presence"
 
+	var local_time := Time.get_time_dict_from_system()
+	var local_minute := int(local_time.get("hour", 0)) * 60 + int(local_time.get("minute", 0))
+	context.update_settings({
+		"proactive_quiet_hours_enabled": true,
+		"proactive_quiet_start_minute": (local_minute + 1439) % 1440,
+		"proactive_quiet_end_minute": (local_minute + 1) % 1440,
+	})
+	received.clear()
+	var quiet_hours_suppressed := not controller._emit_scheduled_action() and received.is_empty()
+	context.update_settings({
+		"proactive_quiet_start_minute": 1320,
+		"proactive_quiet_end_minute": 420,
+	})
+	var cross_midnight_quiet_hours := controller._is_quiet_hours_active(60) \
+		and not controller._is_quiet_hours_active(720)
+	context.update_settings({"proactive_quiet_hours_enabled": false})
+
 	received.clear()
 	bus.publish(&"character.drag_started", {"source": "smoke"})
 	var drag_event_count := received.size()
@@ -77,6 +94,9 @@ func _run() -> void:
 	context.runtime_config["chat_focus_active"] = true
 	var legacy_chat_focus_suppressed: bool = not controller._emit_scheduled_action()
 	context.runtime_config["chat_focus_active"] = false
+	context.runtime_config["pet_mini_chat_active"] = true
+	var pet_mini_suppressed: bool = not controller._emit_scheduled_action()
+	context.runtime_config["pet_mini_chat_active"] = false
 	bus.publish(&"character.appear_requested", {"source": "smoke"})
 	var lifecycle_suppressed: bool = not controller._emit_scheduled_action()
 	bus.publish(&"animation.finished", {"name": "appear", "source": "smoke"})
@@ -159,13 +179,14 @@ func _run() -> void:
 		mapping_complete = mapping_complete and LocalBehaviorCatalogScript.owner_for(str(animation_name)) != "unmapped"
 
 	var ok := first_emitted and deterministic_order and language_bubbles_ok \
+		and quiet_hours_suppressed and cross_midnight_quiet_hours \
 		and drag_suppressed and hidden_suppressed \
-		and chat_active_suppressed and legacy_chat_focus_suppressed \
+		and chat_active_suppressed and legacy_chat_focus_suppressed and pet_mini_suppressed \
 		and lifecycle_suppressed and voice_suppressed and voice_released \
 		and disabled_idle and disabled_suppressed and user_action_suppressed \
 		and physics_suppressed and moving_emotion_suppressed and angry_reaction \
 		and sit_triggered and sleep_triggered and wake_triggered and mapping_complete
-	print("[G14.1] deterministic_order=", deterministic_order, " physics_suppressed=", physics_suppressed, " reaction=", angry_reaction, " surface_idle=", sit_triggered and sleep_triggered and wake_triggered, " mapping_23=", mapping_complete, " suppressed=", ok)
+	print("[G14.1] deterministic_order=", deterministic_order, " quiet_hours=", quiet_hours_suppressed and cross_midnight_quiet_hours, " physics_suppressed=", physics_suppressed, " reaction=", angry_reaction, " surface_idle=", sit_triggered and sleep_triggered and wake_triggered, " mapping_23=", mapping_complete, " suppressed=", ok)
 	controller.stop()
 	holder.free()
 	await process_frame

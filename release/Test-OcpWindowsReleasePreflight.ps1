@@ -87,7 +87,15 @@ Assert-Contains $portableBuilder "'--arm64'" 'Portable builder lost the Electron
 Assert-Contains $portableBuilder "'--x64'" 'Portable builder lost the Electron x64 flag wiring.'
 Assert-Contains $portableBuilder 'node_modules\.bin\electron-builder.cmd' 'Portable builder must invoke the pinned local electron-builder command directly.'
 Assert-True (-not $portableBuilder.Contains('npm exec electron-builder --')) 'Portable builder must not route release packaging through npm exec; CI argument forwarding is not deterministic enough for the release output contract.'
-Assert-Contains $portableBuilder 'cargo build --release --target $signerTriple -p ocp-package-signer' 'Portable builder must build both packaged native signer binaries before Electron packaging.'
+Assert-Contains $portableBuilder 'cargo build --release --target $toolTriple -p ocp-package-signer -p ocp-skill-test-host -p ocp-skill-worker' 'Portable builder must compile both architectures of the Studio native toolchain before Electron packaging.'
+Assert-Contains $portableBuilder 'Stage-OcpStudioNativeTool.ps1' 'Portable builder must load the native Studio staging helper.'
+Assert-Contains $portableBuilder 'Stage-OcpStudioNativeTool -BuiltPath $builtPath -PackagingPath $packagingPath' 'Portable builder must stage every compiled Studio native tool.'
+$stagingHelperPath = Join-Path $releaseRoot 'Stage-OcpStudioNativeTool.ps1'
+Assert-True (Test-Path -LiteralPath $stagingHelperPath -PathType Leaf) 'Native Studio staging helper is missing.'
+$stagingHelper = Get-Content -LiteralPath $stagingHelperPath -Raw
+Assert-Contains $stagingHelper 'New-Item -ItemType HardLink' 'Native Studio staging must retain same-volume hardlinks.'
+Assert-Contains $stagingHelper 'Copy-Item -LiteralPath $source -Destination $tmp' 'Native Studio staging must support cross-volume copies.'
+Assert-Contains $stagingHelper 'Get-FileHash -LiteralPath $dest -Algorithm SHA256' 'Native Studio staging must verify SHA256 of staged binaries.'
 Assert-Contains $portableBuilder '--publish never' 'Portable builder must disable electron-builder implicit CI publishing.'
 
 foreach ($entry in @(
@@ -99,6 +107,17 @@ foreach ($entry in @(
     $resource = @($desktopShellPackage.build.extraResources | Where-Object { [string]$_.to -eq $entry.Resource } | Select-Object -First 1)
     Assert-True ($resource.Count -eq 1) "Electron package resources are missing signer mapping: $($entry.Resource)"
     Assert-True ([string]$resource[0].from -like "*target/$($entry.Target)/release/ocp-package-signer.exe" -or [string]$resource[0].from -like "*target\$($entry.Target)\release\ocp-package-signer.exe") "Signer resource '$($entry.Resource)' points at the wrong Rust target."
+}
+
+foreach ($target in @('x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc')) {
+    $archLabel = if ($target -eq 'aarch64-pc-windows-msvc') { 'arm64' } else { 'x64' }
+    foreach ($toolName in @('ocp-package-signer', 'ocp-skill-test-host', 'ocp-skill-worker')) {
+        $destination = "tools/$toolName-$archLabel.exe"
+        $resource = @($desktopShellPackage.build.extraResources | Where-Object { [string]$_.to -eq $destination })
+        Assert-True ($resource.Count -eq 1) "Electron resources must map native Studio tool exactly once: $destination"
+        $expected = "../../target/$target/release/$toolName.exe"
+        Assert-True ([string]$resource[0].from -eq $expected) "Electron native Studio tool has wrong build target: $destination"
+    }
 }
 
 if (-not [string]::IsNullOrWhiteSpace($BuildGodotExe)) {

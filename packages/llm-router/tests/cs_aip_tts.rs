@@ -12,7 +12,10 @@ use std::sync::Arc;
 
 use ocp_audio_store::{AudioFormat, AudioStore};
 use ocp_event_bus::InProcessBus;
-use ocp_llm_router::adapter::{ReferenceSynthesizer, TtsAdapter};
+use ocp_llm_router::adapter::{
+    ProviderError, ReferenceSynthesizer, ScriptedAdapter, ScriptedOutcome, TtsAdapter,
+};
+use ocp_llm_router::health::ProviderHealth;
 use ocp_llm_router::types::{
     CallerContext, Capability, ContentPart, CostClass, LatencyClass, Limits, Locality, Message,
     ModelInfo, ProviderCapabilities, Role, RoutePolicy, RouterRequest,
@@ -129,7 +132,6 @@ fn a_tts_request_routes_to_an_audioref_that_resolves_to_the_synthesized_clip() {
 fn tts_falls_back_across_the_chain_like_any_capability() {
     // A dead first provider then the reference tts: proves `tts` is just a
     // capability through the ordinary fallback machinery (I5), nothing special.
-    use ocp_llm_router::adapter::{ProviderError, ScriptedAdapter, ScriptedOutcome};
 
     let bus = InProcessBus::new();
     let store = Arc::new(AudioStore::new());
@@ -165,6 +167,69 @@ fn tts_falls_back_across_the_chain_like_any_capability() {
         response.content.as_slice(),
         [ContentPart::Audio { .. }]
     ));
+}
+
+#[test]
+fn rate_limited_primary_falls_back_for_three_ordered_tts_chunks_without_reprobing_after_failure() {
+    // Regression for Hover Voice: chunk 0 sees a provider 429/RateLimited,
+    // chunk 1 hits the in-process cooldown immediately, and once the provider
+    // reaches Failed the remaining chunk skips it entirely. Every logical
+    // speech chunk must still produce fallback audio in order.
+    let bus = InProcessBus::new();
+    let store = Arc::new(AudioStore::new());
+    let mut router = Router::new(
+        bus,
+        Box::new(InMemoryConsentStore::new()),
+        Box::new(InMemoryCredentialStore::new()),
+    );
+    router.register_provider(Box::new(ScriptedAdapter::new(
+        tts_caps("tts-primary"),
+        vec![
+            ScriptedOutcome::Err(ProviderError::RateLimited),
+            ScriptedOutcome::Err(ProviderError::RateLimited),
+            ScriptedOutcome::Err(ProviderError::RateLimited),
+        ],
+    )));
+    router.register_provider(Box::new(TtsAdapter::new(
+        tts_caps("tts-windows-fallback"),
+        store.clone(),
+        Box::new(ReferenceSynthesizer::new()),
+    )));
+    router.register_chain(
+        Capability::Tts,
+        CostClass::Free,
+        &["tts-primary", "tts-windows-fallback"],
+    );
+
+    let chunks = ["chunk zero", "chunk one", "chunk two"];
+    let mut audio_ids = Vec::new();
+    for (index, text) in chunks.iter().enumerate() {
+        let response = router
+            .route(&tts_request(text))
+            .unwrap_or_else(|error| panic!("chunk {index} must fall back successfully: {error:?}"));
+        assert_eq!(response.provider_id, "tts-windows-fallback");
+        assert_eq!(response.fallback_depth, 1);
+        let [ContentPart::Audio { value }] = response.content.as_slice() else {
+            panic!("chunk {index} must produce fallback audio");
+        };
+        audio_ids.push(
+            Uuid::parse_str(value)
+                .unwrap_or_else(|_| panic!("chunk {index} must carry a valid audioRef id")),
+        );
+    }
+
+    assert_eq!(
+        router.health("tts-primary"),
+        Some(ProviderHealth::Failed),
+        "two consecutive rate limits contain the cloud provider so chunk 2 skips it"
+    );
+    assert_eq!(audio_ids.len(), 3);
+    for (index, audio_id) in audio_ids.iter().enumerate() {
+        let bytes = store
+            .take(*audio_id)
+            .unwrap_or_else(|| panic!("fallback audio for chunk {index} must exist"));
+        assert_eq!(bytes, chunks[index].as_bytes());
+    }
 }
 
 /// The **real OS voice** through the full router → `audioRef` path. Windows-only

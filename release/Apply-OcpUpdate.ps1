@@ -11,6 +11,7 @@ param(
     [string]$CurrentVersion,
     [Parameter(Mandatory = $true)][ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')]
     [string]$TargetVersion,
+    [Parameter(Mandatory = $true)][ValidateSet('stable','preview')][string]$UpdateChannel,
     [Parameter(Mandatory = $true)][string]$StatusFile,
     [Parameter(Mandatory = $true)][string]$HealthFile,
     [string]$ProcessIds = '',
@@ -138,7 +139,7 @@ function Assert-PortableBundle {
         'BUILD-INFO.json', 'THIRD-PARTY-NOTICES.txt', 'ocp-launcher.exe', 'Start-OCP.ps1',
         'Apply-OcpUpdate.ps1', 'ocp-runtime.exe', 'ocp-runtime.pck',
         'desktop-shell\OCP.exe', 'desktop-shell\resources\app.asar',
-        'bin\ocp-kernel.exe', 'bin\ocp-native-companion-window.exe',
+        'bin\ocp-kernel.exe', 'bin\ocp-skill-worker.exe', 'bin\ocp-native-companion-window.exe',
         'bin\ocp-release-check.exe',
         "bin\windows\$($info.architecture)\ocp_desktop_runtime_ext.dll"
     )
@@ -147,12 +148,38 @@ function Assert-PortableBundle {
             throw "Target bundle is missing: $relative"
         }
     }
+    foreach ($name in @('Data', 'portable.mode')) {
+        if (Test-Path -LiteralPath (Join-Path $Destination $name)) {
+            throw "Target bundle contains reserved portable user-data path: $name"
+        }
+    }
+    if (@(Get-ChildItem -LiteralPath $Destination -Force | Where-Object { $_.Name -match '^unins[0-9]{3}\.(exe|dat|msg)$' }).Count) {
+        throw 'Target portable bundle must not supply installer metadata'
+    }
     foreach ($name in @('logs', 'updates', 'updater', 'user-data', 'userdata', '.cache')) {
         if (Test-Path -LiteralPath (Join-Path $Destination $name) -PathType Container) {
             throw "Target bundle contains transient/runtime data directory: $name"
         }
     }
     return $info
+}
+
+# Preserve Inno's uninstall registration when replacing application files.
+function Copy-InstalledUninstaller {
+    param([string]$Source, [string]$Destination)
+    $files = @(Get-ChildItem -LiteralPath $Source -Force -File |
+        Where-Object { $_.Name -match '^unins[0-9]{3}\.(exe|dat|msg)$' })
+    foreach ($file in $files) {
+        if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Uninstaller metadata must not be a reparse point: $($file.Name)"
+        }
+        $target = Join-Path $Destination $file.Name
+        if (Test-Path -LiteralPath $target) { throw "Update bundle conflicts with installer metadata: $($file.Name)" }
+        Copy-Item -LiteralPath $file.FullName -Destination $target
+        if ((Get-FileHash -LiteralPath $file.FullName).Hash -cne (Get-FileHash -LiteralPath $target).Hash) {
+            throw "Uninstaller metadata copy failed: $($file.Name)"
+        }
+    }
 }
 
 function Wait-ForOcpProcesses {
@@ -183,7 +210,8 @@ function Stop-LauncherTree {
         try {
             $Launcher.Refresh()
             if (-not $Launcher.HasExited) {
-                & taskkill.exe /PID $Launcher.Id /T /F | Out-Null
+                # The Process object is the actual child started by this transaction.
+                $Launcher.Kill()
             }
         }
         catch { }
@@ -191,7 +219,9 @@ function Stop-LauncherTree {
 
     $installRootValue = [string](Get-Variable -Name install -ValueOnly -ErrorAction SilentlyContinue)
     if ([string]::IsNullOrWhiteSpace($installRootValue)) { return }
-    $prefix = (Get-FullPath $installRootValue).TrimEnd('\\') + '\\'
+    $prefix = (Get-FullPath $installRootValue).TrimEnd('\') + '\'
+    $ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
     $deadline = [DateTime]::UtcNow.AddSeconds(8)
     do {
         $survivors = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
@@ -201,7 +231,23 @@ function Stop-LauncherTree {
         })
         if ($survivors.Count -eq 0) { return }
         foreach ($process in $survivors) {
-            Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction SilentlyContinue
+            if ([int]$process.SessionId -ne $sessionId -or [int]$process.ProcessId -eq $PID) { continue }
+            $candidate = $null
+            try {
+                $candidate = [Diagnostics.Process]::GetProcessById([int]$process.ProcessId)
+                # Open the handle before checking identity; do not kill a newly reused PID.
+                $null = $candidate.Handle
+                if ($candidate.HasExited -or $candidate.SessionId -ne $sessionId -or
+                    [math]::Abs(($candidate.StartTime.ToUniversalTime() - $process.CreationDate.ToUniversalTime()).TotalMilliseconds) -gt 2) { continue }
+                $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction Stop
+                if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $ownerSid) { continue }
+                $actualPath = $candidate.MainModule.FileName
+                if ([string]::IsNullOrWhiteSpace($actualPath) -or
+                    -not (Get-FullPath $actualPath).StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { continue }
+                $candidate.Kill()
+            }
+            catch { }
+            finally { if ($null -ne $candidate) { $candidate.Dispose() } }
         }
         Start-Sleep -Milliseconds 150
     } while ([DateTime]::UtcNow -lt $deadline)
@@ -215,6 +261,8 @@ function Start-OcpLauncher {
     Remove-Item -LiteralPath $HealthFile -Force -ErrorAction SilentlyContinue
     $env:OCP_UPDATE_HEALTH_FILE = $HealthFile
     $env:OCP_UPDATE_EXPECTED_VERSION = $ExpectedVersion
+    # A fresh marker capability for every launch, including rollback.
+    $env:OCP_UPDATE_TRANSACTION_ID = [guid]::NewGuid().ToString('N')
     $workingDirectory = Split-Path -Parent $LauncherPath
     if ([System.IO.Path]::GetExtension($LauncherPath) -ieq '.exe') {
         return Start-Process -FilePath $LauncherPath -WorkingDirectory $workingDirectory -WindowStyle Hidden -PassThru
@@ -236,7 +284,20 @@ function Wait-ForHealth {
         if (Test-Path -LiteralPath $HealthFile -PathType Leaf) {
             try {
                 $health = Get-Content -LiteralPath $HealthFile -Raw | ConvertFrom-Json
-                if ($health.state -eq 'ready' -and $health.version -eq $ExpectedVersion) { return }
+                if ($health.state -eq 'ready' -and $health.version -ceq $ExpectedVersion -and
+                    $health.transactionId -ceq $env:OCP_UPDATE_TRANSACTION_ID -and
+                    $health.phase -in @('runtime-ready','native-surface-adopted') -and [int]$health.pid -gt 0) {
+                    if ($startLeaf -eq 'ocp-launcher.exe') {
+                        # A native marker must come from this launcher's actual Runtime child.
+                        $runtime = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f [int]$health.pid) -ErrorAction Stop
+                        $runtimePath = Join-Path $install 'ocp-runtime.exe'
+                        if ($null -ne $runtime -and -not $Launcher.HasExited -and
+                            [int]$runtime.ParentProcessId -eq $Launcher.Id -and
+                            [string]$runtime.ExecutablePath -ieq $runtimePath -and
+                            $runtime.CreationDate.ToUniversalTime() -ge $Launcher.StartTime.ToUniversalTime()) { return }
+                    }
+                    else { return }
+                }
             }
             catch { }
         }
@@ -268,12 +329,61 @@ $launcher = $null
 $swapped = $false
 
 try {
+    # Portable mode keeps live Data and coordination files within the
+    # directory being swapped. Reject before moving files until supported.
+    if ((Test-Path -LiteralPath (Join-Path $install 'portable.mode')) -or
+        (Test-Path -LiteralPath (Join-Path $install 'Data'))) {
+        throw 'Portable automatic update is not supported safely; keep the existing installation and use a separate verified package.'
+    }
+    foreach ($path in @($staging, $StatusFile, $HealthFile, $recovery)) {
+        if ($path.TrimEnd('\') -ieq $install.TrimEnd('\') -or (Test-PathWithin $install $path)) {
+            throw 'Update coordination paths must be outside the installation directory'
+        }
+    }
+    $installedInfo = Get-BuildInfo $install
+    if ($installedInfo.version -ne $CurrentVersion -or $installedInfo.platform -ne 'windows' -or $installedInfo.architecture -notin @('arm64','x86_64')) {
+        throw 'Installed build identity does not match the requested update'
+    }
+    if ($UpdateChannel -eq 'stable') {
+        if ($installedInfo.stableUpdateTrustReady -ne $true) { throw 'Stable update trust is not ready' }
+        $keyId = [string]$installedInfo.updateKeyId
+        $publicKey = [string]$installedInfo.updatePublicKeyBase64
+    }
+    else {
+        $keyId = [string]$installedInfo.updatePreviewKeyId
+        $publicKey = [string]$installedInfo.updatePreviewPublicKeyBase64
+    }
+    if ([string]::IsNullOrWhiteSpace($keyId) -or [string]::IsNullOrWhiteSpace($publicKey)) {
+        throw 'Installed update trust is incomplete'
+    }
+    $manifestPath = "$artifact.manifest.json"
+    $verifier = Join-Path $install 'bin\ocp-release-check.exe'
+    foreach ($inputPath in @($artifact, $manifestPath, $verifier)) {
+        if (-not (Test-Path -LiteralPath $inputPath -PathType Leaf)) { throw 'Signed staged update input is missing' }
+        if ((Get-Item -LiteralPath $inputPath).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse-point update input refused' }
+    }
     Write-ApplyStatus 'apply_requested' "Applying update $TargetVersion after explicit user approval"
     New-Item -ItemType Directory -Force -Path $incoming | Out-Null
     Write-ApplyStatus 'stopping' 'Waiting for the running OCP processes to exit'
     Wait-ForOcpProcesses -TimeoutSeconds $ProcessTimeoutSeconds
     Write-ApplyStatus 'validating' 'Validating signed staged bundle contents'
-    [void](Assert-PortableBundle -Archive $artifact -Destination $incoming)
+    # Hold both inputs read-only through verification and extraction. A staged
+    # status file alone is not proof of authenticity of the bytes being applied.
+    $artifactLock = [IO.File]::Open($artifact, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $manifestLock = [IO.File]::Open($manifestPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            & $verifier verify-staged --manifest-file $manifestPath --artifact-path $artifact --current-version $CurrentVersion --target-version $TargetVersion --platform windows --arch ([string]$installedInfo.architecture) --channel $UpdateChannel --key-id $keyId --public-key-base64 $publicKey
+            if ($LASTEXITCODE -ne 0) { throw 'Signed staged update verification failed' }
+            $candidate = Assert-PortableBundle -Archive $artifact -Destination $incoming
+        }
+        finally { $manifestLock.Dispose() }
+    }
+    finally { $artifactLock.Dispose() }
+    if ($installedInfo.version -ne $CurrentVersion -or $candidate.architecture -ne $installedInfo.architecture) {
+        throw 'Installed version or update architecture mismatch'
+    }
+    Copy-InstalledUninstaller -Source $install -Destination $incoming
 
     New-Item -ItemType Directory -Force -Path $recovery | Out-Null
     Write-ApplyStatus 'swapping' 'Switching the per-user installation transactionally'

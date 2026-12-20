@@ -19,14 +19,14 @@ func reset() -> void:
 	committed_chars = 0
 
 
-func take_ready(full_text: String, final: bool = false, stable_pause: bool = false) -> Array[String]:
+func take_ready(full_text: String, final: bool = false, stable_pause: bool = false, allow_unicode_soft_cut: bool = true) -> Array[String]:
 	var chunks: Array[String] = []
 	if full_text.length() <= committed_chars:
 		return chunks
 
 	while committed_chars < full_text.length():
 		var remaining := full_text.substr(committed_chars)
-		var boundary := _stable_boundary(remaining, final, stable_pause)
+		var boundary := _stable_boundary(remaining, final, stable_pause, allow_unicode_soft_cut)
 		if boundary <= 0:
 			break
 		var chunk := remaining.substr(0, boundary).strip_edges()
@@ -40,7 +40,7 @@ func take_ready(full_text: String, final: bool = false, stable_pause: bool = fal
 	return chunks
 
 
-func _stable_boundary(text: String, final: bool, stable_pause: bool = false) -> int:
+func _stable_boundary(text: String, final: bool, stable_pause: bool = false, allow_unicode_soft_cut: bool = true) -> int:
 	if text.is_empty():
 		return 0
 
@@ -52,15 +52,23 @@ func _stable_boundary(text: String, final: bool, stable_pause: bool = false) -> 
 		var soft_cut := _last_break_before(text, HARD_LIMIT)
 		if soft_cut >= MIN_PHRASE:
 			return soft_cut
-		return _safe_unicode_boundary(text, HARD_LIMIT)
+		if allow_unicode_soft_cut:
+			return _safe_unicode_boundary(text, HARD_LIMIT)
+		# Bubble presentation must not manufacture a visual word boundary inside
+		# whitespace-free Thai. Wait for punctuation/final text and let the native
+		# text renderer perform Unicode line breaking instead.
+		return text.length() if final else 0
 
 	if text.length() >= SOFT_LIMIT:
 		var phrase_cut := _last_phrase_break(text)
 		if phrase_cut >= MIN_PHRASE:
 			return phrase_cut
-		# Thai commonly has no spaces between words. Waiting until the hard limit
-		# makes first voice unnecessarily late, so use a Unicode-safe soft bound.
-		return _safe_unicode_boundary(text, SOFT_LIMIT)
+		# TTS may start at a Unicode-safe soft bound for latency. Bubble callers
+		# opt out so a Thai word is never split merely because a character count
+		# threshold was reached.
+		if allow_unicode_soft_cut:
+			return _safe_unicode_boundary(text, SOFT_LIMIT)
+		return text.length() if final else 0
 
 	# A provider pause is a stronger stability signal than raw token arrival.
 	# It lets short punctuation-free Thai phrases start voice before finalization

@@ -46,6 +46,14 @@ fn foreground(process_name: &str) -> Envelope {
     )
 }
 
+fn mouse(state: &str) -> Envelope {
+    ev(
+        "ocp.plugin.os-telemetry-mouse-changed",
+        "com.ocp.os-sensors",
+        json!({ "pluginId": "com.ocp.os-sensors", "state": state, "idleMs": 120_000 }),
+    )
+}
+
 // --- Debounce (RFC-0005 "Debounce") -----------------------------------------
 
 #[test]
@@ -104,6 +112,29 @@ fn candidate_holding_past_dwell_commits_and_emits_state_changed() {
     assert_eq!(out.correlation_id, Some(cause2.id));
     out.validate().expect("must be a valid envelope (CS-EVT)");
     assert_eq!(engine.current_state(), &ActivityState::Coding);
+}
+
+#[test]
+fn lower_confidence_mouse_idle_does_not_reset_foreground_meeting_dwell() {
+    let mut engine = ActivityContextEngine::new(ocp_activity_context::default_interpreters());
+
+    assert!(engine
+        .handle_signal(&foreground("ms-teams.exe"), t(0))
+        .is_none());
+    // The kernel emits mouse telemetry after foreground telemetry in the
+    // same sampler tick. Idle is valid evidence for Away, but weaker than a
+    // foreground meeting app and must not reset its pending dwell.
+    assert!(engine.handle_signal(&mouse("idle"), t(1)).is_none());
+
+    let out = engine
+        .handle_signal(&foreground("ms-teams.exe"), t(6))
+        .expect("Meeting dwell must survive the weaker mouse-idle signal");
+    assert_eq!(out.data["newState"], "Meeting");
+    assert_eq!(engine.current_state(), &ActivityState::Meeting);
+    assert!(engine
+        .audit_log()
+        .iter()
+        .any(|line| line.contains("retained over mouse-idle-sustained")));
 }
 
 #[test]

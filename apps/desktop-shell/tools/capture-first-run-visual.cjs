@@ -51,7 +51,34 @@ app.whenReady().then(async () => {
       true,
     );
     if (!reportText) throw new Error('visual report was not found in the fixture DOM');
-    const image = await win.webContents.capturePage();
+    // Capture a fresh real software-offscreen compositor frame after the report.
+    const image = await new Promise((resolve, reject) => {
+      const contents = win.webContents;
+      const cleanup = () => {
+        clearTimeout(timer);
+        contents.removeListener('paint', onPaint);
+        contents.removeListener('render-process-gone', onGone);
+      };
+      const onPaint = (_event, _dirty, frame) => {
+        if (frame.isEmpty()) return;
+        cleanup();
+        resolve(frame);
+      };
+      const onGone = (_event, details) => {
+        cleanup();
+        reject(new Error('visual renderer exited: ' + details.reason));
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error('offscreen compositor did not deliver a nonempty frame within 5000ms'));
+      }, 5000);
+      contents.on('paint', onPaint);
+      contents.once('render-process-gone', onGone);
+      contents.invalidate();
+    });
+    if (image.isEmpty()) throw new Error('empty visual screenshot');
+    const imageSize = image.getSize();
+    if (imageSize.width <= 0 || imageSize.height <= 0) throw new Error('invalid visual screenshot dimensions');
     fs.mkdirSync(path.dirname(path.resolve(screenshotPath)), { recursive: true });
     fs.writeFileSync(path.resolve(screenshotPath), image.toPNG());
     process.stdout.write(`OCP_VISUAL_REPORT=${reportText}\n`);

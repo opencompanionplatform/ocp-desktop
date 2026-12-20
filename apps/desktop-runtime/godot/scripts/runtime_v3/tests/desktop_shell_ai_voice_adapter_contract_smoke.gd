@@ -6,14 +6,17 @@ const AdapterScript = preload("res://scripts/runtime_v3/services/desktop_shell_f
 class FakeContext:
 	extends Node
 	var character := {"voice_profile": {"gender": "female", "age": "child", "thaiSpeechStyle": "feminine"}}
+	var package := {"active_id": "character.sabai", "active_version": "1.0.0"}
 	var settings := {
 		"ai_provider_id": "offline", "ai_base_url": "", "ai_model": "", "ai_timeout_seconds": 45,
 		"tts_enabled": true, "tts_provider_id": "auto", "tts_model": "gemini-2.5-flash-preview-tts", "tts_voice": "auto",
 	}
 	var runtime_config := {}
+	var snapshot_calls := 0
 	func update_settings(values: Dictionary) -> void:
 		settings = values.duplicate(true)
 	func snapshot() -> Dictionary:
+		snapshot_calls += 1
 		return {"character": character.duplicate(true), "settings": settings.duplicate(true)}
 
 
@@ -46,6 +49,7 @@ class FakeAI:
 	var tested := {}
 	var discovered := {}
 	var reloads := 0
+	var reachable := false
 	func reload_provider() -> void:
 		reloads += 1
 	func test_connection(values: Dictionary = {}) -> void:
@@ -53,7 +57,7 @@ class FakeAI:
 	func discover_models(values: Dictionary = {}) -> void:
 		discovered = values.duplicate(true)
 	func provider_status() -> Dictionary:
-		return {"configured": true, "reachable": false}
+		return {"configured": true, "reachable": reachable}
 
 
 class FakeCredential:
@@ -110,6 +114,12 @@ func _run() -> void:
 	adapter.configure(context, bus)
 	adapter.bind_services(services)
 
+	# New installs use the Thai-capable stable Gemini Flash model; retain
+	# older selections for existing persisted profiles only.
+	var tts_default_ok: bool = AdapterScript.DEFAULT_TTS_MODEL_ID == "gemini-3.8-flash-tts" \
+		and AdapterScript.TTS_MODEL_IDS.has("gemini-3.1-flash-tts-preview") \
+		and AdapterScript.TTS_PROVIDER_IDS.has("gemini")
+
 	var ai_settings := {
 		"providerId": "ollama", "baseUrl": "http://127.0.0.1:11434", "model": "smoke-model",
 		"timeoutSeconds": 45, "ttsEnabled": true, "ttsProviderId": "auto", "ttsModel": "gemini-2.5-flash-preview-tts", "ttsVoice": "auto",
@@ -158,6 +168,18 @@ func _run() -> void:
 
 	var wire_voice_test_value: Variant = JSON.parse_string(JSON.stringify({"type": "control.voice.test", "settings": ai_settings}))
 	var wire_voice_test: Dictionary = wire_voice_test_value if wire_voice_test_value is Dictionary else {}
+	# Regression: an unsaved TTS-enabled form must not publish audio requests
+	# while the actual Runtime voice service is still disabled.
+	context.settings["tts_enabled"] = false
+	var published_before_unsaved: int = bus.published.size()
+	adapter._handle_command(wire_voice_test, "voice-test-unsaved")
+	var unsaved_voice_rejected: bool = bus.published.size() == published_before_unsaved \
+		and adapter.pending_voice_test.is_empty() \
+		and adapter.command_results.any(func(result: Dictionary) -> bool:
+			return result.get("id", "") == "voice-test-unsaved" \
+				and result.get("status", "") == "failed" \
+				and result.get("errorCode", "") == "tts-disabled")
+	context.settings["tts_enabled"] = true
 	adapter._handle_command(wire_voice_test, "voice-test-1")
 	var voice_request: Dictionary = bus.published.back() if not bus.published.is_empty() else {}
 	var voice_payload: Dictionary = voice_request.get("payload", {})
@@ -191,6 +213,7 @@ func _run() -> void:
 	adapter._handle_command({"type": "shell.chat-focus", "active": false}, "")
 	var focus_coordinated: bool = services.native_host_lifecycle.focus_states == [true, false]
 
+	var snapshot_calls_before_projection := context.snapshot_calls
 	var projection: Dictionary = adapter._ai_control_snapshot()
 	var projection_ok: bool = projection.get("settings", {}).get("providerId", "") == "ollama" \
 		and projection.get("settings", {}).get("ttsVoiceMode", "") == "custom" \
@@ -211,6 +234,9 @@ func _run() -> void:
 		and character_projection.get("ttsVoiceAge", "") == "child" \
 		and character_projection.get("thaiSpeechStyle", "") == "feminine" \
 		and adapter._resolved_voice_setting(character_projection) == "profile:female:child"
+	# Snapshot projection must not deep-copy the entire RuntimeContext just
+	# to read the Character voice profile on each Desktop Shell heartbeat.
+	var avoids_context_deep_copy := context.snapshot_calls == snapshot_calls_before_projection
 	var saved_before_invalid := services.settings_service.saved.duplicate(true)
 	adapter._handle_command({"type": "control.ai.update", "settings": ai_settings.merged({"credential": "must-not-cross"})}, "ai-invalid-1")
 	var secret_rejected: bool = services.settings_service.saved == saved_before_invalid \
@@ -225,10 +251,47 @@ func _run() -> void:
 	var clear_ok: bool = adapter.chat_messages.is_empty() \
 		and adapter.command_results.any(func(result: Dictionary) -> bool: return result.get("id", "") == "chat-clear-1" and result.get("status", "") == "succeeded")
 
-	var ok: bool = save_ok and ai_started and ai_finished and discovery_started and discovery_finished and voice_started and voice_finished and voice_language_ok \
+	# A transient provider HTTP failure must not brick text input when the
+	# provider remains reachable; the failed assistant turn is not AI history.
+	services.ai_service.reachable = true
+	adapter.chat_active_message_id = "failure-1"
+	adapter.chat_status = "thinking"
+	adapter._on_chat_failed({"message_id": "failure-1", "error": "AI provider request failed: RateLimited"})
+	var transient_recoverable := adapter.chat_status == "ready" \
+		and adapter.chat_messages.any(func(message: Dictionary) -> bool:
+			return str(message.get("status", "")) == "failed" and str(message.get("text", "")).contains("rate limit")) \
+		and not adapter._chat_history_for_ai().any(func(message: Dictionary) -> bool:
+			return str(message.get("text", "")).contains("rate limit"))
+
+	adapter.chat_active_message_id = "failure-2"
+	adapter.chat_status = "thinking"
+	adapter._on_chat_failed({"message_id": "failure-2", "error": "AI provider request failed: InvalidRequest"})
+	var invalid_request_classified := adapter.chat_status == "ready" \
+		and adapter.chat_messages.any(func(message: Dictionary) -> bool:
+			return str(message.get("status", "")) == "failed" and str(message.get("text", "")).contains("rejected the request"))
+
+	# Verify all three user-selected TTS routes survive save -> settings -> snapshot.
+	# This is an in-memory contract; Windows profile persistence is checked in QA.
+	var provider_roundtrip_ok := true
+	for choice in ["auto", "gemini", "system"]:
+		var provider_settings: Dictionary = ai_settings.duplicate(true)
+		provider_settings["ttsProviderId"] = choice
+		provider_settings["ttsModel"] = AdapterScript.DEFAULT_TTS_MODEL_ID
+		var provider_wire_value: Variant = JSON.parse_string(JSON.stringify({
+			"type": "control.ai.update", "settings": provider_settings,
+		}))
+		var provider_wire: Dictionary = provider_wire_value if provider_wire_value is Dictionary else {}
+		adapter._handle_command(provider_wire, "provider-choice-" + choice)
+		var restored: Dictionary = adapter._ai_control_snapshot().get("settings", {})
+		provider_roundtrip_ok = provider_roundtrip_ok \
+			and str(services.settings_service.saved.get("tts_provider_id", "")) == choice \
+			and str(services.settings_service.saved.get("tts_model", "")) == AdapterScript.DEFAULT_TTS_MODEL_ID \
+			and str(restored.get("ttsProviderId", "")) == choice
+
+	var ok: bool = tts_default_ok and provider_roundtrip_ok and invalid_request_classified and transient_recoverable and save_ok and ai_started and ai_finished and discovery_started and discovery_finished and unsaved_voice_rejected and voice_started and voice_finished and voice_language_ok \
 		and voice_synthesizing and voice_playing and playback_healthy and playback_failed_safe \
-		and focus_coordinated and projection_ok and character_profile_projection_ok and secret_rejected and reconnect_started and reconnect_finished and clear_ok
-	print("[G16.27] AI/Voice adapter save=", save_ok, " ai_test=", ai_started and ai_finished, " discovery=", discovery_started and discovery_finished, " voice_test=", voice_started and voice_finished, " playback_health=", voice_synthesizing and voice_playing and playback_healthy and playback_failed_safe, " chat_focus=", focus_coordinated, " reconnect=", reconnect_started and reconnect_finished, " clear=", clear_ok, " projection=", projection_ok, " character_profile_projection=", character_profile_projection_ok, " secret_rejected=", secret_rejected, " ok=", ok)
+		and focus_coordinated and projection_ok and character_profile_projection_ok and avoids_context_deep_copy and secret_rejected and reconnect_started and reconnect_finished and clear_ok
+	print("[G16.27] AI/Voice adapter save=", save_ok, " ai_test=", ai_started and ai_finished, " discovery=", discovery_started and discovery_finished, " voice_test=", voice_started and voice_finished, " playback_health=", voice_synthesizing and voice_playing and playback_healthy and playback_failed_safe, " chat_focus=", focus_coordinated, " reconnect=", reconnect_started and reconnect_finished, " transient_recoverable=", transient_recoverable, " invalid_request_classified=", invalid_request_classified, " clear=", clear_ok, " projection=", projection_ok, " character_profile_projection=", character_profile_projection_ok, " no_context_deep_copy=", avoids_context_deep_copy, " secret_rejected=", secret_rejected, " provider_roundtrip=", provider_roundtrip_ok, " ok=", ok)
 	holder.queue_free()
 	await process_frame
 	quit(0 if ok else 1)

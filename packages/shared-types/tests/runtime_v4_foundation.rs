@@ -39,6 +39,7 @@ fn runtime_v4_contexts_are_accepted() {
         "ocp.planner.plan-created",
         "ocp.scheduler.work-preempted",
         "ocp.physics.body-landed",
+        "ocp.voice.asr-final",
     ];
 
     for name in names {

@@ -20,6 +20,7 @@ export function buildPreviewFrameSource(preview: RuntimePreview, identityMatches
 export function previewFallbackText(preview: RuntimePreview, identityMatches: boolean): string {
   if (!identityMatches) return "Preparing Runtime preview…";
   if (preview.status === "failed") {
+    if (preview.errorCode === "svg-preview-requires-raster-export") return "SVG preview exceeds supported vector limits. Export the sprite as PNG or WebP.";
     return preview.errorCode ? `Preview unavailable: ${preview.errorCode}` : "Preview unavailable";
   }
   if (preview.status === "idle") return "Preview unavailable";

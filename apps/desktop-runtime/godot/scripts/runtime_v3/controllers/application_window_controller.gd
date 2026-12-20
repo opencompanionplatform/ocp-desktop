@@ -169,14 +169,18 @@ func stop() -> void:
 		context.context_changed.disconnect(_on_context_changed)
 
 
-func _on_chat_open(_payload: Dictionary = {}) -> void:
-	if _try_open_desktop_shell(&"chat"):
+func _on_chat_open(payload: Dictionary = {}) -> void:
+	if _try_open_desktop_shell(&"chat", payload):
 		return
 	if is_instance_valid(application_window) and application_window.has_method("show_chat_window"):
 		application_window.call("show_chat_window")
 	elif is_instance_valid(chat_window):
 		chat_window.show()
 		chat_window.grab_focus()
+	var draft_text := str(payload.get("draftText", "")).strip_edges()
+	if not draft_text.is_empty() and not bool(payload.get("autoSubmit", false)) and is_instance_valid(chat_input):
+		chat_input.text = draft_text
+		chat_input.grab_focus()
 
 
 func _on_chat_close(_payload: Dictionary = {}) -> void:
@@ -330,7 +334,7 @@ func _on_open(payload: Dictionary) -> void:
 	application_window.grab_focus()
 
 
-func _try_open_desktop_shell(view: StringName) -> bool:
+func _try_open_desktop_shell(view: StringName, payload: Dictionary = {}) -> bool:
 	# Keep the optional Electron launcher out of the Runtime startup service
 	# graph.  The companion must boot exactly as before; only a user menu action
 	# with explicit opt-in may load and invoke this presentation helper.
@@ -340,7 +344,7 @@ func _try_open_desktop_shell(view: StringName) -> bool:
 	if launcher_script == null:
 		return false
 	var launcher: Variant = launcher_script.new()
-	var opened: bool = launcher != null and launcher.has_method("try_open") and bool(launcher.call("try_open", view))
+	var opened: bool = launcher != null and launcher.has_method("try_open") and bool(launcher.call("try_open", view, payload))
 	if launcher is Object and is_instance_valid(launcher):
 		launcher.free()
 	return opened
@@ -1090,15 +1094,38 @@ func _startup_registration_service() -> Node:
 
 
 func _sync_startup_registration() -> void:
+	# The source Godot editor shares runtime profile settings with the installed
+	# application. Never auto-enrol the developer launcher simply because the
+	# installed application has a saved startup preference. Explicit Settings
+	# changes may still register the separate development Run value.
+	if OS.get_executable_path().get_file().to_lower().contains("godot") and OS.get_environment("OCP_DEV_AUTOSTART") != "1":
+		return
 	if not is_instance_valid(context):
 		return
 	var startup_service := _startup_registration_service()
 	if not is_instance_valid(startup_service):
 		return
 	var enabled := bool(context.settings.get("start_with_windows", false))
-	# Reconcile persisted intent with the per-user Windows Run key on startup.
-	# This also upgrades settings saved by earlier UI-only builds into a real
-	# startup registration without requiring the user to toggle it again.
+	# The installer can register HKCU Run before Runtime has ever saved settings.
+	# Preserve that explicit installer choice on the first run instead of wiping
+	# its Run value because the in-memory default is false. Once persisted, the
+	# Settings preference is authoritative (including an explicit false).
+	if not context.settings.has("start_with_windows") and bool(startup_service.call("is_enabled")):
+		if is_instance_valid(services) and is_instance_valid(services.settings_service) \
+		and bool(services.settings_service.call("save_settings", {"start_with_windows": true})):
+			enabled = true
+		else:
+			push_warning("ApplicationWindowController: failed to import installer startup preference")
+			return
+	# Release acceptance trace: distinguish a saved false preference from an
+	# initialization-order bug that would erroneously clear HKCU Run.
+	print("[StartupRegistration] reconcile enabled=%s settings_has_key=%s command_registered=%s" % [
+		enabled,
+		context.settings.has("start_with_windows"),
+		bool(startup_service.call("is_enabled")),
+	])
+	# Reconcile the preferred state and repair stale Run commands after an
+	# update or relocation; registration is always scoped to the current user.
 	if not bool(startup_service.call("set_enabled", enabled)):
 		push_warning("ApplicationWindowController: unable to reconcile Start with Windows: %s" % str(startup_service.get("last_error")))
 

@@ -44,6 +44,9 @@ desktop.ini
 *.tsbuildinfo
 
 # Local acceptance artifacts, backup snapshots, and obsolete scratch copies
+# Keep local Rust target cache and pre-fix Godot snapshots on disk, never in Git.
+/target-voice-fix-check/
+**/*.gd.before-*
 /artifacts/
 /$null
 /apps/bk/

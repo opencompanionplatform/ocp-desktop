@@ -7,7 +7,9 @@ func _initialize() -> void:
 	call_deferred("_run")
 
 func _run() -> void:
-	var path := ProjectSettings.globalize_path("res://../../../release/starter-local/effect.starter-neon-1.0.0.ocp")
+	var path := OS.get_environment("OCP_TEST_EFFECT_STARTER_PATH").strip_edges()
+	if path.is_empty():
+		path = ProjectSettings.globalize_path("res://../../../release/starter-local/effect.starter-neon-1.0.0.ocp")
 	var reader = ReaderScript.new()
 	var read_result = reader.read(path)
 	var read_ok := bool(read_result.ok)

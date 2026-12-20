@@ -32,7 +32,7 @@ chrono.workspace = true
 # commits to SQLCipher-class encryption specifically, so — unlike I5's TLS
 # `rustls`->`native-tls` swap — there is no non-SQLCipher backend to fall
 # back to; only the OpenSSL-sourcing method is negotiable, not the cipher.
-rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
+rusqlite = { version = "0.42", features = ["bundled-sqlcipher-vendored-openssl"] }
 # ADR-0010 vector search: sqlite-vec's `vec_distance_cosine`, made available on
 # every SqliteStore connection via ocp-sqlite-vec's safe `register()` (the one
 # scoped-unsafe boundary — keeps this crate `forbid(unsafe_code)`). Spike-proven

@@ -8,6 +8,7 @@ var host: Control
 var bubble: Control
 var label: Label
 var generation: int = 0
+var proactive_suggestion_id := ""
 
 
 func bind_ui(character_host: Control, target_bubble: Control, target_label: Label) -> void:
@@ -16,6 +17,8 @@ func bind_ui(character_host: Control, target_bubble: Control, target_label: Labe
 	label = target_label
 	if is_instance_valid(bubble):
 		bubble.visible = false
+		if not bubble.gui_input.is_connected(_on_bubble_gui_input):
+			bubble.gui_input.connect(_on_bubble_gui_input)
 
 
 func start() -> void:
@@ -112,6 +115,7 @@ func _on_bubble_requested(payload: Dictionary) -> void:
 
 	generation += 1
 	var current_generation: int = generation
+	proactive_suggestion_id = str(payload.get("suggestionId", "")) if str(payload.get("source", "")) == "proactive-companion-v1" else ""
 	label.text = str(payload.get("text", "Hello from Runtime V3"))
 	bubble.visible = true
 	_layout()
@@ -123,8 +127,26 @@ func _on_bubble_requested(payload: Dictionary) -> void:
 		await get_tree().create_timer(duration).timeout
 		if generation == current_generation:
 			bubble.visible = false
+			proactive_suggestion_id = ""
 			event_bus.publish(&"bubble.hidden", {})
 			event_bus.publish(&"click_through.refresh_requested", {})
+
+
+func _on_bubble_gui_input(event: InputEvent) -> void:
+	if proactive_suggestion_id.is_empty() or not event is InputEventMouseButton:
+		return
+	var click := event as InputEventMouseButton
+	if not click.pressed or click.button_index != MOUSE_BUTTON_LEFT:
+		return
+	var accepted_id := proactive_suggestion_id
+	proactive_suggestion_id = ""
+	if is_instance_valid(bubble):
+		bubble.visible = false
+	event_bus.publish(&"proactive.offer.accept_requested", {
+		"suggestionId": accepted_id,
+		"source": "bubble-click",
+	})
+	event_bus.publish(&"click_through.refresh_requested", {})
 
 
 func _on_character_position_changed(_payload: Dictionary) -> void:

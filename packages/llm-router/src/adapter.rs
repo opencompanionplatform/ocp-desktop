@@ -32,6 +32,11 @@ pub enum ProviderError {
     Timeout,
     /// Elevated error rate; same escalation as `Timeout`.
     ElevatedErrorRate,
+    /// Provider rejected this request or its model/tool parameters (HTTP 4xx).
+    /// Never include response bodies, prompts or credentials in this code.
+    InvalidRequest,
+    /// Provider returned an unparseable or structurally invalid response.
+    InvalidResponse,
     /// Hard, immediate outage (connection refused, DNS failure) — goes
     /// straight to `Failed` regardless of current health (see `health.rs`).
     Unreachable,
@@ -329,6 +334,7 @@ impl Synthesizer for ReferenceSynthesizer {
 pub struct WindowsSynthesizer {
     gender: String,
     age: String,
+    allow_default_voice_fallback: bool,
 }
 
 impl Default for WindowsSynthesizer {
@@ -343,6 +349,19 @@ impl WindowsSynthesizer {
         Self {
             gender: "neutral".to_owned(),
             age: "adult".to_owned(),
+            allow_default_voice_fallback: false,
+        }
+    }
+
+    /// Best-effort emergency fallback after cloud TTS fails. For Thai input,
+    /// require an installed Thai voice instead of reading Thai with an English
+    /// voice. For other input the Windows default voice is acceptable.
+    #[must_use]
+    pub fn fallback_default() -> Self {
+        Self {
+            gender: String::new(),
+            age: String::new(),
+            allow_default_voice_fallback: true,
         }
     }
 
@@ -363,10 +382,21 @@ impl WindowsSynthesizer {
         Self {
             gender: gender.to_owned(),
             age: age.to_owned(),
+            allow_default_voice_fallback: false,
         }
     }
 
     fn preference_for(&self, text: &str) -> ocp_os_tts::VoicePreference {
+        if self.allow_default_voice_fallback {
+            let mut preference = ocp_os_tts::VoicePreference::default();
+            if text
+                .chars()
+                .any(|ch| ('\u{0e00}'..='\u{0e7f}').contains(&ch))
+            {
+                preference.language = "th-TH".to_owned();
+            }
+            return preference;
+        }
         let language = if text
             .chars()
             .any(|ch| ('\u{0e00}'..='\u{0e7f}').contains(&ch))
@@ -410,7 +440,11 @@ impl Synthesizer for WindowsSynthesizer {
         let preference = self.preference_for(text);
         let bytes = ocp_os_tts::synthesize_wav_with_preference(text, &preference)
             .map_err(|_| ProviderError::Unreachable)?;
-        let duration_ms = ocp_os_tts::wav_duration_ms(&bytes).unwrap_or(0);
+        // A successful OS command is not proof that it emitted audio. Never
+        // publish a header-only WAV as a successful provider response.
+        let duration_ms = ocp_os_tts::wav_duration_ms(&bytes)
+            .filter(|duration_ms| *duration_ms > 0)
+            .ok_or(ProviderError::InvalidResponse)?;
         Ok(Synthesized {
             bytes,
             format: ocp_audio_store::AudioFormat::Wav,
@@ -512,6 +546,18 @@ mod tests {
         assert_eq!(thai.gender, "female");
         assert_eq!(thai.age, "child");
         assert_eq!(synth.preference_for("hello").language, "en");
+    }
+
+    #[test]
+    fn emergency_windows_fallback_keeps_thai_text_on_a_thai_voice() {
+        let synth = WindowsSynthesizer::fallback_default();
+        let thai = synth.preference_for("สวัสดีค่ะ");
+        assert_eq!(thai.language, "th-TH");
+        assert!(thai.gender.is_empty());
+        assert!(thai.age.is_empty());
+        assert!(thai.voice_name.is_empty());
+        let english = synth.preference_for("hello");
+        assert!(english.language.is_empty());
     }
 
     #[test]

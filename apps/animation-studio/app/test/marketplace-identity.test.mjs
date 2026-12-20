@@ -59,13 +59,24 @@ test("M1 Animation Studio checks, reserves and releases Marketplace package iden
   assert.ok(calls.every(({ options }) => options.headers.authorization === "Bearer " + ACCESS));
 });
 
-test("M1 Animation Studio identity client is character-only and rejects invalid Cloud decisions", async () => {
+test("M1 Animation Studio identity client supports reviewed Marketplace package types and rejects invalid decisions", async () => {
+  const calls = [];
   const client = createStudioCreatorCloud({
     cloudApiUrl: "https://api.example/cloud-api",
-  }, async () => jsonResponse({ identity: { decision: "mystery", reservationExpiresAt: null } }));
+  }, async (url) => {
+    calls.push(String(url));
+    return jsonResponse({ identity: { decision: "available", reservationExpiresAt: null } });
+  });
 
-  await assert.rejects(() => client.getPackageIdentity(ACCESS, "skill.demo", "Demo"), TypeError);
-  await assert.rejects(() => client.getPackageIdentity(ACCESS, "character.demo", "Demo"), /invalid decision/);
+  assert.equal((await client.getPackageIdentity(ACCESS, "skill.demo", "Demo Skill")).decision, "available");
+  assert.equal((await client.getPackageIdentity(ACCESS, "effect.demo", "Demo Effect")).decision, "available");
+  await assert.rejects(() => client.getPackageIdentity(ACCESS, "plugin.demo", "Demo Plugin"), TypeError);
+  assert.ok(calls.some((value) => value.includes("packageId=skill.demo")));
+
+  const invalidDecisionClient = createStudioCreatorCloud({
+    cloudApiUrl: "https://api.example/cloud-api",
+  }, async () => jsonResponse({ identity: { decision: "mystery", reservationExpiresAt: null } }));
+  await assert.rejects(() => invalidDecisionClient.getPackageIdentity(ACCESS, "character.demo", "Demo"), /invalid decision/);
 });
 
 test("M1 Studio UI exposes explicit Marketplace identity controls and re-checks before Cloud upload", () => {

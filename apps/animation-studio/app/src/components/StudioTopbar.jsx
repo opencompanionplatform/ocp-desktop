@@ -5,8 +5,10 @@ import StudioModeNav from "./StudioModeNav.jsx";
 export default function StudioTopbar({
   activeMode,
   spriteFx,
+  skillStudio,
   onCharacter,
   onSpriteFx,
+  onSkill,
   creatorPortalUrl,
   desktopBridge,
   desktopEnvironment,
@@ -28,12 +30,14 @@ export default function StudioTopbar({
   onLocaleChange,
 }) {
   return <header className="studio-topbar">
-    <div className="studio-brand"><span className="studio-orb" />OCP Animation Studio</div>
+    <div className="studio-brand"><span className="studio-orb" />OCP Creator Studio</div>
     <StudioModeNav
       activeMode={activeMode}
       spriteFx={spriteFx}
+      skillStudio={skillStudio}
       onCharacter={onCharacter}
       onSpriteFx={onSpriteFx}
+      onSkill={onSkill}
       creatorPortalUrl={creatorPortalUrl}
     />
     <div className="studio-topbar-right">
@@ -62,4 +66,3 @@ export default function StudioTopbar({
     </div>
   </header>;
 }
- 

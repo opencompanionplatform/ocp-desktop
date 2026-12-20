@@ -24,7 +24,25 @@ const FRAME_MS: u64 = 20;
 const MODEL_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-transcribe-live";
 
+fn credential() -> Option<(String, &'static str)> {
+    match std::env::var("GEMINI_API_KEY").ok() {
+        Some(key) if !key.trim().is_empty() => Some((key, "env:GEMINI_API_KEY")),
+        _ => OsKeystoreCredentialStore::new(KEYSTORE_SERVICE)
+            .get("gemini-cloud")
+            .map(|key| (key, "OS keystore:gemini-cloud")),
+    }
+}
+
 fn main() {
+    // Local-only QA check: verify whether *this Windows user* has access to
+    // credentials, without reading a WAV, contacting Gemini or printing a key.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-credential")) {
+        let Some((_, source)) = credential() else {
+            fail("THAI_STT_CREDENTIAL=MISSING. Configure Gemini for the Windows account running this tool, or provide GEMINI_API_KEY in this process environment.");
+        };
+        println!("THAI_STT_CREDENTIAL=AVAILABLE source={source}");
+        return;
+    }
     let wav_path = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
@@ -38,15 +56,8 @@ fn main() {
         fail("WAV input produced no 16 kHz samples");
     }
 
-    let (key, source) = match std::env::var("GEMINI_API_KEY").ok() {
-        Some(key) if !key.trim().is_empty() => (Some(key), "env:GEMINI_API_KEY"),
-        _ => (
-            OsKeystoreCredentialStore::new(KEYSTORE_SERVICE).get("gemini-cloud"),
-            "OS keystore:gemini-cloud",
-        ),
-    };
-    let Some(key) = key else {
-        fail("No Gemini credential found. Set GEMINI_API_KEY or store gemini-cloud in the OCP OS keystore.");
+    let Some((key, source)) = credential() else {
+        fail("No Gemini credential found. Set GEMINI_API_KEY or store gemini-cloud in the OCP OS keystore for this Windows user.");
     };
 
     println!("credential source: {source}");

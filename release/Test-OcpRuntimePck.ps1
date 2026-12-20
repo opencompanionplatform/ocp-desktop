@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$GodotExe,
     [Parameter(Mandatory = $true)][string]$PckPath,
-    [switch]$RequirePublishable
+    [switch]$RequirePublishable,
+    [switch]$RequireBranding
 )
 
 Set-StrictMode -Version Latest
@@ -45,9 +46,13 @@ try {
     # verification deterministic even when no *_console.exe companion exists.
     $stdoutPath = Join-Path $hostDir 'godot-verify.stdout.log'
     $stderrPath = Join-Path $hostDir 'godot-verify.stderr.log'
+    $godotArgs = @('--headless', '--path', $hostDir, '--script', $verifierScript, '--', $pckFull)
+    if ($RequireBranding) { $godotArgs += '--require-branding' }
+    # Start-Process joins string arrays with spaces. Preserve each Windows path as one argument.
+    $commandLine = ($godotArgs | ForEach-Object { '"' + $_ + '"' }) -join ' '
     $process = Start-Process `
         -FilePath $godotCli `
-        -ArgumentList @('--headless', '--path', $hostDir, '--script', $verifierScript, '--', $pckFull) `
+        -ArgumentList $commandLine `
         -Wait `
         -PassThru `
         -RedirectStandardOutput $stdoutPath `
@@ -60,7 +65,7 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($text)) { Write-Host $text }
 
     if ($RequirePublishable) {
-        if ($exitCode -ne 0 -or $text -notmatch '(?m)^OCP_PCK_VERIFY_OK\s*$') {
+        if ($exitCode -ne 0 -or $text -notmatch '(?m)^OCP_PCK_VERIFY_OK\s*$' -or ($RequireBranding -and $text -notmatch '(?m)^OCP_PCK_BRANDING_OK\s*$')) {
             throw "Publishable PCK verification failed with exit code $exitCode"
         }
         Write-Host '[PCK] publishable compiled-PCK verification passed'

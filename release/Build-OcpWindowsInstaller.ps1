@@ -19,6 +19,9 @@ $bundle = (Resolve-Path -LiteralPath $BundleDirectory).Path
 $validator = Join-Path $releaseRoot 'Validate-OcpPortableBundle.ps1'
 & $validator -BundleDirectory $bundle -Version $Version -Arch $Arch
 $buildInfo = Get-Content -LiteralPath (Join-Path $bundle 'BUILD-INFO.json') -Raw | ConvertFrom-Json
+if ($buildInfo.PSObject.Properties['qaOnly'] -and $buildInfo.qaOnly -eq $true) {
+    throw 'Native Approval QA portable cannot become a Windows installer or production release.'
+}
 if ([string]$buildInfo.format -ne 'portable-desktop') {
     throw "Installer requires a current portable-desktop bundle; found format '$($buildInfo.format)'."
 }
@@ -33,6 +36,7 @@ foreach ($requiredPath in @(
     (Join-Path $bundle 'ocp-runtime.pck'),
     (Join-Path $bundle 'desktop-shell\OCP.exe'),
     (Join-Path $bundle 'bin\ocp-kernel.exe'),
+    (Join-Path $bundle 'bin\ocp-skill-worker.exe'),
     (Join-Path $bundle 'bin\ocp-native-companion-window.exe')
 )) {
     if (-not (Test-Path -LiteralPath $requiredPath -PathType Leaf)) {

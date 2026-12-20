@@ -30,6 +30,7 @@ class FakeUpdate:
 	var target_version := ""
 	var check_ready := true
 	var apply_ready := false
+	var availability := "ready"
 	func request_check() -> Dictionary:
 		check_calls += 1
 		state = "checking"
@@ -52,7 +53,7 @@ class FakeUpdate:
 	func safe_status() -> Dictionary:
 		return {
 			"currentVersion": "0.1.0", "channel": "preview", "state": state, "targetVersion": target_version,
-			"canCheck": check_ready, "canApply": apply_ready, "checkAvailabilityCode": "ready",
+			"canCheck": check_ready, "canApply": apply_ready, "checkAvailabilityCode": availability,
 			"automaticChecksEnabled": true, "nextAutomaticCheckSeconds": 3600, "stableTrustReady": false, "installOnRestart": install_on_restart,
 		}
 
@@ -159,8 +160,22 @@ func _run() -> void:
 		and not bool(applying_projection.get("canApply", true)) \
 		and applying_projection.get("messageCode", "") == "update-apply-requested"
 
-	var ok: bool = strict_check and check_started and check_finished and redacted and restart_policy_ok and restart_policy_strict and apply_revalidated and apply_accepted and applying_safe
-	print("[G16.13C] strict=", strict_check, " check=", check_started and check_finished, " redacted=", redacted, " restart_policy=", restart_policy_ok and restart_policy_strict, " revalidate=", apply_revalidated, " apply=", apply_accepted, " projection=", applying_safe, " ok=", ok)
+	# Portable safety must override even a stale ready projection.
+	services.update_service.state = "staged"
+	services.update_service.target_version = "0.2.0"
+	services.update_service.check_ready = false
+	services.update_service.apply_ready = false
+	services.update_service.availability = "portable-manual-update"
+	adapter._set_update_state("staged", "0.2.0")
+	var portable_projection: Dictionary = adapter._update_control_snapshot()
+	var portable_safe: bool = portable_projection.get("state", "") == "unavailable" \
+		and portable_projection.get("messageCode", "") == "update-portable-manual" \
+		and portable_projection.get("targetVersion", "") == "" \
+		and not bool(portable_projection.get("canCheck", true)) \
+		and not bool(portable_projection.get("canApply", true)) \
+		and not bool(portable_projection.get("installOnRestart", true))
+	var ok: bool = strict_check and check_started and check_finished and redacted and restart_policy_ok and restart_policy_strict and apply_revalidated and apply_accepted and applying_safe and portable_safe
+	print("[G16.13C] strict=", strict_check, " check=", check_started and check_finished, " redacted=", redacted, " restart_policy=", restart_policy_ok and restart_policy_strict, " revalidate=", apply_revalidated, " apply=", apply_accepted, " projection=", applying_safe, " portable_safe=", portable_safe, " ok=", ok)
 	holder.queue_free()
 	await process_frame
 	quit(0 if ok else 1)

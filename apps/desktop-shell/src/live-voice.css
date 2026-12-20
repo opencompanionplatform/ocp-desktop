@@ -1,0 +1,71 @@
+/* Live Voice is audio-first. Captions/history are explicit, opt-in views. */
+.gpt-live-voice-controls {
+  margin: 12px 20px 4px;
+  padding: 12px 15px;
+  border: 1px solid rgba(87, 168, 204, 0.32);
+  border-radius: 14px;
+  background: rgba(17, 44, 70, 0.42);
+  color: #eaf7ff;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.gpt-mini-chat .gpt-live-voice-controls {
+  margin: 8px 12px;
+  padding: 9px 11px;
+}
+.gpt-live-voice-heading, .gpt-live-voice-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.gpt-live-voice-heading strong { font-size: 0.89rem; }
+.gpt-live-voice-heading > span {
+  color: #a8c5dc;
+  font-size: 0.78rem;
+  margin-left: auto;
+}
+.gpt-live-voice-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #d7efff;
+  background: rgba(59, 106, 153, 0.2);
+  border: 1px solid rgba(127, 182, 218, 0.35);
+  padding: 6px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.8rem;
+}
+.gpt-live-voice-actions button:hover,
+.gpt-live-voice-actions button[aria-pressed="true"] {
+  background: rgba(62, 129, 175, 0.35);
+  border-color: rgba(131, 215, 245, 0.65);
+}
+.gpt-live-voice-actions button:focus-visible {
+  outline: 2px solid #76d4f4;
+  outline-offset: 2px;
+}
+.gpt-live-voice-captions {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 180px;
+  overflow: auto;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(3, 14, 31, 0.6);
+}
+.gpt-live-voice-captions p { margin: 0; font-size: 0.88rem; overflow-wrap: anywhere; }
+.gpt-live-voice-captions small, .gpt-live-transcript-warning { color: #b4ccdd; font-size: 0.75rem; line-height: 1.4; }
+.gpt-live-voice-error {
+  margin: 0;
+  padding: 8px 11px;
+  background: rgba(175, 83, 58, 0.15);
+  border-left: 3px solid #eeab72;
+  border-radius: 6px;
+  font-size: 0.86rem;
+  line-height: 1.45;
+}

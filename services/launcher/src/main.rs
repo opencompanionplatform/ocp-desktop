@@ -7,8 +7,17 @@ fn main() {
 
 #[cfg(windows)]
 mod windows_launcher {
+    #[cfg(feature = "agent-native-approval")]
+    use ocp_ipc::desktop_pin::HostDesktopPinPublisher;
+    #[cfg(feature = "agent-host-bootstrap")]
+    use ocp_ipc::host_bootstrap::{
+        BootstrapAudience, HostBootstrapPayload, HostBootstrapPublisher, TrustedBootstrapProcess,
+    };
+    #[cfg(feature = "agent-host-bootstrap")]
+    use ocp_ipc::runtime_pin::HostRuntimePinPublisher;
     use semver::Version;
     use serde::Deserialize;
+    use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
     use std::env;
     use std::ffi::OsStr;
@@ -16,27 +25,37 @@ mod windows_launcher {
     use std::io::{self, Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus};
+    #[cfg(feature = "agent-native-approval")]
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
     use std::thread;
     use std::time::{Duration, Instant};
     use url::Url;
     use uuid::Uuid;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::{
+        EqualSid, GetTokenInformation, TokenSessionId, TokenUser, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
-        REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateMutexW, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, CREATE_NO_WINDOW,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+        TerminateProcess, CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
@@ -44,6 +63,11 @@ mod windows_launcher {
     const MANAGED_ENV: &[&str] = &[
         "OCP_IPC_SOCKET",
         "OCP_IPC_TOKEN",
+        "OCP_AGENT_BOOTSTRAP_PIPE",
+        "OCP_AGENT_RUNTIME_PIN_PIPE",
+        "OCP_AGENT_DESKTOP_PIN_PIPE",
+        "OCP_AGENT_NATIVE_APPROVAL_PIPE",
+        "OCP_AGENT_NATIVE_APPROVAL_EXPERIMENTAL",
         "OCP_NATIVE_HOST_HANDOFF_PATH",
         "OCP_NATIVE_HOST_EVENT_PATH",
         "OCP_NATIVE_HOST_COMMAND_PATH",
@@ -56,10 +80,18 @@ mod windows_launcher {
         "OCP_NATIVE_INTERACTIVE",
         "OCP_NATIVE_PRODUCTION_ENABLED",
         "OCP_PRESENTATION_MODE",
+        "OCP_QA_MOVEMENT_UDP",
+        "OCP_MOVEMENT_TRANSPORT",
+        "OCP_NATIVE_MOVE_UDP_PORT",
+        "OCP_QA_ASYNC_SNAPSHOT_IO",
+        "OCP_SNAPSHOT_PRODUCER_LEASE",
+        "OCP_QA_MOVEMENT_WORKLOAD",
         "OCP_DESKTOP_SHELL_ENABLED",
         "OCP_DESKTOP_SHELL_FUNCTIONAL_ADAPTER",
         "OCP_DESKTOP_SHELL_EXECUTABLE",
         "OCP_DESKTOP_SHELL_ROOT",
+        "OCP_DESKTOP_SHELL_USER_DATA",
+        "OCP_DATA_ROOT",
         "OCP_STORE_LOOPBACK_ORIGINS",
         "OCP_STORE_URL",
         "OCP_UPDATER_EXE",
@@ -70,6 +102,7 @@ mod windows_launcher {
         "OCP_UPDATE_STATUS_FILE",
         "OCP_UPDATE_HEALTH_FILE",
         "OCP_UPDATE_EXPECTED_VERSION",
+        "OCP_UPDATE_TRANSACTION_ID",
         "OCP_UPDATE_PEER_PROCESS_IDS",
         "OCP_UPDATE_MANIFEST_URL",
         "OCP_UPDATE_KEY_ID",
@@ -89,6 +122,9 @@ mod windows_launcher {
     #[serde(rename_all = "camelCase")]
     struct BuildInfo {
         version: Option<String>,
+        movement_transport: Option<String>,
+        qa_only: Option<bool>,
+        publishable: Option<bool>,
         store_origin: Option<String>,
         update_manifest_url: Option<String>,
         update_key_id: Option<String>,
@@ -96,6 +132,7 @@ mod windows_launcher {
         update_preview_manifest_url: Option<String>,
         update_preview_key_id: Option<String>,
         update_preview_public_key_base64: Option<String>,
+        default_update_channel: Option<String>,
         automatic_update_checks: Option<bool>,
         stable_update_trust_ready: Option<bool>,
     }
@@ -107,6 +144,11 @@ mod windows_launcher {
         grant: String,
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct AuthHandoff {
+        grant: String,
+    }
+
     #[derive(Debug, Clone)]
     struct UpdateConfig {
         manifest_url: Option<String>,
@@ -115,6 +157,7 @@ mod windows_launcher {
         preview_manifest_url: Option<String>,
         preview_key_id: Option<String>,
         preview_public_key_base64: Option<String>,
+        default_channel: String,
         automatic_checks: bool,
         stable_trust_ready: bool,
     }
@@ -146,13 +189,13 @@ mod windows_launcher {
         apply_source: PathBuf,
         runtime: PathBuf,
         pck: PathBuf,
+        data_root: PathBuf,
         shell_root: PathBuf,
         shell: PathBuf,
         build_info: PathBuf,
         log_root: PathBuf,
         update_root: PathBuf,
         updater_root: PathBuf,
-        apply_helper: PathBuf,
         update_status: PathBuf,
         update_health: PathBuf,
         launcher: PathBuf,
@@ -204,6 +247,11 @@ mod windows_launcher {
 
     fn acquire_launcher_mutex() -> io::Result<(NamedMutex, bool)> {
         let name = wide(OsStr::new(MUTEX_NAME));
+        // CreateMutexW only defines the last-error value when it opens an
+        // existing mutex. Clear inherited thread state first, otherwise an
+        // unrelated earlier Win32 call can be misread as ERROR_ALREADY_EXISTS
+        // and strand a fresh launcher in its second-instance wait path.
+        unsafe { SetLastError(0) };
         let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
@@ -220,17 +268,91 @@ mod windows_launcher {
         value
     }
 
+    fn process_image_path_from_handle(handle: HANDLE) -> Option<PathBuf> {
+        let mut buffer = vec![0u16; 32_768];
+        let mut len = buffer.len() as u32;
+        let ok =
+            unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) } != 0;
+        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize])))
+    }
+
+    #[cfg(feature = "agent-native-approval")]
     fn process_image_path(pid: u32) -> Option<PathBuf> {
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
             return None;
         }
-        let mut buffer = vec![0u16; 32_768];
-        let mut len = buffer.len() as u32;
-        let ok =
-            unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) } != 0;
+        let path = process_image_path_from_handle(handle);
         unsafe { CloseHandle(handle) };
-        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize])))
+        path
+    }
+
+    // A path alone is not proof of ownership. Compare user SID and logon
+    // session using the same open process handle used for any termination.
+    fn same_user_session(process: HANDLE) -> bool {
+        fn open_token(process: HANDLE) -> Option<HANDLE> {
+            let mut token = std::ptr::null_mut();
+            (unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } != 0).then_some(token)
+        }
+        fn user(token: HANDLE) -> Option<Vec<usize>> {
+            let mut bytes = 0;
+            unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut bytes) };
+            if bytes < std::mem::size_of::<TOKEN_USER>() as u32 || bytes > 65536 {
+                return None;
+            }
+            let word = std::mem::size_of::<usize>();
+            let mut data = vec![0usize; (bytes as usize).div_ceil(word)];
+            (unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    data.as_mut_ptr().cast(),
+                    bytes,
+                    &mut bytes,
+                )
+            } != 0)
+                .then_some(data)
+        }
+        fn session(token: HANDLE) -> Option<u32> {
+            let mut value = 0u32;
+            let mut returned = 0;
+            (unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenSessionId,
+                    (&mut value as *mut u32).cast(),
+                    4,
+                    &mut returned,
+                )
+            } != 0
+                && returned == 4)
+                .then_some(value)
+        }
+        let Some(current) = open_token(unsafe { GetCurrentProcess() }) else {
+            return false;
+        };
+        let Some(candidate) = open_token(process) else {
+            unsafe { CloseHandle(current) };
+            return false;
+        };
+        let matches = match (
+            user(current),
+            user(candidate),
+            session(current),
+            session(candidate),
+        ) {
+            (Some(a), Some(b), Some(sa), Some(sb)) if sa == sb => {
+                let a = unsafe { &*a.as_ptr().cast::<TOKEN_USER>() };
+                let b = unsafe { &*b.as_ptr().cast::<TOKEN_USER>() };
+                unsafe { EqualSid(a.User.Sid, b.User.Sid) != 0 }
+            }
+            _ => false,
+        };
+        unsafe {
+            CloseHandle(candidate);
+            CloseHandle(current);
+        }
+        matches
     }
 
     fn process_ids_by_path(path: &Path) -> Vec<u32> {
@@ -246,10 +368,15 @@ mod windows_launcher {
         while ok {
             let pid = entry.th32ProcessID;
             if pid != 0 {
-                if let Some(candidate) = process_image_path(pid) {
-                    if normalize_path(&candidate) == target {
+                let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                if !handle.is_null() {
+                    if process_image_path_from_handle(handle)
+                        .is_some_and(|p| normalize_path(&p) == target)
+                        && same_user_session(handle)
+                    {
                         result.push(pid);
                     }
+                    unsafe { CloseHandle(handle) };
                 }
             }
             ok = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
@@ -258,22 +385,115 @@ mod windows_launcher {
         result
     }
 
+    // Do not use eager Option::then_some(matches[0]): the very first scan
+    // commonly finds zero children, and eager indexing previously panicked
+    // this critical QA pin-monitor thread before Electron could start.
+    // Ambiguous multi-match is always denied, never first-match fallback.
+    #[cfg(feature = "agent-native-approval")]
+    fn unique_verified_desktop_pid(matches: &[u32]) -> Option<u32> {
+        match matches {
+            [only] if *only != 0 => Some(*only),
+            _ => None,
+        }
+    }
+
+    /// Read the actual Godot-spawned Electron MAIN child, never a PID provided
+    /// through renderer JSON, URI, or a second-instance launch argument.
+    /// Multiple eligible children are ambiguous: deny rather than guess.
+    #[cfg(feature = "agent-native-approval")]
+    fn find_desktop_main_child(runtime_pid: u32, executable: &Path) -> Option<u32> {
+        let target = normalize_path(executable);
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut matches = Vec::new();
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+        while ok {
+            let pid = entry.th32ProcessID;
+            if pid != 0
+                && entry.th32ParentProcessID == runtime_pid
+                && process_image_path(pid).is_some_and(|p| normalize_path(&p) == target)
+            {
+                matches.push(pid);
+            }
+            ok = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+        }
+        unsafe { CloseHandle(snapshot) };
+        unique_verified_desktop_pid(&matches)
+    }
+
     fn terminate_processes_by_path(path: &Path) {
-        for pid in process_ids_by_path(path) {
-            let handle = unsafe {
-                OpenProcess(
-                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-                    0,
-                    pid,
-                )
-            };
-            if !handle.is_null() {
-                unsafe {
-                    TerminateProcess(handle, 0);
-                    CloseHandle(handle);
+        let target = normalize_path(path);
+        // Enumerate and act on the verified handle directly; do not terminate
+        // a PID collected by a previous scan without rechecking its identity.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+        while ok {
+            let pid = entry.th32ProcessID;
+            if pid != 0 && pid != std::process::id() {
+                let handle = unsafe {
+                    OpenProcess(
+                        PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        0,
+                        pid,
+                    )
+                };
+                if !handle.is_null() {
+                    if process_image_path_from_handle(handle)
+                        .is_some_and(|p| normalize_path(&p) == target)
+                        && same_user_session(handle)
+                    {
+                        unsafe {
+                            TerminateProcess(handle, 0);
+                        }
+                    }
+                    unsafe { CloseHandle(handle) };
                 }
             }
+            ok = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
         }
+        unsafe { CloseHandle(snapshot) };
+    }
+
+    fn data_root_candidates(local: &Path) -> [PathBuf; 2] {
+        [local.join("OCP"), local.join("Open Companion Platform")]
+    }
+
+    fn directory_is_writable(path: &Path) -> bool {
+        if fs::create_dir_all(path).is_err() {
+            return false;
+        }
+        let probe = path.join(format!(".ocp-write-probe-{}", Uuid::new_v4().simple()));
+        let wrote = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .and_then(|mut file| file.write_all(b"probe"));
+        let _ = fs::remove_file(&probe);
+        wrote.is_ok()
+    }
+
+    fn resolve_data_root(local: &Path) -> Result<PathBuf, String> {
+        for candidate in data_root_candidates(local) {
+            if directory_is_writable(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err("No writable per-user OCP data root is available".to_owned())
+    }
+
+    fn portable_data_root(root: &Path) -> Option<PathBuf> {
+        root.join("portable.mode")
+            .is_file()
+            .then(|| root.join("Data"))
     }
 
     fn layout() -> Result<Layout, String> {
@@ -282,10 +502,20 @@ mod windows_launcher {
             .parent()
             .ok_or_else(|| "Launcher has no installation directory".to_owned())?
             .to_path_buf();
-        let local = env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .ok_or_else(|| "LOCALAPPDATA is unavailable".to_owned())?;
-        let data = local.join("OCP");
+        let data = if let Some(portable) = portable_data_root(&root) {
+            if !directory_is_writable(&portable) {
+                return Err(format!(
+                    "Portable Data directory is not writable: {}. Move OCP to a writable folder or remove portable.mode to use per-user storage.",
+                    portable.display()
+                ));
+            }
+            portable
+        } else {
+            let local = env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .ok_or_else(|| "LOCALAPPDATA is unavailable".to_owned())?;
+            resolve_data_root(&local)?
+        };
         let update_root = data.join("updates");
         let updater_root = data.join("updater");
         Ok(Layout {
@@ -295,13 +525,13 @@ mod windows_launcher {
             apply_source: root.join("Apply-OcpUpdate.ps1"),
             runtime: root.join("ocp-runtime.exe"),
             pck: root.join("ocp-runtime.pck"),
+            data_root: data.clone(),
             shell_root: root.join("desktop-shell"),
             shell: root.join("desktop-shell").join("OCP.exe"),
             build_info: root.join("BUILD-INFO.json"),
             log_root: data.join("logs"),
             update_status: update_root.join("ocp-update-status.json"),
             update_health: update_root.join("startup-ok.json"),
-            apply_helper: updater_root.join("Apply-OcpUpdate.ps1"),
             update_root,
             updater_root,
             launcher: root.join("ocp-launcher.exe"),
@@ -433,6 +663,38 @@ mod windows_launcher {
         }))
     }
 
+    fn valid_auth_grant(value: &str) -> bool {
+        (32..=256).contains(&value.len())
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }
+
+    fn parse_auth_handoff_uri(value: &str) -> Result<Option<AuthHandoff>, String> {
+        let parsed = Url::parse(value).map_err(|_| "Protocol URI is malformed".to_owned())?;
+        if parsed.scheme() != "ocp" || parsed.host_str() != Some("auth") {
+            return Ok(None);
+        }
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.port().is_some()
+            || parsed.fragment().is_some()
+            || !matches!(parsed.path(), "" | "/")
+        {
+            return Err("Auth protocol URI contains unsupported authority data".to_owned());
+        }
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        if pairs.len() != 1 || pairs[0].0 != "grant" || !valid_auth_grant(&pairs[0].1) {
+            return Err("Auth protocol grant is invalid".to_owned());
+        }
+        Ok(Some(AuthHandoff {
+            grant: pairs[0].1.clone(),
+        }))
+    }
+
     fn parse_open_home_request() -> bool {
         env::args().skip(1).any(|arg| {
             arg.eq_ignore_ascii_case("--open=home") || arg.eq_ignore_ascii_case("--open-home")
@@ -443,6 +705,89 @@ mod windows_launcher {
         let raw = fs::read_to_string(&layout.build_info)
             .map_err(|e| format!("Cannot read BUILD-INFO.json: {e}"))?;
         parse_build_info(&raw)
+    }
+
+    // Match the packaged Windows movement policy. Do not infer production
+    // transport from inherited QA environment variables or silently fall back.
+    fn movement_transport_from_info(info: &BuildInfo, arm64: bool) -> Result<&'static str, String> {
+        match info.movement_transport.as_deref() {
+            Some("udp") => Ok("udp"),
+            Some("file") if arm64 => Ok("file"),
+            Some("file")
+                if info.qa_only == Some(true)
+                    && info.publishable == Some(false)
+                    && info
+                        .version
+                        .as_deref()
+                        .and_then(|value| Version::parse(value).ok())
+                        .is_some_and(|version| version.pre.as_str().starts_with("local.")) =>
+            {
+                Ok("file")
+            }
+            Some("file") => Err("x64 release/candidate requires UDP movement".into()),
+            _ => Err("BUILD-INFO movementTransport must be file or udp".into()),
+        }
+    }
+
+    fn configure_movement_environment(
+        envs: &mut BTreeMap<String, String>,
+        transport: &str,
+    ) -> Result<(), String> {
+        let port = match transport {
+            // Only the native receiver gets the allocation request. It retains
+            // the OS-assigned socket and reports its actual port in the handoff.
+            "udp" => Some(0),
+            "file" => None,
+            _ => return Err("Unsupported movement transport".into()),
+        };
+        envs.insert("OCP_MOVEMENT_TRANSPORT".into(), transport.into());
+        envs.insert("OCP_QA_MOVEMENT_UDP".into(), "0".into());
+        envs.remove("OCP_NATIVE_MOVE_UDP_PORT");
+        if let Some(port) = port {
+            envs.insert("OCP_NATIVE_MOVE_UDP_PORT".into(), port.to_string());
+        }
+        Ok(())
+    }
+
+    // Read the existing session-bound handoff only as receiver readiness,
+    // not as a new source of authority. The native host publishes Ready
+    // after binding its movement socket.
+    fn native_movement_handoff_port(raw: &str, token: &str) -> Option<u16> {
+        let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+        if value.get("status")?.as_str()? != "ready"
+            || value.get("token")?.as_str()? != token
+            || value.get("hwnd")?.as_u64()? == 0
+        {
+            return None;
+        }
+        let port = u16::try_from(value.get("movement_udp_port")?.as_u64()?).ok()?;
+        (port >= 1024).then_some(port)
+    }
+
+    fn wait_for_native_movement_receiver(
+        native: &mut Child,
+        handoff: &Path,
+        token: &str,
+    ) -> Result<u16, String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if native
+                .try_wait()
+                .map_err(|e| format!("Native host wait failed: {e}"))?
+                .is_some()
+            {
+                return Err("Native movement receiver exited before readiness".into());
+            }
+            if let Ok(raw) = fs::read_to_string(handoff) {
+                if let Some(port) = native_movement_handoff_port(&raw, token) {
+                    return Ok(port);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err("Native movement receiver readiness timeout".into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn runtime_version_from_info(info: &BuildInfo) -> Result<Option<String>, String> {
@@ -458,11 +803,6 @@ mod windows_launcher {
             return Err("BUILD-INFO version must be valid SemVer".to_owned());
         }
         Ok(Some(value.to_owned()))
-    }
-
-    fn load_runtime_version(layout: &Layout) -> Result<Option<String>, String> {
-        let info = load_build_info(layout)?;
-        runtime_version_from_info(&info)
     }
 
     fn normalize_https_url(value: &str, field: &str) -> Result<String, String> {
@@ -561,10 +901,23 @@ mod windows_launcher {
             info.update_preview_public_key_base64.as_deref(),
             "preview",
         )?;
+        let default_channel = info.default_update_channel.as_deref().unwrap_or("stable");
+        if !matches!(default_channel, "stable" | "preview") {
+            return Err("BUILD-INFO default update channel is invalid".to_owned());
+        }
+        if default_channel == "preview" && preview.is_none() {
+            return Err("BUILD-INFO cannot select preview without pinned preview trust".to_owned());
+        }
+        if info.automatic_update_checks.unwrap_or(false)
+            && ((default_channel == "preview" && preview.is_none())
+                || (default_channel == "stable" && stable.is_none()))
+        {
+            return Err(
+                "BUILD-INFO automatic update checks require pinned trust for the default channel"
+                    .to_owned(),
+            );
+        }
         if stable.is_none() && preview.is_none() {
-            if info.automatic_update_checks.unwrap_or(false) {
-                return Err("BUILD-INFO enables automatic update checks without pinned update configuration".to_owned());
-            }
             return Ok(None);
         }
         let (manifest_url, key_id, public_key_base64) = stable
@@ -580,14 +933,10 @@ mod windows_launcher {
             preview_manifest_url,
             preview_key_id,
             preview_public_key_base64,
+            default_channel: default_channel.to_owned(),
             automatic_checks: info.automatic_update_checks.unwrap_or(false),
             stable_trust_ready: info.stable_update_trust_ready.unwrap_or(false),
         }))
-    }
-
-    fn load_update_config(layout: &Layout) -> Result<Option<UpdateConfig>, String> {
-        let info = load_build_info(layout)?;
-        update_config_from_info(&info)
     }
 
     fn normalize_proxy_endpoint(value: &str) -> Option<String> {
@@ -811,13 +1160,135 @@ mod windows_launcher {
         values
     }
 
+    // The shipping launcher never starts the source-only diagnostic harness.
+    // That harness must use the explicit, nonpublishable PowerShell QA entry.
+    fn is_source_qa_env(name: &str) -> bool {
+        let name = name.to_ascii_uppercase();
+        name.starts_with("OCP_SOURCE_QA_")
+            || name == "OCP_NATIVE_MOVE_RELIABLE_V1"
+            || name == "OCP_QA_COVER_CLIMB_DOWN"
+    }
+
+    fn clear_source_qa_env(command: &mut Command) {
+        for (name, _) in std::env::vars_os() {
+            if is_source_qa_env(&name.to_string_lossy()) {
+                command.env_remove(name);
+            }
+        }
+    }
+
     fn apply_managed_env(command: &mut Command, values: &BTreeMap<String, String>) {
+        clear_source_qa_env(command);
         for name in MANAGED_ENV {
             command.env_remove(name);
         }
         for (name, value) in values {
-            command.env(name, value);
+            if is_source_qa_env(name) {
+                command.env_remove(name);
+            } else {
+                command.env(name, value);
+            }
         }
+    }
+
+    // Windows on ARM OpenGL often maps through Mesa/D3D12. OCP's
+    // per-pixel transparent Godot window occasionally appeared as a black
+    // rectangle on Qualcomm Adreno with that path. ANGLE (ES3/D3D11) passed
+    // an isolated real-desktop alpha test on the same device. Never select it
+    // unless the shipped matching-architecture libraries exist next to the
+    // runtime executable. Environment override enables immediate rollback:
+    // OCP_RENDER_DRIVER=opengl3, without replacing any user data.
+    fn select_runtime_render_driver(
+        _arm64: bool,
+        angle_available: bool,
+        user_override: Option<&str>,
+    ) -> Option<&'static str> {
+        match user_override.map(str::trim) {
+            Some("opengl3") => Some("opengl3"),
+            Some("opengl3_angle") if angle_available => Some("opengl3_angle"),
+            Some("opengl3_angle") => Some("opengl3"),
+            _ if angle_available => Some("opengl3_angle"),
+            _ => None,
+        }
+    }
+
+    /// Stage one exact helper destination without rewriting already-correct
+    /// bytes. The immutable destination name is chosen by the caller.
+    fn stage_update_helper(source: &Path, destination: &Path) -> Result<bool, String> {
+        const REPARSE_POINT: u32 = 0x400;
+        let source_meta = fs::symlink_metadata(source)
+            .map_err(|e| format!("Cannot inspect packaged helper: {e}"))?;
+        if !source_meta.is_file() || source_meta.file_attributes() & REPARSE_POINT != 0 {
+            return Err("Packaged update helper is not a regular file".into());
+        }
+        let source_bytes =
+            fs::read(source).map_err(|e| format!("Cannot read packaged update helper: {e}"))?;
+        match fs::symlink_metadata(destination) {
+            Ok(meta) => {
+                if !meta.is_file() || meta.file_attributes() & REPARSE_POINT != 0 {
+                    return Err("Staged update helper is not a regular file".into());
+                }
+                let bytes = fs::read(destination)
+                    .map_err(|e| format!("Cannot inspect staged update helper: {e}"))?;
+                if bytes == source_bytes {
+                    return Ok(false);
+                }
+                return Err("Immutable staged update helper has unexpected bytes".into());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Cannot inspect staged update helper: {error}")),
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)
+            .map_err(|e| format!("Cannot create staged update helper: {e}"))?;
+        file.write_all(&source_bytes)
+            .map_err(|e| format!("Cannot write staged update helper: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("Cannot flush staged update helper: {e}"))?;
+        Ok(true)
+    }
+
+    fn safe_helper_version(version: Option<&str>) -> String {
+        version
+            .unwrap_or("unknown")
+            .chars()
+            .map(|value| {
+                if value.is_ascii_alphanumeric() || matches!(value, '.' | '_' | '-') {
+                    value
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    /// Keep every staged helper immutable by packaged version and SHA-256.
+    /// This avoids touching a helper that may be executing, locked, or owned
+    /// by a retired Windows SID from a previous local build.
+    fn stage_immutable_update_helper(
+        source: &Path,
+        updater_root: &Path,
+        version: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let bytes =
+            fs::read(source).map_err(|e| format!("Cannot read packaged update helper: {e}"))?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let destination = updater_root.join(format!(
+            "Apply-OcpUpdate-{}-{}.ps1",
+            safe_helper_version(version),
+            &digest[..16]
+        ));
+        stage_update_helper(source, &destination)?;
+        let staged = fs::read(&destination)
+            .map_err(|e| format!("Cannot verify staged update helper: {e}"))?;
+        if Sha256::digest(&staged).as_slice() != Sha256::digest(&bytes).as_slice() {
+            return Err(
+                "Staged update helper SHA-256 does not match the bundled helper".to_owned(),
+            );
+        }
+        Ok(destination)
     }
 
     fn spawn_hidden(
@@ -833,12 +1304,34 @@ mod windows_launcher {
             .creation_flags(CREATE_NO_WINDOW);
         if let Some(values) = envs {
             apply_managed_env(&mut command, values);
+        } else {
+            clear_source_qa_env(&mut command);
         }
         command.spawn()
     }
 
+    // Both the Runtime-owned primary and every forwarded shell invocation
+    // must use the same launcher-owned profile (Electron single-instance lock).
+    fn shell_profile_environment(data_root: &Path) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (
+                "OCP_DATA_ROOT".into(),
+                data_root.to_string_lossy().into_owned(),
+            ),
+            (
+                "OCP_DESKTOP_SHELL_USER_DATA".into(),
+                data_root
+                    .join("data")
+                    .join("desktop-shell")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        ])
+    }
+
     fn forward_shell(layout: &Layout, arg: &str) -> Result<(), String> {
-        spawn_hidden(&layout.shell, &[arg], &layout.root, None)
+        let envs = shell_profile_environment(&layout.data_root);
+        spawn_hidden(&layout.shell, &[arg], &layout.root, Some(&envs))
             .map(|_| ())
             .map_err(|e| format!("Could not invoke Desktop Shell: {e}"))
     }
@@ -874,7 +1367,9 @@ mod windows_launcher {
             return false;
         }
         let text = String::from_utf8_lossy(&response);
-        text.starts_with("HTTP/1.1 200") && text.contains("\"ok\":true")
+        text.starts_with("HTTP/1.1 200")
+            && text.contains("\"ok\":true")
+            && text.contains("\"runtimeAvailable\":true")
     }
 
     fn store_loopback_primary_ready(origin: Option<&str>) -> bool {
@@ -929,19 +1424,56 @@ mod windows_launcher {
         relay_install_handoff_at(origin, handoff, 47_832)
     }
 
+    fn relay_auth_handoff_at(origin: &str, handoff: &AuthHandoff, port: u16) -> Result<(), String> {
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500))
+            .map_err(|_| "OCP Desktop auth bridge is unavailable".to_owned())?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let body = serde_json::json!({ "grant": handoff.grant }).to_string();
+        let request = format!(
+            "POST /v1/auth-handoff HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|_| "Could not send auth handoff to OCP Desktop".to_owned())?;
+        let mut response = Vec::with_capacity(1024);
+        stream
+            .read_to_end(&mut response)
+            .map_err(|_| "Could not read auth acknowledgement from OCP Desktop".to_owned())?;
+        let text = String::from_utf8_lossy(&response);
+        if text.starts_with("HTTP/1.1 202") && text.contains("\"ok\":true") {
+            Ok(())
+        } else {
+            Err("OCP Desktop rejected the auth handoff".to_owned())
+        }
+    }
+
+    fn relay_auth_handoff(origin: &str, handoff: &AuthHandoff) -> Result<(), String> {
+        relay_auth_handoff_at(origin, handoff, 47_832)
+    }
+
     fn exit_code(status: ExitStatus) -> i32 {
         status.code().unwrap_or(-1)
     }
 
+    fn inherited_path_or_default(value: Option<String>, default: &Path) -> String {
+        value
+            .filter(|candidate| !candidate.trim().is_empty())
+            .unwrap_or_else(|| default.to_string_lossy().into_owned())
+    }
+
     fn prepare_environment(
         layout: &Layout,
-        session: &str,
-        token: &str,
+        apply_helper: &Path,
+        session_identity: (&str, &str),
         store_origin: Option<&str>,
         update_config: Option<&UpdateConfig>,
         runtime_version: Option<&str>,
         paths: &[PathBuf; 5],
     ) -> BTreeMap<String, String> {
+        let (session, token) = session_identity;
         let mut envs = BTreeMap::new();
         envs.insert(
             "OCP_IPC_SOCKET".into(),
@@ -980,6 +1512,7 @@ mod windows_launcher {
         envs.insert("OCP_PRESENTATION_MODE".into(), "native-companion".into());
         envs.insert("OCP_DESKTOP_SHELL_ENABLED".into(), "1".into());
         envs.insert("OCP_DESKTOP_SHELL_FUNCTIONAL_ADAPTER".into(), "1".into());
+        envs.extend(shell_profile_environment(&layout.data_root));
         envs.insert(
             "OCP_DESKTOP_SHELL_EXECUTABLE".into(),
             layout.shell.to_string_lossy().into_owned(),
@@ -996,14 +1529,12 @@ mod windows_launcher {
             "OCP_UPDATER_EXE".into(),
             layout.updater.to_string_lossy().into_owned(),
         );
-        let staging_dir = env::var("OCP_UPDATE_STAGING_DIR")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| layout.update_root.to_string_lossy().into_owned());
+        let staging_dir =
+            inherited_path_or_default(env::var("OCP_UPDATE_STAGING_DIR").ok(), &layout.update_root);
         envs.insert("OCP_UPDATE_STAGING_DIR".into(), staging_dir);
         envs.insert(
             "OCP_UPDATE_APPLY_SCRIPT".into(),
-            layout.apply_helper.to_string_lossy().into_owned(),
+            apply_helper.to_string_lossy().into_owned(),
         );
         envs.insert(
             "OCP_UPDATE_INSTALL_ROOT".into(),
@@ -1016,14 +1547,20 @@ mod windows_launcher {
             "OCP_UPDATE_START_SCRIPT".into(),
             layout.launcher.to_string_lossy().into_owned(),
         );
-        envs.insert(
-            "OCP_UPDATE_STATUS_FILE".into(),
-            layout.update_status.to_string_lossy().into_owned(),
+        // Preserve updater coordination paths inherited from Apply-OcpUpdate.ps1.
+        // Falling back to the launcher's default paths is correct for normal starts,
+        // but replacing an inherited health path makes the transactional updater
+        // wait on a different file and eventually roll back a healthy update.
+        let update_status = inherited_path_or_default(
+            env::var("OCP_UPDATE_STATUS_FILE").ok(),
+            &layout.update_status,
         );
-        envs.insert(
-            "OCP_UPDATE_HEALTH_FILE".into(),
-            layout.update_health.to_string_lossy().into_owned(),
+        envs.insert("OCP_UPDATE_STATUS_FILE".into(), update_status);
+        let update_health = inherited_path_or_default(
+            env::var("OCP_UPDATE_HEALTH_FILE").ok(),
+            &layout.update_health,
         );
+        envs.insert("OCP_UPDATE_HEALTH_FILE".into(), update_health);
         if let Some(update) = update_config {
             if let (Some(manifest), Some(key_id), Some(public_key)) = (
                 update.manifest_url.as_ref(),
@@ -1047,6 +1584,10 @@ mod windows_launcher {
                 );
             }
             envs.insert(
+                "OCP_UPDATE_DEFAULT_CHANNEL".into(),
+                update.default_channel.clone(),
+            );
+            envs.insert(
                 "OCP_UPDATE_AUTOMATIC_CHECKS".into(),
                 if update.automatic_checks { "1" } else { "0" }.into(),
             );
@@ -1058,6 +1599,11 @@ mod windows_launcher {
         if let Ok(expected) = env::var("OCP_UPDATE_EXPECTED_VERSION") {
             if !expected.trim().is_empty() {
                 envs.insert("OCP_UPDATE_EXPECTED_VERSION".into(), expected);
+            }
+        }
+        if let Ok(transaction) = env::var("OCP_UPDATE_TRANSACTION_ID") {
+            if transaction.len() == 32 && transaction.bytes().all(|b| b.is_ascii_hexdigit()) {
+                envs.insert("OCP_UPDATE_TRANSACTION_ID".into(), transaction);
             }
         }
         if let Some(version) = runtime_version {
@@ -1081,6 +1627,139 @@ mod windows_launcher {
         }
     }
 
+    // Reconcile the installed per-user startup command before Godot launches.
+    // Godot runtime initialization can lag after a Windows sign-in/update, but
+    // a saved explicit preference must never silently lose its HKCU Run entry.
+    // Portable and developer launches are excluded: they must not enroll
+    // themselves in Windows startup simply because they share settings.
+    fn saved_startup_preference(json: &str) -> Option<bool> {
+        serde_json::from_str::<serde_json::Value>(json)
+            .ok()?
+            .get("start_with_windows")?
+            .as_bool()
+    }
+
+    fn reconcile_installed_startup(layout: &Layout, log: &LauncherLog) -> Result<(), String> {
+        let local =
+            env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing for startup reconciliation")?;
+        let installed = PathBuf::from(local)
+            .join("Programs")
+            .join("Open Companion Platform");
+        if normalize_path(&layout.root) != normalize_path(&installed) {
+            return Ok(());
+        }
+        let appdata = env::var_os("APPDATA").ok_or("APPDATA missing for startup reconciliation")?;
+        let settings_path = PathBuf::from(appdata)
+            .join("Godot")
+            .join("app_userdata")
+            .join("OCP Desktop Runtime")
+            .join("runtime")
+            .join("settings.json");
+        let settings = match fs::read_to_string(&settings_path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                log.write("[launcher] startup registration deferred: no persisted preference");
+                return Ok(());
+            }
+            Err(e) => return Err(format!("Could not read startup preference: {e}")),
+        };
+        let Some(enabled) = saved_startup_preference(&settings) else {
+            log.write("[launcher] startup registration deferred: preference unset/invalid");
+            return Ok(());
+        };
+        let key_path = wide(OsStr::new(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        ));
+        let value_name = wide(OsStr::new("OpenCompanionPlatform"));
+        let mut key = std::ptr::null_mut();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                key_path.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_READ | KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut key,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(format!("HKCU Run cannot be opened (code {status})"));
+        }
+        let expected = format!(r#""{}""#, layout.launcher.display());
+        let mut command_utf16: Vec<u16> = expected.encode_utf16().collect();
+        command_utf16.push(0);
+        let result = if enabled {
+            unsafe {
+                RegSetValueExW(
+                    key,
+                    value_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    command_utf16.as_ptr().cast::<u8>(),
+                    (command_utf16.len() * 2) as u32,
+                )
+            }
+        } else {
+            let code = unsafe { RegDeleteValueW(key, value_name.as_ptr()) };
+            // ERROR_FILE_NOT_FOUND is success for an explicitly disabled value.
+            if code == 2 {
+                0
+            } else {
+                code
+            }
+        };
+        unsafe { RegCloseKey(key) };
+        if result != 0 {
+            return Err(format!(
+                "HKCU Run startup preference write failed (code {result})"
+            ));
+        }
+        log.write(format!(
+            "[launcher] startup registration reconciled enabled={enabled} current_user=true",
+        ));
+        Ok(())
+    }
+
+    /// Agent bootstrap is independent of Kernel interactive stdin and legacy
+    /// OCP_IPC_TOKEN. These are secret-free log errors; only this native Launcher
+    /// may choose the child PID and separately generated Agent credentials.
+    #[cfg(feature = "agent-host-bootstrap")]
+    struct BootstrapPublishSpec<'a> {
+        audience: BootstrapAudience,
+        agent_pipe: &'a str,
+        agent_sec040: &'a str,
+        kernel_identity: &'a TrustedBootstrapProcess,
+        deadline: Duration,
+    }
+
+    #[cfg(feature = "agent-host-bootstrap")]
+    fn publish_agent_bootstrap(
+        publisher: HostBootstrapPublisher,
+        child: &mut Child,
+        spec: BootstrapPublishSpec<'_>,
+        executor: &tokio::runtime::Runtime,
+    ) -> Result<(), String> {
+        let child_identity = TrustedBootstrapProcess::from_os_process(child.id())
+            .map_err(|_| "Agent bootstrap child OS identity unavailable".to_owned())?;
+        let packet = HostBootstrapPayload::new(spec.audience, spec.agent_pipe, spec.agent_sec040)
+            .map_err(|_| "Agent bootstrap payload invalid".to_owned())?
+            .with_agent_server(spec.kernel_identity);
+        executor
+            .block_on(publisher.publish_once(&child_identity, &packet, spec.deadline))
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::TimedOut => {
+                    "Agent bootstrap timed out before verified peer delivery".to_owned()
+                }
+                io::ErrorKind::PermissionDenied => {
+                    "Agent bootstrap OS peer verification rejected".to_owned()
+                }
+                _ => "Agent bootstrap peer verification/delivery failed".to_owned(),
+            })
+    }
+
     fn run() -> Result<(), String> {
         let layout = layout()?;
         validate_layout(&layout)?;
@@ -1091,8 +1770,12 @@ mod windows_launcher {
             Some(uri) => parse_install_handoff_uri(uri)?,
             None => None,
         };
+        let auth_handoff = match protocol_uri.as_deref() {
+            Some(uri) => parse_auth_handoff_uri(uri)?,
+            None => None,
+        };
 
-        // An install deep link can arrive while a development Runtime (or a Runtime
+        // An install/auth deep link can arrive while a development Runtime (or a Runtime
         // owned by another launcher generation) is already alive. Starting another
         // Runtime only makes the single-instance guard kill the duplicate before
         // Electron receives the grant. Prefer the existing authenticated Desktop
@@ -1116,6 +1799,25 @@ mod windows_launcher {
                 return Ok(());
             }
         }
+        if let (Some(handoff), Some(origin)) = (auth_handoff.as_ref(), store_origin.as_deref()) {
+            if store_loopback_primary_ready(Some(origin)) {
+                relay_auth_handoff(origin, handoff)?;
+                return Ok(());
+            }
+            if runtime_single_instance_ready() {
+                let ready = wait_until(Duration::from_secs(20), || {
+                    store_loopback_primary_ready(Some(origin))
+                });
+                if !ready {
+                    return Err(
+                        "OCP Runtime is already running, but its Desktop auth bridge did not become ready within 20 seconds"
+                            .to_owned(),
+                    );
+                }
+                relay_auth_handoff(origin, handoff)?;
+                return Ok(());
+            }
+        }
 
         let (_mutex, already_running) = acquire_launcher_mutex()
             .map_err(|e| format!("Cannot acquire OCP launcher lock: {e}"))?;
@@ -1132,6 +1834,32 @@ mod windows_launcher {
                         .to_owned(),
                 );
             }
+            if let Some(origin) = store_origin.as_deref() {
+                if let Some(handoff) = install_handoff.as_ref() {
+                    if !wait_until(Duration::from_secs(20), || {
+                        store_loopback_primary_ready(Some(origin))
+                    }) {
+                        return Err(
+                            "OCP Desktop install bridge did not become ready within 20 seconds"
+                                .to_owned(),
+                        );
+                    }
+                    relay_install_handoff(origin, handoff)?;
+                    return Ok(());
+                }
+                if let Some(handoff) = auth_handoff.as_ref() {
+                    if !wait_until(Duration::from_secs(20), || {
+                        store_loopback_primary_ready(Some(origin))
+                    }) {
+                        return Err(
+                            "OCP Desktop auth bridge did not become ready within 20 seconds"
+                                .to_owned(),
+                        );
+                    }
+                    relay_auth_handoff(origin, handoff)?;
+                    return Ok(());
+                }
+            }
             if let Some(uri) = protocol_uri.as_deref() {
                 forward_shell(&layout, uri)?;
             } else {
@@ -1146,8 +1874,15 @@ mod windows_launcher {
             .map_err(|e| format!("Cannot create update directory: {e}"))?;
         fs::create_dir_all(&layout.updater_root)
             .map_err(|e| format!("Cannot create updater directory: {e}"))?;
-        fs::copy(&layout.apply_source, &layout.apply_helper)
-            .map_err(|e| format!("Cannot stage update helper: {e}"))?;
+        let build_info = load_build_info(&layout)?;
+        let movement_transport =
+            movement_transport_from_info(&build_info, cfg!(target_arch = "aarch64"))?;
+        let runtime_version = runtime_version_from_info(&build_info)?;
+        let apply_helper = stage_immutable_update_helper(
+            &layout.apply_source,
+            &layout.updater_root,
+            runtime_version.as_deref(),
+        )?;
 
         let session = Uuid::new_v4().simple().to_string();
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -1155,6 +1890,10 @@ mod windows_launcher {
             path: layout.log_root.join(format!("launcher-{session}.log")),
         };
         log.write(format!("[launcher] start session={session}"));
+        // Failure must be logged, not prevent first run or a Store handoff.
+        if let Err(error) = reconcile_installed_startup(&layout, &log) {
+            log.write(format!("[launcher] startup registration deferred: {error}"));
+        }
 
         let temp = env::temp_dir();
         let paths = [
@@ -1167,12 +1906,11 @@ mod windows_launcher {
         let _temp_guard = TempFiles {
             paths: paths.to_vec(),
         };
-        let update_config = load_update_config(&layout)?;
-        let runtime_version = load_runtime_version(&layout)?;
+        let update_config = update_config_from_info(&build_info)?;
         let mut envs = prepare_environment(
             &layout,
-            &session,
-            &token,
+            &apply_helper,
+            (&session, &token),
             store_origin.as_deref(),
             update_config.as_ref(),
             runtime_version.as_deref(),
@@ -1183,23 +1921,307 @@ mod windows_launcher {
         // must not become Electron's single-instance primary for the new bridge.
         terminate_processes_by_path(&layout.shell);
 
-        let mut kernel = spawn_hidden(&layout.kernel, &[], &layout.root, Some(&envs))
+        // Opt-in Sprint 1.1M: bind both private one-use Host channels BEFORE
+        // spawning their children. Pipe names are rendezvous labels, NOT secrets;
+        // no privileged Agent secret is placed in env, argv or stdin.
+        #[cfg(feature = "agent-host-bootstrap")]
+        let agent_pipe = format!("ocp-agent-private-{session}");
+        #[cfg(feature = "agent-host-bootstrap")]
+        let agent_sec040 = zeroize::Zeroizing::new(format!(
+            "{}{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
+        ));
+        #[cfg(feature = "agent-host-bootstrap")]
+        let kernel_boot_pipe = format!("ocp-agent-boot-kernel-{session}");
+        #[cfg(feature = "agent-host-bootstrap")]
+        let runtime_boot_pipe = format!("ocp-agent-boot-runtime-{session}");
+        #[cfg(feature = "agent-host-bootstrap")]
+        let runtime_pin_pipe = format!("ocp-agent-runtime-pin-{session}");
+        #[cfg(feature = "agent-native-approval")]
+        let native_approval_qa = env::var("OCP_ENABLE_EXPERIMENTAL_NATIVE_APPROVAL")
+            .ok()
+            .as_deref()
+            == Some("1");
+        #[cfg(feature = "agent-native-approval")]
+        let desktop_pin_pipe = format!("ocp-agent-desktop-pin-{session}");
+        #[cfg(feature = "agent-native-approval")]
+        let native_approval_pipe = format!("ocp-native-review-{session}");
+        #[cfg(feature = "agent-host-bootstrap")]
+        let bootstrap_executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "Agent bootstrap executor unavailable".to_owned())?;
+        #[cfg(feature = "agent-host-bootstrap")]
+        let (kernel_publisher, runtime_publisher, runtime_pin_publisher) = {
+            // Windows Tokio named-pipe creation requires an active reactor.
+            let _entered = bootstrap_executor.enter();
+            let kernel = HostBootstrapPublisher::bind(&kernel_boot_pipe)
+                .map_err(|_| "Could not bind private Kernel bootstrap".to_owned())?;
+            let runtime = HostBootstrapPublisher::bind(&runtime_boot_pipe)
+                .map_err(|_| "Could not bind private Runtime bootstrap".to_owned())?;
+            let runtime_pin = HostRuntimePinPublisher::bind(&runtime_pin_pipe)
+                .map_err(|_| "Could not bind Kernel runtime-pin pipe".to_owned())?;
+            (kernel, runtime, runtime_pin)
+        };
+        #[cfg(feature = "agent-native-approval")]
+        if native_approval_qa {
+            envs.insert(
+                "OCP_AGENT_NATIVE_APPROVAL_PIPE".into(),
+                native_approval_pipe.clone(),
+            );
+            envs.insert("OCP_AGENT_NATIVE_APPROVAL_EXPERIMENTAL".into(), "1".into());
+        }
+        #[cfg(feature = "agent-host-bootstrap")]
+        let mut kernel_envs = envs.clone();
+        #[cfg(feature = "agent-host-bootstrap")]
+        kernel_envs.insert("OCP_AGENT_BOOTSTRAP_PIPE".into(), kernel_boot_pipe);
+        #[cfg(feature = "agent-host-bootstrap")]
+        kernel_envs.insert("OCP_AGENT_RUNTIME_PIN_PIPE".into(), runtime_pin_pipe);
+        #[cfg(feature = "agent-native-approval")]
+        if native_approval_qa {
+            kernel_envs.insert(
+                "OCP_AGENT_DESKTOP_PIN_PIPE".into(),
+                desktop_pin_pipe.clone(),
+            );
+        }
+        #[cfg(feature = "agent-host-bootstrap")]
+        let kernel_launch_env = &kernel_envs;
+        #[cfg(not(feature = "agent-host-bootstrap"))]
+        let kernel_launch_env = &envs;
+        let mut kernel = spawn_hidden(&layout.kernel, &[], &layout.root, Some(kernel_launch_env))
             .map_err(|e| format!("Could not start OCP Kernel: {e}"))?;
-        let mut native = spawn_hidden(&layout.native, &[], &layout.root, Some(&envs))
-            .map_err(|e| format!("Could not start native companion host: {e}"))?;
+        #[cfg(feature = "agent-host-bootstrap")]
+        let kernel_identity = match TrustedBootstrapProcess::from_os_process(kernel.id()) {
+            Ok(identity) => identity,
+            Err(_) => {
+                let _ = kernel.kill();
+                let _ = kernel.wait();
+                return Err("Kernel identity unavailable for Agent bootstrap".into());
+            }
+        };
+        #[cfg(feature = "agent-host-bootstrap")]
+        if let Err(error) = publish_agent_bootstrap(
+            kernel_publisher,
+            &mut kernel,
+            BootstrapPublishSpec {
+                audience: BootstrapAudience::Kernel,
+                agent_pipe: &agent_pipe,
+                agent_sec040: &agent_sec040,
+                kernel_identity: &kernel_identity,
+                // Cold ARM64 QA startup may spend >10s loading Kernel before
+                // it connects. Retain the one-use OS-authenticated pipe and
+                // bounded fail-closed deadline; never bypass peer verification.
+                deadline: Duration::from_secs(30),
+            },
+            &bootstrap_executor,
+        ) {
+            let _ = kernel.kill();
+            let _ = kernel.wait();
+            return Err(error);
+        }
+        // Both the native host and Godot receive the same manifest-selected
+        // movement settings. Allocate just before the native receiver starts.
+        if let Err(error) = configure_movement_environment(&mut envs, movement_transport) {
+            let _ = kernel.kill();
+            let _ = kernel.wait();
+            return Err(error);
+        }
+        log.write(format!(
+            "[launcher] movement transport={movement_transport}"
+        ));
+        let mut native = match spawn_hidden(&layout.native, &[], &layout.root, Some(&envs)) {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = kernel.kill();
+                let _ = kernel.wait();
+                return Err(format!("Could not start native companion host: {error}"));
+            }
+        };
+        if movement_transport == "udp" {
+            let port = match wait_for_native_movement_receiver(&mut native, &paths[0], &token) {
+                Ok(port) => port,
+                Err(error) => {
+                    for child in [&mut native, &mut kernel] {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    return Err(error);
+                }
+            };
+            envs.insert("OCP_NATIVE_MOVE_UDP_PORT".into(), port.to_string());
+            log.write("[launcher] native movement receiver ready");
+        }
         envs.insert(
             "OCP_UPDATE_PEER_PROCESS_IDS".into(),
             format!("{},{}", kernel.id(), native.id()),
         );
         let runtime_log = layout.log_root.join(format!("runtime-{session}.log"));
         let runtime_log_arg = runtime_log.to_string_lossy().into_owned();
-        let mut runtime = spawn_hidden(
-            &layout.runtime,
-            &["--log-file", &runtime_log_arg],
-            &layout.root,
-            Some(&envs),
-        )
-        .map_err(|e| format!("Could not start OCP Runtime: {e}"))?;
+        let angle_available =
+            layout.root.join("libEGL.dll").is_file() && layout.root.join("libGLESv2.dll").is_file();
+        let render_override = env::var("OCP_RENDER_DRIVER").ok();
+        let render_driver = select_runtime_render_driver(
+            cfg!(target_arch = "aarch64"),
+            angle_available,
+            render_override.as_deref(),
+        );
+        let mut runtime_args: Vec<&str> = vec!["--log-file", &runtime_log_arg];
+        if let Some(driver) = render_driver {
+            runtime_args.extend(["--rendering-driver", driver]);
+        }
+        log.write(format!(
+            "[launcher] runtime render_driver={} arm64={} angle_available={}",
+            render_driver.unwrap_or("project-default"),
+            cfg!(target_arch = "aarch64"),
+            angle_available,
+        ));
+        #[cfg(feature = "agent-host-bootstrap")]
+        envs.insert("OCP_AGENT_BOOTSTRAP_PIPE".into(), runtime_boot_pipe);
+        let mut runtime = spawn_hidden(&layout.runtime, &runtime_args, &layout.root, Some(&envs))
+            .map_err(|e| format!("Could not start OCP Runtime: {e}"))?;
+        // Now (and only now) the OS has assigned a real Runtime PID/start/SID.
+        // Deliver those facts on a *second* authenticated Host->Kernel channel
+        // before the Runtime's private SEC-040 handoff. No credential is sent.
+        #[cfg(feature = "agent-host-bootstrap")]
+        let pin_delivery = (|| -> Result<(), String> {
+            let runtime_identity = TrustedBootstrapProcess::from_os_process(runtime.id())
+                .map_err(|_| "Runtime OS identity unavailable for Kernel pin".to_owned())?;
+            bootstrap_executor
+                .block_on(runtime_pin_publisher.publish_once(
+                    &kernel_identity,
+                    &runtime_identity,
+                    Duration::from_secs(10),
+                ))
+                .map_err(|_| "Trusted Runtime process pin delivery rejected".to_owned())
+        })();
+        #[cfg(feature = "agent-host-bootstrap")]
+        if let Err(error) = pin_delivery {
+            for child in [&mut runtime, &mut native, &mut kernel] {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(error);
+        }
+        #[cfg(feature = "agent-host-bootstrap")]
+        if let Err(error) = publish_agent_bootstrap(
+            runtime_publisher,
+            &mut runtime,
+            BootstrapPublishSpec {
+                audience: BootstrapAudience::RuntimeNativeExtension,
+                agent_pipe: &agent_pipe,
+                agent_sec040: &agent_sec040,
+                kernel_identity: &kernel_identity,
+                deadline: Duration::from_secs(75),
+            },
+            &bootstrap_executor,
+        ) {
+            for child in [&mut runtime, &mut native, &mut kernel] {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(error);
+        }
+
+        #[cfg(feature = "agent-native-approval")]
+        let desktop_pin_cancel = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "agent-native-approval")]
+        let mut desktop_pin_thread = None;
+
+        // Sprint 2 opt-in: publish the real Godot-spawned Electron MAIN
+        // child only after verifying its OS image path and Runtime parent.
+        // Runs independently: NEVER delay Kernel/Runtime startup waiting for UI.
+        #[cfg(feature = "agent-native-approval")]
+        if native_approval_qa {
+            let shell = layout.shell.clone();
+            let runtime_pid = runtime.id();
+            let runtime_proof = TrustedBootstrapProcess::from_os_process(runtime_pid)
+                .map_err(|_| "Runtime identity unavailable for Desktop process pin".to_owned())?;
+            let kernel_proof = kernel_identity.clone();
+            let pipe = native_approval_pipe.clone();
+            let pin_pipe = desktop_pin_pipe.clone();
+            // QA-only transport diagnostics: no PID, SID, token, nonce, or
+            // Cloud identity is written to the persistent launcher log.
+            let pin_log = LauncherLog {
+                path: log.path.clone(),
+            };
+            let cancel = Arc::clone(&desktop_pin_cancel);
+            pin_log.write("[AgentApprovalQA] launcher_desktop_pin_monitor=STARTED");
+            let join_handle = thread::Builder::new()
+                .name("ocp-launcher-desktop-pin".into())
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        pin_log.write("[AgentApprovalQA] launcher_desktop_pin_monitor=REACTOR_FAILED_CLOSED");
+                        return;
+                    };
+                    // Tokio local-socket listener must be bound and accepted on
+                    // the SAME reactor; Kernel retries until this worker binds.
+                    let publisher = {
+                        let _entered = rt.enter();
+                        match HostDesktopPinPublisher::bind(&pin_pipe) {
+                            Ok(value) => value,
+                            Err(_) => {
+                                pin_log.write("[AgentApprovalQA] launcher_desktop_pin_monitor=LISTENER_FAILED_CLOSED");
+                                return;
+                            }
+                        }
+                    };
+                    pin_log.write("[AgentApprovalQA] launcher_desktop_pin_monitor=LISTENER_READY");
+                    let mut selected = None;
+                    let cutoff = Instant::now() + Duration::from_secs(85);
+                    while Instant::now() < cutoff {
+                        if cancel.load(Ordering::Relaxed) {
+                            pin_log.write("[AgentApprovalQA] launcher_desktop_pin_monitor=CANCELLED_ON_SHUTDOWN");
+                            break;
+                        }
+                        if let Some(pid) = find_desktop_main_child(runtime_pid, &shell) {
+                            if let Ok(current) = TrustedBootstrapProcess::from_os_process(pid) {
+                                if current.owner_sid() == runtime_proof.owner_sid()
+                                    && current.process_start_time()
+                                        >= runtime_proof.process_start_time()
+                                {
+                                    selected = Some(current);
+                                    break;
+                                }
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                    if let Some(desktop) = selected {
+                        let delivered = rt.block_on(publisher.publish_once(
+                            &kernel_proof,
+                            &runtime_proof,
+                            &desktop,
+                            &pipe,
+                            Duration::from_secs(10),
+                        ));
+                        if delivered.is_ok() {
+                            // Requires a reply from the independently OS-verified
+                            // Kernel peer after complete process-proof validation.
+                            pin_log.write("[AgentApprovalQA] launcher_desktop_pin_monitor=KERNEL_VERIFIED_ACK");
+                        }
+                        pin_log.write(if delivered.is_ok() {
+                            "[AgentApprovalQA] launcher_desktop_process_pin=DELIVERED_TO_KERNEL"
+                        } else {
+                            "[AgentApprovalQA] launcher_desktop_process_pin=FAILED_CLOSED"
+                        });
+                    } else {
+                        if !process_ids_by_path(&shell).is_empty() {
+                            // Diagnostic only: NEVER adopt an unverified
+                            // Electron process. An image-path match cannot
+                            // substitute for a direct Runtime OS parent.
+                            pin_log.write("[AgentApprovalQA] launcher_desktop_pin_monitor=ELECTRON_PRESENT_BUT_NO_DIRECT_RUNTIME_CHILD");
+                        }
+                        pin_log.write("[AgentApprovalQA] launcher_desktop_process_pin=NO_VERIFIED_ELECTRON_CHILD");
+                    }
+                    // Failure intentionally grants nothing; normal OCP remains available.
+                })
+                .map_err(|_| "Could not start private Desktop pin monitor".to_owned())?;
+            desktop_pin_thread = Some(join_handle);
+        }
 
         let result = (|| -> Result<(), String> {
             if protocol_uri.is_some() || open_home {
@@ -1209,7 +2231,16 @@ mod windows_launcher {
                 // when a Store origin is configured, wait for the authenticated
                 // loopback. This also makes the installer's first launch reliably
                 // open the Control Center so First Run can render.
-                let ready = wait_until(Duration::from_secs(20), || {
+                // A fresh Windows profile can spend longer than 20 seconds
+                // initializing Electron, Godot and the first-run package.
+                // The first launch must not kill a healthy Runtime merely
+                // because its authenticated Shell loopback is still warming.
+                const COLD_SHELL_READY_TIMEOUT: Duration = Duration::from_secs(75);
+                log.write(format!(
+                    "[launcher] waiting for Desktop Shell primary (cold-start timeout={}s)",
+                    COLD_SHELL_READY_TIMEOUT.as_secs()
+                ));
+                let ready = wait_until(COLD_SHELL_READY_TIMEOUT, || {
                     if runtime.try_wait().ok().flatten().is_some() {
                         return true;
                     }
@@ -1228,14 +2259,18 @@ mod windows_launcher {
                     // Reuse that primary instead of surfacing a false crash dialog.
                     if runtime_single_instance_ready() {
                         log.write("[launcher] spawned Runtime yielded to an existing Runtime V3 primary; reusing existing instance");
-                        let existing_ready =
-                            wait_until(Duration::from_secs(20), || match store_origin.as_deref() {
+                        let existing_ready = wait_until(COLD_SHELL_READY_TIMEOUT, || {
+                            match store_origin.as_deref() {
                                 Some(origin) => store_loopback_primary_ready(Some(origin)),
                                 None => !process_ids_by_path(&layout.shell).is_empty(),
-                            });
+                            }
+                        });
                         if !existing_ready {
+                            log.write(
+                                "[launcher] cold-start existing Runtime bridge timeout after 75s",
+                            );
                             return Err(
-                                "OCP Runtime is already running, but its Desktop Shell bridge did not become ready within 20 seconds"
+                                "OCP Runtime is already running, but its Desktop Shell bridge did not become ready within 75 seconds"
                                     .to_owned(),
                             );
                         }
@@ -1243,6 +2278,10 @@ mod windows_launcher {
                             (install_handoff.as_ref(), store_origin.as_deref())
                         {
                             relay_install_handoff(origin, handoff)?;
+                        } else if let (Some(handoff), Some(origin)) =
+                            (auth_handoff.as_ref(), store_origin.as_deref())
+                        {
+                            relay_auth_handoff(origin, handoff)?;
                         } else if let Some(uri) = protocol_uri.as_deref() {
                             forward_shell(&layout, uri)?;
                         } else if open_home {
@@ -1256,16 +2295,32 @@ mod windows_launcher {
                     ));
                 }
                 if !ready {
-                    return Err(
-                        "OCP Desktop Shell primary did not become ready within 20 seconds"
-                            .to_owned(),
-                    );
+                    log.write(format!(
+                        "[launcher] cold-start timeout=75s shell_processes={} runtime_port_open={} store_loopback_ready={}; runtime_log={}",
+                        process_ids_by_path(&layout.shell).len(),
+                        runtime_single_instance_ready(),
+                        store_loopback_primary_ready(store_origin.as_deref()),
+                        runtime_log.display()
+                    ));
+                    return Err(format!(
+                        "OCP Desktop Shell primary did not become ready within 75 seconds. See {}",
+                        runtime_log.display()
+                    ));
                 }
+                log.write("[launcher] Desktop Shell primary ready after cold start");
                 if protocol_uri.is_some() && !store_loopback_primary_ready(store_origin.as_deref())
                 {
-                    return Err("OCP Desktop Shell primary did not expose the authenticated Store loopback within 20 seconds".to_owned());
+                    return Err("OCP Desktop Shell primary did not expose the authenticated Store loopback within 75 seconds".to_owned());
                 }
-                if let Some(uri) = protocol_uri.as_deref() {
+                if let (Some(handoff), Some(origin)) =
+                    (install_handoff.as_ref(), store_origin.as_deref())
+                {
+                    relay_install_handoff(origin, handoff)?;
+                } else if let (Some(handoff), Some(origin)) =
+                    (auth_handoff.as_ref(), store_origin.as_deref())
+                {
+                    relay_auth_handoff(origin, handoff)?;
+                } else if let Some(uri) = protocol_uri.as_deref() {
                     forward_shell(&layout, uri)?;
                 } else {
                     forward_shell(&layout, "--ocp-open=home")?;
@@ -1273,7 +2328,28 @@ mod windows_launcher {
                 }
             }
 
+            // The early Runtime bootstrap can reinitialize its Settings UI and
+            // remove the login Run entry before the user profile is available.
+            // Reconcile a second time, once the authenticated Desktop bridge is
+            // ready, without overriding later explicit user setting changes.
+            let mut startup_reconciled_after_ready = false;
             loop {
+                if !startup_reconciled_after_ready
+                    && store_origin
+                        .as_deref()
+                        .map_or_else(runtime_single_instance_ready, |origin| {
+                            store_loopback_primary_ready(Some(origin))
+                        })
+                {
+                    if let Err(error) = reconcile_installed_startup(&layout, &log) {
+                        log.write(format!(
+                            "[launcher] post-ready startup reconciliation failed: {error}"
+                        ));
+                    } else {
+                        log.write("[launcher] post-ready startup reconciliation complete");
+                    }
+                    startup_reconciled_after_ready = true;
+                }
                 if let Some(status) = native
                     .try_wait()
                     .map_err(|e| format!("Native host wait failed: {e}"))?
@@ -1329,22 +2405,257 @@ mod windows_launcher {
                 let _ = child.wait();
             }
         }
+        // Join the diagnostics monitor on QA shutdown; otherwise a detached
+        // thread can be terminated before recording the missing Desktop pin.
+        // Cancellation only stops observation; it never grants consent.
+        #[cfg(feature = "agent-native-approval")]
+        {
+            desktop_pin_cancel.store(true, Ordering::Relaxed);
+            if let Some(handle) = desktop_pin_thread.take() {
+                if handle.join().is_err() {
+                    log.write(
+                        "[AgentApprovalQA] launcher_desktop_pin_monitor=THREAD_PANIC_FAILED_CLOSED",
+                    );
+                }
+            }
+        }
         log.write(format!("[launcher] exit ok={}", result.is_ok()));
         result
     }
 
+    // Existing launcher API entrypoint follows its historical test module.
     #[cfg(test)]
+    #[allow(clippy::items_after_test_module)]
     mod tests {
         use super::{
-            normalize_proxy_override, parse_build_info, parse_install_handoff_uri,
-            parse_wininet_proxy_server, relay_install_handoff_at, runtime_version_from_info,
-            store_loopback_primary_ready_at, update_config_from_info, InstallHandoff,
+            configure_movement_environment, movement_transport_from_info,
+            native_movement_handoff_port,
         };
+        use super::{
+            data_root_candidates, directory_is_writable, inherited_path_or_default,
+            normalize_proxy_override, parse_auth_handoff_uri, parse_build_info,
+            parse_install_handoff_uri, parse_wininet_proxy_server, portable_data_root,
+            relay_auth_handoff_at, relay_install_handoff_at, runtime_version_from_info,
+            saved_startup_preference, select_runtime_render_driver, stage_immutable_update_helper,
+            stage_update_helper, store_loopback_primary_ready_at, update_config_from_info,
+            AuthHandoff, InstallHandoff,
+        };
+        use std::collections::BTreeMap;
         use std::io::{Read, Write};
         use std::net::TcpListener;
+        use std::path::Path;
         use std::thread;
 
-        fn serve_loopback_once(expected_origin: &'static str) -> u16 {
+        #[test]
+        fn desktop_shell_forwarding_uses_runtime_owned_profile() {
+            use super::{apply_managed_env, shell_profile_environment};
+            use std::process::Command;
+
+            let data_root = Path::new(r"C:\Users\OCP-QA\AppData\Local\OCP");
+            let envs = shell_profile_environment(data_root);
+            assert_eq!(envs.len(), 2);
+            assert_eq!(envs["OCP_DATA_ROOT"], data_root.to_string_lossy());
+            assert_eq!(
+                envs["OCP_DESKTOP_SHELL_USER_DATA"],
+                data_root
+                    .join("data")
+                    .join("desktop-shell")
+                    .to_string_lossy()
+            );
+            let mut command = Command::new("unused.exe");
+            apply_managed_env(&mut command, &envs);
+            assert!(command.get_envs().any(|(key, value)| {
+                key == "OCP_DESKTOP_SHELL_USER_DATA"
+                    && value == Some(std::ffi::OsStr::new(&envs["OCP_DESKTOP_SHELL_USER_DATA"]))
+            }));
+            for key in [
+                "OCP_DESKTOP_SHELL_FUNCTIONAL_ADAPTER",
+                "OCP_NATIVE_HOST_TOKEN",
+            ] {
+                assert!(command.get_envs().any(|(k, v)| k == key && v.is_none()));
+            }
+        }
+
+        #[test]
+        fn source_qa_controls_cannot_enter_shipping_child() {
+            use super::{apply_managed_env, is_source_qa_env};
+            use std::collections::BTreeMap;
+            use std::process::Command;
+            let flags = [
+                "OCP_SOURCE_QA_HARNESS",
+                "ocp_source_qa_dev_smoke",
+                "OCP_SOURCE_QA_DEV_SECONDS",
+                "OCP_SOURCE_QA_DEV_VSYNC_DISABLED",
+                "OCP_NATIVE_MOVE_RELIABLE_V1",
+                "OCP_QA_COVER_CLIMB_DOWN",
+            ];
+            let mut values = BTreeMap::new();
+            for flag in flags {
+                assert!(is_source_qa_env(flag));
+                values.insert(flag.to_string(), "1".into());
+            }
+            values.insert("OCP_RUNTIME_VERSION".into(), "0.1.0".into());
+            let mut command = Command::new("unused.exe");
+            apply_managed_env(&mut command, &values);
+            for flag in flags {
+                assert!(command
+                    .get_envs()
+                    .any(|(k, v)| k.to_string_lossy().eq_ignore_ascii_case(flag) && v.is_none()));
+            }
+            assert!(command
+                .get_envs()
+                .any(|(k, v)| k == "OCP_RUNTIME_VERSION" && v.is_some()));
+        }
+
+        #[cfg(feature = "agent-native-approval")]
+        #[test]
+        fn agent_desktop_pin_zero_one_many_pids_fail_closed_without_panicking() {
+            use super::unique_verified_desktop_pid;
+            assert_eq!(unique_verified_desktop_pid(&[]), None);
+            assert_eq!(unique_verified_desktop_pid(&[0]), None);
+            assert_eq!(unique_verified_desktop_pid(&[1234]), Some(1234));
+            assert_eq!(unique_verified_desktop_pid(&[1234, 5678]), None);
+            assert_eq!(unique_verified_desktop_pid(&[0, 1234]), None);
+        }
+
+        #[test]
+        fn installed_startup_preference_requires_explicit_boolean() {
+            assert_eq!(
+                saved_startup_preference(r#"{"start_with_windows":true}"#),
+                Some(true)
+            );
+            assert_eq!(
+                saved_startup_preference(r#"{"start_with_windows":false}"#),
+                Some(false)
+            );
+            assert_eq!(
+                saved_startup_preference(r#"{"theme_preset":"solid"}"#),
+                None
+            );
+            assert_eq!(
+                saved_startup_preference(r#"{"start_with_windows":"true"}"#),
+                None
+            );
+            assert_eq!(saved_startup_preference("{"), None);
+        }
+
+        #[test]
+        fn runtime_angle_selection_supports_windows_architectures_and_rollback() {
+            assert_eq!(
+                select_runtime_render_driver(true, true, None),
+                Some("opengl3_angle")
+            );
+            assert_eq!(
+                select_runtime_render_driver(false, true, None),
+                Some("opengl3_angle")
+            );
+            assert_eq!(select_runtime_render_driver(true, false, None), None);
+            assert_eq!(select_runtime_render_driver(false, false, None), None);
+            assert_eq!(
+                select_runtime_render_driver(false, true, Some("opengl3")),
+                Some("opengl3")
+            );
+            assert_eq!(
+                select_runtime_render_driver(false, false, Some("opengl3_angle")),
+                Some("opengl3")
+            );
+            assert_eq!(
+                select_runtime_render_driver(true, true, Some("opengl3")),
+                Some("opengl3")
+            );
+            assert_eq!(
+                select_runtime_render_driver(true, false, Some("opengl3_angle")),
+                Some("opengl3")
+            );
+            assert_eq!(
+                select_runtime_render_driver(false, true, Some("opengl3_angle")),
+                Some("opengl3_angle")
+            );
+        }
+
+        #[test]
+        fn identical_read_only_update_helper_is_already_staged() {
+            let root = std::env::temp_dir().join(format!(
+                "ocp-launcher-stage-helper-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&root).expect("create helper fixture");
+            let source = root.join("source.ps1");
+            let destination = root.join("destination.ps1");
+            std::fs::write(&source, b"Write-Output 'same helper'").expect("write source helper");
+            std::fs::copy(&source, &destination).expect("seed destination helper");
+            let mut permissions = std::fs::metadata(&destination)
+                .expect("destination metadata")
+                .permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&destination, permissions).expect("lock destination helper");
+
+            assert_eq!(
+                stage_update_helper(&source, &destination),
+                Ok(false),
+                "identical staged bytes must not be overwritten"
+            );
+
+            let mut cleanup_permissions = std::fs::metadata(&destination)
+                .expect("cleanup metadata")
+                .permissions();
+            cleanup_permissions.set_readonly(false);
+            std::fs::set_permissions(&destination, cleanup_permissions)
+                .expect("unlock destination helper");
+            std::fs::remove_dir_all(&root).expect("remove helper fixture");
+        }
+
+        #[test]
+        fn immutable_helper_name_is_version_and_hash_bound() {
+            let root = std::env::temp_dir().join(format!(
+                "ocp-launcher-immutable-helper-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&root).expect("create helper fixture");
+            let source = root.join("source.ps1");
+            std::fs::write(&source, b"Write-Output 'helper'").expect("write source helper");
+            let staged = stage_immutable_update_helper(&source, &root, Some("1.2.3+qa"))
+                .expect("stage immutable helper");
+            assert!(staged
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("Apply-OcpUpdate-1.2.3_qa-"));
+            assert_eq!(
+                std::fs::read(&source).unwrap(),
+                std::fs::read(&staged).unwrap()
+            );
+            std::fs::remove_dir_all(&root).expect("remove helper fixture");
+        }
+
+        #[test]
+        fn portable_mode_marker_is_explicit_and_selects_sibling_data_folder() {
+            let root = std::env::temp_dir().join(format!(
+                "ocp-portable-data-test-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&root).expect("create portable fixture");
+            assert_eq!(portable_data_root(&root), None);
+            std::fs::write(root.join("portable.mode"), b"").expect("create portable marker");
+            assert_eq!(portable_data_root(&root), Some(root.join("Data")));
+            std::fs::create_dir_all(root.join("Data")).expect("create portable data");
+            assert!(directory_is_writable(&root.join("Data")));
+            std::fs::remove_dir_all(&root).expect("remove portable fixture");
+        }
+
+        #[test]
+        fn recovery_data_root_stays_in_the_current_users_local_app_data() {
+            let local = Path::new(r"C:\\Users\\Ada\\AppData\\Local");
+            assert_eq!(
+                data_root_candidates(local),
+                [local.join("OCP"), local.join("Open Companion Platform")]
+            );
+        }
+
+        fn serve_loopback_once_with_runtime(
+            expected_origin: &'static str,
+            runtime_available: bool,
+        ) -> u16 {
             let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test loopback");
             let port = listener.local_addr().expect("test loopback addr").port();
             thread::spawn(move || {
@@ -1354,7 +2665,11 @@ mod windows_launcher {
                 let request = String::from_utf8_lossy(&buffer[..count]);
                 let allowed = request.contains(&format!("Origin: {expected_origin}"));
                 let (status, body) = if allowed {
-                    ("200 OK", "{\"ok\":true,\"runtimeAvailable\":true}")
+                    if runtime_available {
+                        ("200 OK", "{\"ok\":true,\"runtimeAvailable\":true}")
+                    } else {
+                        ("200 OK", "{\"ok\":true,\"runtimeAvailable\":false}")
+                    }
                 } else {
                     ("403 Forbidden", "{\"ok\":false}")
                 };
@@ -1365,6 +2680,35 @@ mod windows_launcher {
                 stream
                     .write_all(response.as_bytes())
                     .expect("write readiness response");
+            });
+            port
+        }
+
+        fn serve_loopback_once(expected_origin: &'static str) -> u16 {
+            serve_loopback_once_with_runtime(expected_origin, true)
+        }
+
+        fn serve_auth_handoff_once(expected_origin: &'static str) -> u16 {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind auth loopback");
+            let port = listener.local_addr().expect("auth loopback addr").port();
+            thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept auth handoff");
+                let mut buffer = [0u8; 4096];
+                let count = stream.read(&mut buffer).expect("read auth handoff");
+                let request = String::from_utf8_lossy(&buffer[..count]);
+                assert!(request.starts_with("POST /v1/auth-handoff HTTP/1.1"));
+                assert!(request.contains(&format!("Origin: {expected_origin}")));
+                assert!(request.contains("\"grant\":"));
+                assert!(!request.contains("accessToken"));
+                assert!(!request.contains("refreshToken"));
+                let body = "{\"ok\":true}";
+                let response = format!(
+                    "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write auth acknowledgement");
             });
             port
         }
@@ -1395,6 +2739,25 @@ mod windows_launcher {
         }
 
         #[test]
+        fn inherited_update_coordination_path_wins_over_default() {
+            let default =
+                Path::new(r"C:\\Users\\tester\\AppData\\Local\\OCP\\updates\\startup-ok.json");
+            let inherited = r"D:\\staging\\health.json".to_string();
+            assert_eq!(
+                inherited_path_or_default(Some(inherited.clone()), default),
+                inherited
+            );
+            assert_eq!(
+                inherited_path_or_default(Some("   ".to_string()), default),
+                default.to_string_lossy()
+            );
+            assert_eq!(
+                inherited_path_or_default(None, default),
+                default.to_string_lossy()
+            );
+        }
+
+        #[test]
         fn install_protocol_is_strict_and_projects_handoff() {
             let grant = "A".repeat(43);
             let uri = format!("ocp://install/character.sabai-sompoo?version=1.0.1&grant={grant}");
@@ -1412,6 +2775,42 @@ mod windows_launcher {
                     .expect("non-install URI")
                     .is_none()
             );
+        }
+
+        #[test]
+        fn auth_protocol_is_strict_and_projects_one_time_grant() {
+            let grant = "C".repeat(64);
+            let uri = format!("ocp://auth?grant={grant}");
+            let handoff = parse_auth_handoff_uri(&uri)
+                .expect("valid auth URI")
+                .expect("auth handoff");
+            assert_eq!(handoff.grant, grant);
+            assert!(parse_auth_handoff_uri("ocp://auth?grant=short").is_err());
+            assert!(
+                parse_auth_handoff_uri(&format!("ocp://auth/path?grant={}", "D".repeat(64)))
+                    .is_err()
+            );
+            assert!(parse_auth_handoff_uri(&format!(
+                "ocp://auth?grant={}&token=x",
+                "D".repeat(64)
+            ))
+            .is_err());
+            assert!(parse_auth_handoff_uri(&format!(
+                "ocp://install/character.sabai?version=1.0.0&grant={}",
+                "A".repeat(43)
+            ))
+            .expect("non-auth URI")
+            .is_none());
+        }
+
+        #[test]
+        fn existing_desktop_auth_bridge_accepts_native_launcher_handoff() {
+            let port = serve_auth_handoff_once("https://ocp.example");
+            let handoff = AuthHandoff {
+                grant: "D".repeat(64),
+            };
+            relay_auth_handoff_at("https://ocp.example", &handoff, port)
+                .expect("existing Desktop bridge should accept auth handoff");
         }
 
         #[test]
@@ -1440,6 +2839,12 @@ mod windows_launcher {
                 port
             ));
             assert!(!store_loopback_primary_ready_at(None, port));
+
+            let port = serve_loopback_once_with_runtime("https://ocp.example", false);
+            assert!(!store_loopback_primary_ready_at(
+                Some("https://ocp.example"),
+                port
+            ));
         }
 
         #[test]
@@ -1463,6 +2868,85 @@ mod windows_launcher {
             assert!(value.contains("*.toshiba.co.jp"));
             assert!(value.contains("10.*"));
             assert!(!value.contains("<local>"));
+        }
+
+        #[test]
+        fn movement_transport_is_manifest_bound_and_architecture_aware() {
+            let udp =
+                parse_build_info(r#"{"version":"0.1.0-s9rc.20261212","movementTransport":"udp"}"#)
+                    .unwrap();
+            assert_eq!(movement_transport_from_info(&udp, false).unwrap(), "udp");
+            assert_eq!(movement_transport_from_info(&udp, true).unwrap(), "udp");
+            let file =
+                parse_build_info(r#"{"version":"0.1.0-s9rc.20261212","movementTransport":"file"}"#)
+                    .unwrap();
+            assert!(movement_transport_from_info(&file, false).is_err());
+            assert_eq!(movement_transport_from_info(&file, true).unwrap(), "file");
+            let local =
+                parse_build_info(r#"{"version":"0.1.0-local.65","movementTransport":"file","qaOnly":true,"publishable":false}"#)
+                    .unwrap();
+            assert_eq!(movement_transport_from_info(&local, false).unwrap(), "file");
+            let fake_local = parse_build_info(r#"{"version":"0.1.0-local.65","movementTransport":"file","qaOnly":true,"publishable":true}"#).unwrap();
+            assert!(movement_transport_from_info(&fake_local, false).is_err());
+            let unmarked_local =
+                parse_build_info(r#"{"version":"0.1.0-local.65","movementTransport":"file"}"#)
+                    .unwrap();
+            assert!(movement_transport_from_info(&unmarked_local, false).is_err());
+            for json in [
+                r#"{}"#,
+                r#"{"movementTransport":""}"#,
+                r#"{"movementTransport":"tcp"}"#,
+            ] {
+                let info = parse_build_info(json).unwrap();
+                assert!(movement_transport_from_info(&info, false).is_err());
+                assert!(movement_transport_from_info(&info, true).is_err());
+            }
+        }
+
+        #[test]
+        fn native_movement_readiness_requires_matching_session() {
+            let ready =
+                r#"{"status":"ready","token":"session-a","hwnd":123,"movement_udp_port":49152}"#;
+            assert_eq!(
+                native_movement_handoff_port(ready, "session-a"),
+                Some(49152)
+            );
+            assert_eq!(native_movement_handoff_port(ready, "session-b"), None);
+            for invalid in [
+                r#"{"status":"godot-ready","token":"session-a","hwnd":123,"movement_udp_port":49152}"#,
+                r#"{"status":"ready","token":"session-a","hwnd":0,"movement_udp_port":49152}"#,
+                r#"{"status":"ready","token":"session-a","hwnd":123}"#,
+                r#"{"status":"ready","token":"session-a","hwnd":123,"movement_udp_port":0}"#,
+                r#"{"status":"ready","token":"session-a","hwnd":123,"movement_udp_port":65536}"#,
+                "invalid",
+            ] {
+                assert_eq!(native_movement_handoff_port(invalid, "session-a"), None);
+            }
+        }
+
+        #[test]
+        fn movement_environment_clears_qa_override_and_binds_shared_port() {
+            let mut values = BTreeMap::from([
+                ("OCP_QA_MOVEMENT_UDP".into(), "1".into()),
+                ("OCP_NATIVE_MOVE_UDP_PORT".into(), "1".into()),
+            ]);
+            configure_movement_environment(&mut values, "udp").unwrap();
+            assert_eq!(
+                values.get("OCP_MOVEMENT_TRANSPORT").map(String::as_str),
+                Some("udp")
+            );
+            assert_eq!(
+                values.get("OCP_QA_MOVEMENT_UDP").map(String::as_str),
+                Some("0")
+            );
+            assert_eq!(values["OCP_NATIVE_MOVE_UDP_PORT"], "0");
+            configure_movement_environment(&mut values, "file").unwrap();
+            assert_eq!(
+                values.get("OCP_MOVEMENT_TRANSPORT").map(String::as_str),
+                Some("file")
+            );
+            assert!(!values.contains_key("OCP_NATIVE_MOVE_UDP_PORT"));
+            assert!(configure_movement_environment(&mut values, "tcp").is_err());
         }
 
         #[test]
@@ -1515,10 +2999,11 @@ mod windows_launcher {
                 .starts_with("https://github.com/"));
             assert!(update.automatic_checks);
             assert!(update.stable_trust_ready);
+            assert_eq!(update.default_channel, "stable");
             assert!(update.preview_manifest_url.is_none());
 
             let preview = parse_build_info(
-                "{\"updatePreviewManifestUrl\":\"https://github.com/opencompanionplatform/ocp-releases/releases/download/v0.2.0-preview/update-manifest.json\",\"updatePreviewKeyId\":\"ed25519:preview-1\",\"updatePreviewPublicKeyBase64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\",\"automaticUpdateChecks\":true}",
+                "{\"updatePreviewManifestUrl\":\"https://github.com/opencompanionplatform/ocp-releases/releases/download/v0.2.0-preview/update-manifest.json\",\"updatePreviewKeyId\":\"ed25519:preview-1\",\"updatePreviewPublicKeyBase64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\",\"defaultUpdateChannel\":\"preview\",\"automaticUpdateChecks\":true}",
             )
             .expect("preview BUILD-INFO should parse");
             let preview_update = update_config_from_info(&preview)
@@ -1530,6 +3015,7 @@ mod windows_launcher {
                 Some("ed25519:preview-1")
             );
             assert!(!preview_update.stable_trust_ready);
+            assert_eq!(preview_update.default_channel, "preview");
 
             let partial = parse_build_info(
                 "{\"updateManifestUrl\":\"https://updates.example/manifest.json\",\"automaticUpdateChecks\":true}",

@@ -10,6 +10,8 @@ const DEFAULT_AROUSAL := 0.35
 
 var body_mode := "idle"
 var emotion := "neutral"
+var emotion_intensity := 1.0
+var gesture_suggestion := ""
 var arousal := DEFAULT_AROUSAL
 var motion_scale := 1.0
 var ambient_interval_scale := 1.0
@@ -21,6 +23,7 @@ var dragging := false
 var reaction_active := false
 var revision := 0
 var _reaction_generation := 0
+var _observed_soul_profile: Dictionary = {}
 
 
 func start() -> void:
@@ -39,6 +42,7 @@ func start() -> void:
 	event_bus.subscribe(&"character.physics_moved", _on_physics_state)
 	if context != null and not context.context_changed.is_connected(_on_context_changed):
 		context.context_changed.connect(_on_context_changed)
+	_observed_soul_profile = _current_soul_profile().duplicate(true)
 	_recompute("start", true)
 
 
@@ -64,6 +68,8 @@ func snapshot() -> Dictionary:
 	return {
 		"mode": body_mode,
 		"emotion": emotion,
+		"emotionIntensity": emotion_intensity,
+		"gestureSuggestion": gesture_suggestion,
 		"arousal": arousal,
 		"motionScale": motion_scale,
 		"ambientIntervalScale": ambient_interval_scale,
@@ -108,9 +114,13 @@ func _on_physics_state(payload: Dictionary) -> void:
 		return
 	var next_movement := str(payload.get("movementState", payload.get("state", movement_state))).strip_edges().to_lower()
 	var next_surface := str(payload.get("surfaceKind", surface_kind)).strip_edges().to_lower()
-	if not next_movement.is_empty():
+	var movement_changed := not next_movement.is_empty() and next_movement != movement_state
+	var surface_changed := not next_surface.is_empty() and next_surface != surface_kind
+	if not movement_changed and not surface_changed:
+		return
+	if movement_changed:
 		movement_state = next_movement
-	if not next_surface.is_empty():
+	if surface_changed:
 		surface_kind = next_surface
 	_recompute("physics-state")
 
@@ -119,7 +129,10 @@ func _on_emotion_changed(payload: Dictionary) -> void:
 	if str(payload.get("companionId", "default")) != "default":
 		return
 	var next_emotion := str(payload.get("emotion", "neutral")).strip_edges().to_lower()
-	emotion = next_emotion if not next_emotion.is_empty() else "neutral"
+	emotion = next_emotion if next_emotion in ["neutral", "happy", "sad", "angry", "surprised", "excited"] else "neutral"
+	emotion_intensity = clampf(float(payload.get("intensity", 1.0)), 0.0, 1.0)
+	var next_gesture := str(payload.get("gestureSuggestion", "")).strip_edges().to_lower()
+	gesture_suggestion = next_gesture if next_gesture in ["", "wave", "nod", "shake", "think"] else ""
 	reaction_active = emotion != "neutral"
 	_reaction_generation += 1
 	var generation := _reaction_generation
@@ -138,9 +151,21 @@ func _expire_reaction(generation: int) -> void:
 	_recompute("emotion-settled")
 
 
+func _current_soul_profile() -> Dictionary:
+	var value: Variant = context.character.get("soul_profile", {}) if context != null else {}
+	return value if value is Dictionary else {}
+
+
 func _on_context_changed(section: StringName) -> void:
-	if section == &"character":
-		_recompute("soul-updated", true)
+	if section != &"character":
+		return
+	var current := _current_soul_profile()
+	# The character context also changes with every desktop position update.
+	# Only actual soul profile changes warrant a forced state publication.
+	if current == _observed_soul_profile:
+		return
+	_observed_soul_profile = current.duplicate(true)
+	_recompute("soul-updated", true)
 
 
 func _recompute(reason: String, force: bool = false) -> void:
@@ -163,6 +188,16 @@ func _recompute(reason: String, force: bool = false) -> void:
 	payload["reason"] = reason
 	payload["source"] = "embodiment-v1"
 	event_bus.publish(&"embodiment.state_changed", payload)
+	if not gesture_suggestion.is_empty():
+		var eligible := movement_state == "stationary" and not dragging and not speaking and body_mode in ["idle", "reacting"]
+		event_bus.publish(&"embodiment.gesture_candidate", {
+			"gesture": gesture_suggestion,
+			"emotion": emotion,
+			"intensity": emotion_intensity,
+			"eligible": eligible,
+			"requiresBehaviorApproval": true,
+			"source": "semantic-emotion",
+		})
 
 
 func _derive_mode() -> String:
@@ -197,8 +232,13 @@ func _derive_arousal() -> float:
 			emotion_arousal = 0.85
 		"surprised":
 			emotion_arousal = 0.90
+		"excited":
+			emotion_arousal = 0.95
 		_:
 			emotion_arousal = DEFAULT_AROUSAL
+	# Semantic intensity can modulate arousal but never change movement/body
+	# authority. Zero intensity collapses toward the neutral baseline.
+	emotion_arousal = lerpf(DEFAULT_AROUSAL, emotion_arousal, emotion_intensity)
 	var soul_energy := 0.5
 	if context != null:
 		var soul_value: Variant = context.character.get("soul_profile", {})

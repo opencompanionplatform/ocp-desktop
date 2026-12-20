@@ -33,6 +33,10 @@ func _connect_bridge_signals() -> void:
 		Callable(self, "_on_bubble_requested")
 	)
 	_connect_if_available(
+		&"proactive_suggestion_received",
+		Callable(self, "_on_proactive_suggestion_received")
+	)
+	_connect_if_available(
 		&"character_reload_requested",
 		Callable(self, "_on_character_reload_requested")
 	)
@@ -113,6 +117,21 @@ func _on_animation_requested(
 		"priority": priority,
 		"blendMs": blend_ms,
 		"animationInstance": animation_instance,
+	})
+
+
+func _on_proactive_suggestion_received(
+	suggestion_id: String,
+	skill_id: String,
+	action_id: String
+) -> void:
+	if suggestion_id.strip_edges().is_empty() or skill_id.strip_edges().is_empty() or action_id.strip_edges().is_empty():
+		return
+	event_bus.publish(&"proactive.suggestion_received", {
+		"suggestionId": suggestion_id,
+		"skillId": skill_id,
+		"actionId": action_id,
+		"requiresUserChoice": true,
 	})
 
 

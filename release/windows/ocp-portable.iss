@@ -43,6 +43,10 @@ SolidCompression={#InstallerSolidCompression}
 WizardStyle=modern
 UninstallDisplayIcon={app}\desktop-shell\OCP.exe
 ChangesAssociations=yes
+; Wait for the existing per-session native launcher mutex to disappear before install/uninstall.
+AppMutex=Local\OpenCompanionPlatform.NativeLauncher
+; Preserve diagnostics for Windows Settings uninstall.
+UninstallLogging=yes
 ArchitecturesAllowed={#InnoArch}
 ArchitecturesInstallIn64BitMode={#InnoArch}
 
@@ -55,7 +59,7 @@ Name: "{autodesktop}\{#ProductName}"; Filename: "{app}\ocp-launcher.exe"; Workin
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"
-Name: "autostart"; Description: "Start OCP when I sign in"; GroupDescription: "Startup:"
+Name: "autostart"; Description: "Start OCP when I sign in"; GroupDescription: "Startup:"; Flags: unchecked
 
 [Registry]
 ; Production ocp:// registration is per-user and points at the full OCP launcher,
@@ -69,3 +73,9 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\ocp-launcher.exe"; Parameters: "--open=home"; WorkingDir: "{app}"; Description: "Start Open Companion Platform"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+; OCP keeps user data under %APPDATA%/%LOCALAPPDATA%\OCP, never under {app}.
+; Remove runtime-generated/cache files left inside the application directory so
+; a completed uninstall returns the install root to a true clean-machine state.
+Type: filesandordirs; Name: "{app}"

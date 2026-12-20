@@ -133,12 +133,18 @@ fn identity(role: &str, key: &VerifyingKey) -> String {
     )
 }
 
-fn validity(issued: i64, expires: i64, now: i64, max_days: i64) -> Result<(), &'static str> {
+fn validity(
+    issued: i64,
+    expires: i64,
+    now: i64,
+    max_days: i64,
+    allow_expired: bool,
+) -> Result<(), &'static str> {
     require(
         issued >= 0
             && issued <= now
             && expires > issued
-            && now < expires
+            && (allow_expired || now < expires)
             && expires
                 .checked_sub(issued)
                 .is_some_and(|span| span <= max_days * 86_400),
@@ -201,7 +207,13 @@ fn intermediate(
             && certificate.expires_at <= root.expires_at,
         "intermediate-rejected",
     )?;
-    validity(certificate.issued_at, certificate.expires_at, now, 180)?;
+    validity(
+        certificate.issued_at,
+        certificate.expires_at,
+        now,
+        180,
+        false,
+    )?;
     Ok((certificate, public_key))
 }
 
@@ -210,6 +222,9 @@ pub struct VerifiedMarketplaceTrust {
     pub root_key_id: String,
     pub sequence: u64,
     pub publisher_count: usize,
+    /// Signed revocations are valid cryptographically but their freshness window expired.
+    /// Only the explicit store-managed compatibility profile may return true.
+    pub revocation_stale: bool,
 }
 
 /// Verify a Cloud-delivered Marketplace bundle against the public root pinned
@@ -222,6 +237,7 @@ fn verify_profile(
     trust_domain: &str,
     custody: &str,
     revocation_max_days: i64,
+    allow_stale_revocations: bool,
 ) -> Result<VerifiedMarketplaceTrust, &'static str> {
     require(
         bundle_json.len() <= MAX_BUNDLE_BYTES && pinned_root_json.len() <= 4096,
@@ -238,7 +254,7 @@ fn verify_profile(
             && root.key_id == identity("root", &root_key),
         "root-pin-mismatch",
     )?;
-    validity(root.issued_at, root.expires_at, now, 1_825)?;
+    validity(root.issued_at, root.expires_at, now, 1_825, false)?;
 
     let (registry, registry_key) = intermediate(
         bundle.registry_certificate,
@@ -266,11 +282,15 @@ fn verify_profile(
             && revoked.expires_at <= revocation.expires_at,
         "revocations-rejected",
     )?;
+    // Store Basic retains the root/publisher signature chain and the last signed
+    // denylist but does not require a monthly offline revocation re-sign. A
+    // stale marker is returned to the UI; strict profiles still fail closed.
     validity(
         revoked.issued_at,
         revoked.expires_at,
         now,
         revocation_max_days,
+        allow_stale_revocations,
     )?;
     for key_id in [&root.key_id, &registry.key_id, &revocation.key_id] {
         require(
@@ -310,7 +330,7 @@ fn verify_profile(
                 && publisher.expires_at <= registry.expires_at,
             "publisher-endorsement-rejected",
         )?;
-        validity(publisher.issued_at, publisher.expires_at, now, 180)?;
+        validity(publisher.issued_at, publisher.expires_at, now, 180, false)?;
         require(
             seen_key_ids.insert(publisher.key_id.clone()),
             "duplicate-publisher-key-id",
@@ -347,6 +367,7 @@ fn verify_profile(
         root_key_id: root.key_id,
         sequence: revoked.sequence,
         publisher_count,
+        revocation_stale: now >= revoked.expires_at,
     })
 }
 
@@ -362,7 +383,109 @@ pub fn verify(
         PRODUCTION_DOMAIN,
         PRODUCTION_CUSTODY,
         7,
+        false,
     )
+}
+
+/// Store Basic 0.1: a signed package is still authorized by its pinned,
+/// root-signed publisher key. Only the freshness of the LAST SIGNED revocation
+/// snapshot becomes advisory. The snapshot signature and all listed denials
+/// remain enforced. Root, Registry and Publisher certificates still expire.
+/// Calling code must use this only behind Store-owned grant + SHA verification,
+/// never as an app updater's signature/rollback policy.
+pub fn verify_store_basic(
+    bundle_json: &str,
+    pinned_root_json: &str,
+    now: i64,
+) -> Result<VerifiedMarketplaceTrust, &'static str> {
+    verify_profile(
+        bundle_json,
+        pinned_root_json,
+        now,
+        PRODUCTION_DOMAIN,
+        PRODUCTION_CUSTODY,
+        7,
+        true,
+    )
+}
+
+/// Store Basic staging is intentionally separate from the strict QA verifier.
+pub fn verify_staging_store_basic(
+    bundle_json: &str,
+    pinned_root_json: &str,
+    now: i64,
+) -> Result<VerifiedMarketplaceTrust, &'static str> {
+    verify_profile(
+        bundle_json,
+        pinned_root_json,
+        now,
+        STAGING_DOMAIN,
+        STAGING_CUSTODY,
+        30,
+        true,
+    )
+}
+
+/// Explicit Cloud-managed release profile. Callers must supply a separately
+/// pinned Cloud release root. Existing release and staging paths remain unchanged.
+pub fn verify_cloud_release(
+    bundle_json: &str,
+    pinned_root_json: &str,
+    now: i64,
+) -> Result<VerifiedMarketplaceTrust, &'static str> {
+    verify_profile(
+        bundle_json,
+        pinned_root_json,
+        now,
+        PRODUCTION_DOMAIN,
+        "online-release",
+        7,
+        false,
+    )
+}
+
+/// Select the release profile from the independently embedded pin, never
+/// from a remotely delivered bundle. New Cloud release builds are strict
+/// and require an independently accepted migration sequence floor.
+pub fn verify_pinned_release(
+    bundle_json: &str,
+    pinned_root_json: &str,
+    now: i64,
+    legacy_store_basic: bool,
+    cloud_min_sequence: Option<u64>,
+) -> Result<(VerifiedMarketplaceTrust, &'static str), &'static str> {
+    let pin: Root = serde_json::from_str(pinned_root_json).map_err(|_| "invalid-root-pin")?;
+    if pin.trust_domain != PRODUCTION_DOMAIN {
+        return Err("root-pin-domain-mismatch");
+    }
+    match pin.custody.as_str() {
+        "online-release" => {
+            let floor = cloud_min_sequence
+                .filter(|n| *n >= 5)
+                .ok_or("cloud-release-floor-required")?;
+            let verified = verify_cloud_release(bundle_json, pinned_root_json, now)?;
+            if verified.sequence < floor {
+                return Err("revocation-sequence-below-migration-floor");
+            }
+            // Keep the existing Runtime/Store projection contract; the
+            // embedded custody and sequence floor select the strict verifier.
+            Ok((verified, "marketplace-release"))
+        }
+        PRODUCTION_CUSTODY if cloud_min_sequence.is_none() => {
+            if legacy_store_basic {
+                Ok((
+                    verify_store_basic(bundle_json, pinned_root_json, now)?,
+                    "store-basic-release",
+                ))
+            } else {
+                Ok((
+                    verify(bundle_json, pinned_root_json, now)?,
+                    "marketplace-release",
+                ))
+            }
+        }
+        _ => Err("root-pin-custody-mismatch"),
+    }
 }
 
 pub fn verify_staging(
@@ -377,5 +500,6 @@ pub fn verify_staging(
         STAGING_DOMAIN,
         STAGING_CUSTODY,
         30,
+        false,
     )
 }

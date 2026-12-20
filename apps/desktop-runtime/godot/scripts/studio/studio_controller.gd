@@ -431,6 +431,12 @@ func _refresh_checks() -> void:
 		check_identity.text = "✓ Identity valid" if bool(results.get("identity", false)) else "○ Identity draft pending"
 	if check_artwork:
 		check_artwork.text = "✓ Sprite assets loaded" if bool(results.get("artwork", false)) else "○ Sprite assets pending"
+		if bool(results.get("artwork", false)):
+			var estimated_mib := float(results.get("sprite_estimated_bytes", 0)) / (1024.0 * 1024.0)
+			check_artwork.text += " · %.1f MiB estimated" % estimated_mib
+			var performance_warnings: Array = results.get("performance_warnings", [])
+			if not performance_warnings.is_empty():
+				check_artwork.text += " · ⚠ %s" % str(performance_warnings[0])
 	if check_grid:
 		check_grid.text = "✓ Sprite grid configured" if bool(results.get("grid", false)) else "○ Sprite grid pending"
 	if check_animation:

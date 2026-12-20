@@ -7,6 +7,10 @@ fn main() {
 
 #[cfg(windows)]
 mod windows_spike {
+    #[allow(dead_code)]
+    mod move_udp {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/move_udp.rs"));
+    }
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::fs;
@@ -38,16 +42,21 @@ mod windows_spike {
 
     use ocp_native_companion_window_spike::{
         align_grounded_placement_to_work_area, auxiliary_prepaint_color,
+        bubble_corner_ellipse_logical, bubble_surface_size_logical,
         canonical_anchor_to_native_placement, canonical_feet_to_native_placement, colorref_rgb,
-        companion_scale_preset_index, derive_logical_monitor, expand_physical_rect_within,
-        hover_accent_color, hover_menu_primary_action, hover_menu_submenu_action,
-        hover_menu_submenu_mode, input_proxy_should_be_visible, localized_hover_label,
-        logical_extent_to_physical, monitor_for_logical_point, native_bounds_to_canonical_anchor,
-        normalize_hover_language, place_auxiliary_group, place_drag_safe_auxiliary_menu,
-        place_side_submenu, popup_row_bounds, popup_row_from_client_y, popup_segment_from_client_x,
-        render_surface_needs_sync, should_align_grounded_to_work_area, DesktopLogicalPoint,
-        MonitorDescriptor, PhysicalRect,
+        compact_voice_transcript, companion_scale_preset_index, derive_logical_monitor,
+        expand_physical_rect_within, hover_accent_color, hover_menu_primary_action,
+        hover_menu_submenu_action, hover_menu_submenu_mode, input_proxy_should_be_visible,
+        is_autonomous_bubble_source, localized_hover_label, logical_extent_to_physical,
+        monitor_for_logical_point, native_bounds_to_canonical_anchor, native_dpi_suggested_size,
+        normalize_hover_language, pet_mini_dock_action, pet_voice_caption_visible,
+        pet_voice_meter_level, pet_voice_presentation_state, place_auxiliary_group,
+        place_drag_safe_auxiliary_menu, place_side_submenu, popup_row_bounds,
+        popup_row_from_client_y, popup_segment_from_client_x, render_surface_needs_sync,
+        route_pet_voice_action, should_align_grounded_to_work_area, DesktopLogicalPoint,
+        MonitorDescriptor, PetVoicePresentationState, PhysicalRect,
     };
+    use ocp_windows_notification_context::query as query_notification_context;
 
     type Bool = i32;
     type Dword = u32;
@@ -114,6 +123,7 @@ mod windows_spike {
     const SWP_FRAMECHANGED: Uint = 0x0020;
     const SWP_NOMOVE: Uint = 0x0002;
     const SWP_NOSIZE: Uint = 0x0001;
+    const VK_LBUTTON: i32 = 0x01;
     const VK_C: Uint = 0x43;
     const VK_B: Uint = 0x42;
     const VK_A: Uint = 0x41;
@@ -123,6 +133,7 @@ mod windows_spike {
     const WM_DESTROY: Uint = 0x0002;
     const WM_SHOWWINDOW: Uint = 0x0018;
     const WM_DPICHANGED: Uint = 0x02E0;
+    const WM_GETDPISCALEDSIZE: Uint = 0x02E4;
     const WM_HOTKEY: Uint = 0x0312;
     const WM_MOVE: Uint = 0x0003;
     const WM_MOUSEMOVE: Uint = 0x0200;
@@ -179,6 +190,7 @@ mod windows_spike {
     const HOVER_CLOSE_TIMER: usize = 10;
     const ACTIVE_ATTACH_TIMER: usize = 11;
     const AURA_FRAME_TIMER: usize = 12;
+    const VOICE_CAPTION_TIMER: usize = 13;
     const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
     const DWMWA_NCRENDERING_POLICY: Dword = 2;
     const DWMNCRP_DISABLED: Dword = 1;
@@ -203,6 +215,7 @@ mod windows_spike {
     static UI_LANGUAGE_INDEX: AtomicUsize = AtomicUsize::new(0);
     static LAST_THEME_SEQUENCE: AtomicIsize = AtomicIsize::new(-1);
     static LAST_PRESENTATION_SCALE_SEQUENCE: AtomicIsize = AtomicIsize::new(-1);
+    static PET_DOCK_HOVER_SEGMENT: AtomicI32 = AtomicI32::new(-1);
     static MENU_HOVER_ROW: AtomicI32 = AtomicI32::new(-1);
     static SUBMENU_HOVER_ROW: AtomicI32 = AtomicI32::new(-1);
     // 0 = animation actions, 1 = presentation-only size presets,
@@ -216,6 +229,24 @@ mod windows_spike {
     static MASTER_SOUND_MUTED: AtomicBool = AtomicBool::new(false);
     static CHARACTER_SFX_ENABLED: AtomicBool = AtomicBool::new(true);
     static LAST_SOUND_STATE_SEQUENCE: AtomicIsize = AtomicIsize::new(-1);
+    // Phase 8 Pet Mini: Runtime owns microphone state. The native menu changes
+    // its Voice label only after an authenticated Runtime acknowledgement.
+    static VOICE_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    // 0 = full conversational Voice, 1 = Chat composer dictation. The compact
+    // Hover voice control must not look active merely because assistant-ui is
+    // transcribing text in the separate Chat window.
+    static VOICE_INPUT_MODE: AtomicUsize = AtomicUsize::new(0);
+    static VOICE_PERMISSION_REQUIRED: AtomicBool = AtomicBool::new(false);
+    static VOICE_PRESENTATION_STATE: AtomicUsize = AtomicUsize::new(0);
+    // 0 = microphone/device; 1 = cloud connectivity; 2 = rate limit;
+    // 3 = quota exhausted; 4 = cloud credential/access. Runtime is authoritative.
+    static VOICE_ERROR_KIND: AtomicUsize = AtomicUsize::new(0);
+    static VOICE_INPUT_LEVEL: AtomicUsize = AtomicUsize::new(0);
+    static VOICE_TRANSCRIPT_TEXT: OnceLock<Mutex<String>> = OnceLock::new();
+    static VOICE_TRANSCRIPT_FINAL: AtomicBool = AtomicBool::new(false);
+    static VOICE_TRANSCRIPT_UNTIL: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    static LAST_VOICE_TRANSCRIPT_SEQUENCE: AtomicIsize = AtomicIsize::new(-1);
+    static LAST_VOICE_STATE_SEQUENCE: AtomicIsize = AtomicIsize::new(-1);
     static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
     static AURA_FRAME: AtomicUsize = AtomicUsize::new(0);
     static PICKER_HOVER_ROW: AtomicI32 = AtomicI32::new(-1);
@@ -224,17 +255,25 @@ mod windows_spike {
     static RENDER_WINDOW: AtomicIsize = AtomicIsize::new(0);
     static INPUT_WINDOW: AtomicIsize = AtomicIsize::new(0);
     static BUBBLE_WINDOW: AtomicIsize = AtomicIsize::new(0);
+    static PET_DOCK_WINDOW: AtomicIsize = AtomicIsize::new(0);
     static MENU_WINDOW: AtomicIsize = AtomicIsize::new(0);
     static SUBMENU_WINDOW: AtomicIsize = AtomicIsize::new(0);
     static CHARACTER_PICKER_WINDOW: AtomicIsize = AtomicIsize::new(0);
     static MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static PET_MINI_HOVER_ACTIVE: AtomicBool = AtomicBool::new(false);
     // Recomputed after every native move. A popup with no non-overlapping
     // work-area placement stays hidden instead of covering the drag target.
+    static PET_DOCK_DRAG_SAFE: AtomicBool = AtomicBool::new(true);
     static MENU_DRAG_SAFE: AtomicBool = AtomicBool::new(true);
     static SUBMENU_DRAG_SAFE: AtomicBool = AtomicBool::new(true);
     static RENDER_HOST_LOGGED: AtomicBool = AtomicBool::new(false);
     static HANDOFF_EVENT_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+    static NATIVE_DRAG_GENERATION: AtomicUsize = AtomicUsize::new(0);
     static LAST_MOVE_SEQUENCE: AtomicIsize = AtomicIsize::new(-1);
+    static LAST_MOVE_EPOCH: AtomicIsize = AtomicIsize::new(0);
+    // Restore requests use wall-clock ticks, not the physics sequence.
+    // Never let a restore suppress subsequent continuous canonical moves.
+    static LAST_RESTORE_SEQUENCE: AtomicIsize = AtomicIsize::new(-1);
     static LAST_BUBBLE_SEQUENCE: AtomicIsize = AtomicIsize::new(-1);
     static LAST_AUX_SEQUENCE: AtomicIsize = AtomicIsize::new(-1);
     static LAST_VISIBILITY_GENERATION: AtomicIsize = AtomicIsize::new(-1);
@@ -264,25 +303,265 @@ mod windows_spike {
         }
     }
 
+    fn voice_error_kind(state: &str, reason: &str) -> usize {
+        if !matches!(state, "error" | "degraded" | "unavailable") {
+            return 0;
+        }
+        if reason == "live-voice-quota-exceeded" {
+            return 3;
+        }
+        if reason == "live-voice-rate-limited" {
+            return 2;
+        }
+        if reason == "live-voice-auth-failed" {
+            return 4;
+        }
+        if reason.starts_with("live-voice-") || reason.starts_with("asr-") {
+            return 1;
+        }
+        0
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn native_voice_failure_classification_distinguishes_cloud_from_microphone() {
+        assert_eq!(voice_error_kind("degraded", "live-voice-connect-failed"), 1);
+        assert_eq!(voice_error_kind("degraded", "asr-connect-failed"), 1);
+        assert_eq!(voice_error_kind("degraded", "live-voice-rate-limited"), 2);
+        assert_eq!(voice_error_kind("degraded", "live-voice-quota-exceeded"), 3);
+        assert_eq!(voice_error_kind("degraded", "live-voice-auth-failed"), 4);
+        assert_eq!(voice_error_kind("error", "microphone-unavailable"), 0);
+        assert_eq!(
+            voice_error_kind("listening", "live-voice-connect-failed"),
+            0
+        );
+    }
+
+    fn voice_caption_final_visible() -> bool {
+        if !VOICE_TRANSCRIPT_FINAL.load(Ordering::Relaxed) {
+            return false;
+        }
+        VOICE_TRANSCRIPT_UNTIL
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok()
+            .and_then(|until| *until)
+            .map(|until| std::time::Instant::now() < until)
+            .unwrap_or(false)
+    }
+
+    fn current_voice_transcript() -> String {
+        VOICE_TRANSCRIPT_TEXT
+            .get_or_init(|| Mutex::new(String::new()))
+            .lock()
+            .map(|text| text.clone())
+            .unwrap_or_default()
+    }
+
+    fn voice_caption_has_visible_transcript() -> bool {
+        let text = current_voice_transcript();
+        if text.trim().is_empty() {
+            return false;
+        }
+        !VOICE_TRANSCRIPT_FINAL.load(Ordering::Relaxed) || voice_caption_final_visible()
+    }
+
+    fn voice_caption_should_expand() -> bool {
+        pet_voice_caption_visible(
+            VOICE_INPUT_MODE.load(Ordering::Relaxed),
+            VOICE_CAPTURE_ACTIVE.load(Ordering::Relaxed),
+            VOICE_PRESENTATION_STATE.load(Ordering::Relaxed),
+            voice_caption_has_visible_transcript(),
+        )
+    }
+
+    fn voice_caption_display_text() -> Option<(String, bool)> {
+        if VOICE_INPUT_MODE.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        let thai = UI_LANGUAGE_INDEX.load(Ordering::Relaxed) == 1;
+        let transcript = compact_voice_transcript(&current_voice_transcript(), 52);
+        let is_final =
+            VOICE_TRANSCRIPT_FINAL.load(Ordering::Relaxed) && voice_caption_final_visible();
+        if !transcript.is_empty() && (!VOICE_TRANSCRIPT_FINAL.load(Ordering::Relaxed) || is_final) {
+            let text = if is_final {
+                if thai {
+                    format!("✓ ได้ยินว่า: {transcript}")
+                } else {
+                    format!("✓ Heard: {transcript}")
+                }
+            } else if thai {
+                format!("กำลังฟัง: {transcript}…")
+            } else {
+                format!("Hearing: {transcript}…")
+            };
+            return Some((text, is_final));
+        }
+        let presentation = VOICE_PRESENTATION_STATE.load(Ordering::Relaxed);
+        let text = if presentation == PetVoicePresentationState::Starting as usize {
+            if thai {
+                "กำลังตรวจไมโครโฟน…"
+            } else {
+                "Checking microphone…"
+            }
+        } else if presentation == PetVoicePresentationState::Listening as usize {
+            if thai {
+                "พร้อมฟัง"
+            } else {
+                "Listening"
+            }
+        } else if presentation == PetVoicePresentationState::UserSpeaking as usize {
+            if thai {
+                "กำลังฟัง…"
+            } else {
+                "Hearing you…"
+            }
+        } else if presentation == PetVoicePresentationState::Thinking as usize {
+            if thai {
+                "กำลังคิด…"
+            } else {
+                "Thinking…"
+            }
+        } else if presentation == PetVoicePresentationState::CompanionSpeaking as usize {
+            if thai {
+                "กำลังพูด…"
+            } else {
+                "Speaking…"
+            }
+        } else if presentation == PetVoicePresentationState::BargeIn as usize {
+            if thai {
+                "ฟังคุณอยู่…"
+            } else {
+                "Listening to you…"
+            }
+        } else if presentation == PetVoicePresentationState::PermissionRequired as usize {
+            if thai {
+                "ต้องอนุญาตไมโครโฟน"
+            } else {
+                "Microphone permission required"
+            }
+        } else if presentation == PetVoicePresentationState::NoSignal as usize {
+            if thai {
+                "เปิดไมค์แล้ว แต่ไม่พบสัญญาณเสียง"
+            } else {
+                "Microphone on · no audio signal"
+            }
+        } else if presentation == PetVoicePresentationState::Error as usize {
+            match VOICE_ERROR_KIND.load(Ordering::Relaxed) {
+                1 => {
+                    if thai {
+                        "เชื่อมต่อเสียง Cloud ไม่สำเร็จ · ตรวจสอบ Proxy"
+                    } else {
+                        "Cloud voice connection failed · check proxy"
+                    }
+                }
+                2 => {
+                    if thai {
+                        "Gemini Live ถึงขีดจำกัดชั่วคราว"
+                    } else {
+                        "Gemini Live rate limit reached"
+                    }
+                }
+                3 => {
+                    if thai {
+                        "Gemini Live ใช้โควต้าครบแล้ว"
+                    } else {
+                        "Gemini Live quota exhausted"
+                    }
+                }
+                4 => {
+                    if thai {
+                        "Gemini Live ปฏิเสธ API key หรือสิทธิ์"
+                    } else {
+                        "Gemini Live rejected API key or access"
+                    }
+                }
+                _ => {
+                    if thai {
+                        "ไมโครโฟนมีปัญหา"
+                    } else {
+                        "Microphone needs attention"
+                    }
+                }
+            }
+        } else {
+            return None;
+        };
+        Some((text.to_owned(), false))
+    }
+
+    // The installed Launcher does not always inherit OCP_BUNDLED_FONT_PATH.
+    // Resolve the packaged font relative to bin/ocp-native-companion-window.exe
+    // so Hover Menu never depends on a machine-wide font installation.
+    fn resolve_bundled_ocp_font_path(
+        configured: Option<std::path::PathBuf>,
+        executable: Option<&std::path::Path>,
+    ) -> Option<std::path::PathBuf> {
+        if let Some(path) = configured.filter(|path| path.is_file()) {
+            return Some(path);
+        }
+        let path = executable?
+            .parent()?
+            .parent()?
+            .join("fonts")
+            .join("NotoSansThai-VF.ttf");
+        path.is_file().then_some(path)
+    }
+
+    fn bundled_ocp_font_path() -> Option<std::path::PathBuf> {
+        let current_exe = std::env::current_exe().ok();
+        resolve_bundled_ocp_font_path(
+            std::env::var_os("OCP_BUNDLED_FONT_PATH").map(std::path::PathBuf::from),
+            current_exe.as_deref(),
+        )
+    }
+
+    #[cfg(test)]
+    mod font_path_tests {
+        use super::resolve_bundled_ocp_font_path;
+
+        #[test]
+        fn installed_native_exe_finds_private_bundled_font_without_environment_variable() {
+            let root = std::env::temp_dir().join(format!("ocp-font-path-{}", std::process::id()));
+            let bin = root.join("bin");
+            let fonts = root.join("fonts");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&fonts).unwrap();
+            let packaged = fonts.join("NotoSansThai-VF.ttf");
+            std::fs::write(&packaged, b"test-font-fixture").unwrap();
+            let exe = bin.join("ocp-native-companion-window.exe");
+            assert_eq!(
+                resolve_bundled_ocp_font_path(None, Some(&exe)),
+                Some(packaged.clone())
+            );
+            assert_eq!(
+                resolve_bundled_ocp_font_path(Some(root.join("not-installed.ttf")), Some(&exe)),
+                Some(packaged)
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     unsafe fn register_bundled_ocp_font() {
-        let Ok(path) = std::env::var("OCP_BUNDLED_FONT_PATH") else {
+        use std::os::windows::ffi::OsStrExt;
+
+        let Some(path) = bundled_ocp_font_path() else {
+            eprintln!("[native-spike] phase=font-register-missing family=Noto Sans Thai");
             return;
         };
-        if path.trim().is_empty() {
-            return;
-        }
-        let mut wide: Vec<u16> = path.encode_utf16().collect();
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         wide.push(0);
         let loaded = AddFontResourceExW(wide.as_ptr(), FR_PRIVATE, null_mut());
         if loaded > 0 {
             println!(
                 "[native-spike] phase=font-register family=Noto Sans Thai loaded={} path={}",
-                loaded, path
+                loaded,
+                path.display()
             );
         } else {
             eprintln!(
                 "[native-spike] phase=font-register-degraded family=Noto Sans Thai path={}",
-                path
+                path.display()
             );
         }
     }
@@ -317,6 +596,7 @@ mod windows_spike {
     unsafe fn apply_native_theme_transparency() {
         let alpha = theme_alpha(THEME_INDEX.load(Ordering::Relaxed));
         for hwnd in [
+            PET_DOCK_WINDOW.load(Ordering::Relaxed),
             MENU_WINDOW.load(Ordering::Relaxed),
             SUBMENU_WINDOW.load(Ordering::Relaxed),
             CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed),
@@ -344,6 +624,11 @@ mod windows_spike {
         top: i32,
         right: i32,
         bottom: i32,
+    }
+    #[repr(C)]
+    struct Size {
+        width: i32,
+        height: i32,
     }
     #[repr(C)]
     struct Msg {
@@ -461,6 +746,7 @@ mod windows_spike {
         fn FillRect(hdc: isize, rect: *const Rect, brush: Hbrush) -> i32;
         fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> Bool;
         fn GetCursorPos(point: *mut Point) -> Bool;
+        fn GetAsyncKeyState(key: i32) -> i16;
         fn GetForegroundWindow() -> Hwnd;
         fn GetDpiForWindow(hwnd: Hwnd) -> Uint;
         fn GetAwarenessFromDpiAwarenessContext(value: isize) -> i32;
@@ -608,7 +894,8 @@ mod windows_spike {
     ) -> Lresult {
         match message {
             WM_ERASEBKGND
-                if hwnd == MENU_WINDOW.load(Ordering::Relaxed)
+                if hwnd == PET_DOCK_WINDOW.load(Ordering::Relaxed)
+                    || hwnd == MENU_WINDOW.load(Ordering::Relaxed)
                     || hwnd == SUBMENU_WINDOW.load(Ordering::Relaxed)
                     || hwnd == CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed) =>
             {
@@ -644,6 +931,7 @@ mod windows_spike {
             }
             WM_MOVE => {
                 if hwnd == MAIN_WINDOW.load(Ordering::Relaxed)
+                    && !CANONICAL_APPLYING.load(Ordering::Relaxed)
                     && !DRAG_ACTIVE.load(Ordering::Relaxed)
                 {
                     log_placement(hwnd, "move");
@@ -653,12 +941,14 @@ mod windows_spike {
             }
             WM_ENTERSIZEMOVE => {
                 DRAG_ACTIVE.store(true, Ordering::Relaxed);
+                NATIVE_DRAG_GENERATION.fetch_add(1, Ordering::Relaxed);
                 reset_drag_probe_throttle();
                 suppress_hover_for_drag(hwnd);
                 log_drag_event(hwnd, "drag-begin");
                 0
             }
             WM_EXITSIZEMOVE => {
+                NATIVE_DRAG_GENERATION.fetch_add(1, Ordering::Relaxed);
                 log_drag_event(hwnd, "drag-end");
                 DRAG_ACTIVE.store(false, Ordering::Relaxed);
                 reset_drag_probe_throttle();
@@ -676,6 +966,7 @@ mod windows_spike {
                     DRAG_OFFSET_X.store(cursor.x - rect.left, Ordering::Relaxed);
                     DRAG_OFFSET_Y.store(cursor.y - rect.top, Ordering::Relaxed);
                     DRAG_ACTIVE.store(true, Ordering::Relaxed);
+                    NATIVE_DRAG_GENERATION.fetch_add(1, Ordering::Relaxed);
                     reset_drag_probe_throttle();
                     SetCapture(hwnd);
                     suppress_hover_for_drag(owner);
@@ -714,6 +1005,7 @@ mod windows_spike {
             }
             WM_MOUSEMOVE | WM_NCMOUSEMOVE
                 if hwnd == MAIN_WINDOW.load(Ordering::Relaxed)
+                    || hwnd == PET_DOCK_WINDOW.load(Ordering::Relaxed)
                     || hwnd == MENU_WINDOW.load(Ordering::Relaxed)
                     || hwnd == SUBMENU_WINDOW.load(Ordering::Relaxed)
                     || hwnd == CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed) =>
@@ -735,11 +1027,48 @@ mod windows_spike {
                     }
                     set_auxiliary_visibility(
                         MAIN_WINDOW.load(Ordering::Relaxed),
-                        MENU_WINDOW.load(Ordering::Relaxed),
-                        "menu",
+                        PET_DOCK_WINDOW.load(Ordering::Relaxed),
+                        "dock",
                         true,
                         "hover-enter",
                     );
+                }
+                0
+            }
+            WM_LBUTTONUP if hwnd == PET_DOCK_WINDOW.load(Ordering::Relaxed) => {
+                let x = (l_param as i16) as i32;
+                let y = ((l_param >> 16) as i16) as i32;
+                let Some(segment) = pet_dock_item_at(hwnd, x, y) else {
+                    return 0;
+                };
+                match pet_mini_dock_action(segment) {
+                    Some("more") => {
+                        hide_auxiliary_window(PET_DOCK_WINDOW.load(Ordering::Relaxed));
+                        reposition_auxiliary_windows(MAIN_WINDOW.load(Ordering::Relaxed));
+                        if MENU_DRAG_SAFE.load(Ordering::Relaxed) {
+                            show_auxiliary_window(MENU_WINDOW.load(Ordering::Relaxed));
+                            InvalidateRect(MENU_WINDOW.load(Ordering::Relaxed), null(), 0);
+                            sync_input_proxy_visibility();
+                            sync_aura_timer();
+                        }
+                    }
+                    Some(item) => {
+                        if item == "chat" {
+                            set_auxiliary_visibility(
+                                MAIN_WINDOW.load(Ordering::Relaxed),
+                                PET_DOCK_WINDOW.load(Ordering::Relaxed),
+                                "dock",
+                                false,
+                                "dock-chat",
+                            );
+                        }
+                        let routed_item = route_pet_voice_action(
+                            item,
+                            VOICE_PERMISSION_REQUIRED.load(Ordering::Relaxed),
+                        );
+                        write_native_event_with_item(hwnd, "menu-click", routed_item);
+                    }
+                    None => {}
                 }
                 0
             }
@@ -775,7 +1104,28 @@ mod windows_spike {
                     sync_input_proxy_visibility();
                     sync_aura_timer();
                     if let Some(item) = hover_menu_primary_action(row) {
-                        write_native_event_with_item(hwnd, "menu-click", item);
+                        if item == "voice-toggle" {
+                            set_auxiliary_visibility(
+                                MAIN_WINDOW.load(Ordering::Relaxed),
+                                PET_DOCK_WINDOW.load(Ordering::Relaxed),
+                                "dock",
+                                true,
+                                "menu-voice",
+                            );
+                        } else {
+                            set_auxiliary_visibility(
+                                MAIN_WINDOW.load(Ordering::Relaxed),
+                                PET_DOCK_WINDOW.load(Ordering::Relaxed),
+                                "dock",
+                                false,
+                                "menu-action",
+                            );
+                        }
+                        let routed_item = route_pet_voice_action(
+                            item,
+                            VOICE_PERMISSION_REQUIRED.load(Ordering::Relaxed),
+                        );
+                        write_native_event_with_item(hwnd, "menu-click", routed_item);
                     }
                 }
                 0
@@ -813,6 +1163,7 @@ mod windows_spike {
             }
             WM_MOUSELEAVE | WM_NCMOUSELEAVE
                 if hwnd == MAIN_WINDOW.load(Ordering::Relaxed)
+                    || hwnd == PET_DOCK_WINDOW.load(Ordering::Relaxed)
                     || hwnd == MENU_WINDOW.load(Ordering::Relaxed)
                     || hwnd == SUBMENU_WINDOW.load(Ordering::Relaxed)
                     || hwnd == CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed) =>
@@ -831,18 +1182,46 @@ mod windows_spike {
                 let in_visual = GetCursorPos(&mut cursor) != 0
                     && cursor_in_visual_hitbox(MAIN_WINDOW.load(Ordering::Relaxed), &cursor);
                 if !in_visual
+                    && !cursor_inside_window(PET_DOCK_WINDOW.load(Ordering::Relaxed))
                     && !cursor_inside_window(MENU_WINDOW.load(Ordering::Relaxed))
                     && !cursor_inside_window(SUBMENU_WINDOW.load(Ordering::Relaxed))
                     && !cursor_inside_window(CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed))
                 {
                     KillTimer(hwnd, HOVER_CLOSE_TIMER);
+                    hide_auxiliary_window(MENU_WINDOW.load(Ordering::Relaxed));
+                    hide_auxiliary_window(SUBMENU_WINDOW.load(Ordering::Relaxed));
+                    MENU_ACTIVE.store(false, Ordering::Relaxed);
                     set_auxiliary_visibility(
                         hwnd,
-                        MENU_WINDOW.load(Ordering::Relaxed),
-                        "menu",
+                        PET_DOCK_WINDOW.load(Ordering::Relaxed),
+                        "dock",
                         false,
                         "hover-leave",
                     );
+                }
+                0
+            }
+            WM_TIMER if w_param == VOICE_CAPTION_TIMER => {
+                if VOICE_TRANSCRIPT_FINAL.load(Ordering::Relaxed) && !voice_caption_final_visible()
+                {
+                    VOICE_TRANSCRIPT_FINAL.store(false, Ordering::Relaxed);
+                    if let Ok(mut text) = VOICE_TRANSCRIPT_TEXT
+                        .get_or_init(|| Mutex::new(String::new()))
+                        .lock()
+                    {
+                        text.clear();
+                    }
+                    if let Ok(mut until) = VOICE_TRANSCRIPT_UNTIL
+                        .get_or_init(|| Mutex::new(None))
+                        .lock()
+                    {
+                        *until = None;
+                    }
+                    reposition_auxiliary_windows(hwnd);
+                    InvalidateRect(PET_DOCK_WINDOW.load(Ordering::Relaxed), null(), 1);
+                }
+                if !VOICE_TRANSCRIPT_FINAL.load(Ordering::Relaxed) {
+                    KillTimer(hwnd, VOICE_CAPTION_TIMER);
                 }
                 0
             }
@@ -854,6 +1233,7 @@ mod windows_spike {
             }
             WM_TIMER if w_param == AURA_FRAME_TIMER => {
                 let any_auxiliary_visible = [
+                    PET_DOCK_WINDOW.load(Ordering::Relaxed),
                     MENU_WINDOW.load(Ordering::Relaxed),
                     SUBMENU_WINDOW.load(Ordering::Relaxed),
                     CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed),
@@ -862,11 +1242,42 @@ mod windows_spike {
                 .any(|surface| surface != 0 && IsWindowVisible(surface) != 0);
                 if any_auxiliary_visible && !REDUCED_MOTION.load(Ordering::Relaxed) {
                     AURA_FRAME.fetch_add(1, Ordering::Relaxed);
+                    InvalidateRect(PET_DOCK_WINDOW.load(Ordering::Relaxed), null(), 0);
                     InvalidateRect(MENU_WINDOW.load(Ordering::Relaxed), null(), 0);
                     InvalidateRect(SUBMENU_WINDOW.load(Ordering::Relaxed), null(), 0);
                     InvalidateRect(CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed), null(), 0);
                 } else {
                     KillTimer(hwnd, AURA_FRAME_TIMER);
+                }
+                0
+            }
+            WM_GETDPISCALEDSIZE
+                if hwnd == MAIN_WINDOW.load(Ordering::Relaxed)
+                    && std::env::var_os("OCP_NATIVE_HOST_EMBED").is_some() =>
+            {
+                // Tell Windows our fixed, Physics-owned *physical* canvas
+                // extent before it sends WM_DPICHANGED. Without this, the
+                // 192-DPI suggested 384->768 expansion may expose an opaque
+                // GL/DWM rectangle while Godot still has a 384px swap-chain.
+                if l_param != 0 {
+                    let mut current: Rect = std::mem::zeroed();
+                    if GetWindowRect(hwnd, &mut current) != 0 {
+                        let requested = &mut *(l_param as *mut Size);
+                        let fixed = native_dpi_suggested_size(
+                            true,
+                            (current.right - current.left, current.bottom - current.top),
+                            (requested.width, requested.height),
+                        );
+                        if (requested.width, requested.height) != fixed {
+                            println!(
+                                "[native-spike] phase=dpi-proposed-size-rejected proposed=({},{}) canonical=({},{})",
+                                requested.width, requested.height, fixed.0, fixed.1
+                            );
+                        }
+                        requested.width = fixed.0;
+                        requested.height = fixed.1;
+                        return 1; // WM_GETDPISCALEDSIZE handled.
+                    }
                 }
                 0
             }
@@ -888,6 +1299,32 @@ mod windows_spike {
                     return 0;
                 }
                 let suggested = &*(l_param as *const Rect);
+                if hwnd == controller && std::env::var_os("OCP_NATIVE_HOST_EMBED").is_some() {
+                    // The Runtime/Physics canonical placement owns this
+                    // physical HWND. Windows' suggestion can be 768px at
+                    // 192-DPI even when both active OCP surfaces are 384px.
+                    // Do NOT resize/reposition this transparent controller
+                    // from the OS message: the next canonical placement will
+                    // apply a proper monitor handoff. The preceding
+                    // WM_GETDPISCALEDSIZE already informs PMv2 of our size.
+                    let mut current: Rect = std::mem::zeroed();
+                    if GetWindowRect(hwnd, &mut current) != 0 {
+                        println!(
+                            "[native-spike] phase=dpi-controller-canonical-preserved suggested=({},{},{},{}) current=({},{},{},{}) dpi={} physics_authority=runtime",
+                            suggested.left, suggested.top,
+                            suggested.right - suggested.left,
+                            suggested.bottom - suggested.top,
+                            current.left, current.top,
+                            current.right - current.left, current.bottom - current.top,
+                            GetDpiForWindow(hwnd),
+                        );
+                    }
+                    sync_render_window_to_controller(hwnd);
+                    reposition_auxiliary_windows(hwnd);
+                    return 0;
+                }
+                // Standalone native-spike acceptance keeps the normal DPI
+                // suggested rectangle behavior.
                 // The authored canvas is 384 logical pixels. Accept Windows'
                 // PMv2 suggested rectangle so it becomes 768 physical pixels
                 // on a 192-DPI monitor and remains 384 on a 96-DPI monitor.
@@ -1026,6 +1463,18 @@ mod windows_spike {
             "Character SFX" | "Character SFX off" => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../apps/desktop-runtime/godot/assets/icons/character-sfx.svg"
+            )),
+            "Voice"
+            | "Start Voice"
+            | "Stop Voice"
+            | "Checking Microphone…"
+            | "Voice · Listening"
+            | "Voice · Hearing you"
+            | "Mic on · No signal"
+            | "Microphone issue"
+            | "Microphone Settings" => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../apps/desktop-runtime/godot/assets/icons/voice.svg"
             )),
             "Chat" => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -2217,10 +2666,11 @@ mod windows_spike {
             };
             let active_row = hovered == index as i32
                 || (hwnd == MENU_WINDOW.load(Ordering::Relaxed)
-                    && index <= 2
+                    && hover_menu_submenu_mode(index as i32).is_some()
                     && MENU_ACTIVE.load(Ordering::Relaxed)
                     && IsWindowVisible(SUBMENU_WINDOW.load(Ordering::Relaxed)) != 0
-                    && SUBMENU_MODE.load(Ordering::Relaxed) == index as i32);
+                    && hover_menu_submenu_mode(index as i32)
+                        == Some(SUBMENU_MODE.load(Ordering::Relaxed)));
             if active_row {
                 let focus = d2d_rounded(
                     Rect {
@@ -2254,7 +2704,7 @@ mod windows_spike {
             if std::env::var("OCP_NATIVE_DEBUG_GDI_ICONS").is_ok() {
                 draw_vector_icon(
                     &target,
-                    sound_row_label(hwnd, index, label).as_str(),
+                    runtime_row_label(hwnd, index, label).as_str(),
                     icon_rect,
                     if label == &"Exit" {
                         colorref_rgb(255, 101, 113)
@@ -2418,9 +2868,11 @@ mod windows_spike {
     fn auxiliary_labels(hwnd: Hwnd) -> &'static [(&'static str, &'static str)] {
         if hwnd == MENU_WINDOW.load(Ordering::Relaxed) {
             &[
+                ("✓", "Accept suggestion"),
                 ("", "Actions"),
                 ("", "Size"),
                 ("", "Sound"),
+                ("", "Voice"),
                 ("", "Chat"),
                 ("", "Settings"),
                 ("", "Change Character"),
@@ -2449,7 +2901,45 @@ mod windows_spike {
         }
     }
 
-    fn sound_row_label(hwnd: Hwnd, index: usize, fallback: &str) -> String {
+    fn runtime_row_label(hwnd: Hwnd, index: usize, fallback: &str) -> String {
+        if hwnd == MENU_WINDOW.load(Ordering::Relaxed) && index == 4 {
+            if VOICE_PERMISSION_REQUIRED.load(Ordering::Relaxed) {
+                return "Microphone Settings".to_owned();
+            }
+            let capture_active = VOICE_CAPTURE_ACTIVE.load(Ordering::Relaxed);
+            let dictation_active = capture_active && VOICE_INPUT_MODE.load(Ordering::Relaxed) == 1;
+            if dictation_active {
+                return "Switch to Voice Chat".to_owned();
+            }
+            let presentation = VOICE_PRESENTATION_STATE.load(Ordering::Relaxed);
+            if presentation == PetVoicePresentationState::Starting as usize {
+                return "Checking Microphone…".to_owned();
+            }
+            if presentation == PetVoicePresentationState::Listening as usize {
+                return "Voice · Listening".to_owned();
+            }
+            if presentation == PetVoicePresentationState::UserSpeaking as usize {
+                return "Voice · Hearing you".to_owned();
+            }
+            if presentation == PetVoicePresentationState::NoSignal as usize {
+                return "Mic on · No signal".to_owned();
+            }
+            if presentation == PetVoicePresentationState::Error as usize {
+                return match VOICE_ERROR_KIND.load(Ordering::Relaxed) {
+                    1 => "Cloud voice / Proxy issue",
+                    2 => "Gemini rate limit",
+                    3 => "Gemini quota exhausted",
+                    4 => "Gemini access issue",
+                    _ => "Microphone issue",
+                }
+                .to_owned();
+            }
+            return if VOICE_CAPTURE_ACTIVE.load(Ordering::Relaxed) {
+                "Stop Voice".to_owned()
+            } else {
+                "Start Voice".to_owned()
+            };
+        }
         if hwnd == SUBMENU_WINDOW.load(Ordering::Relaxed)
             && SUBMENU_MODE.load(Ordering::Relaxed) == 2
         {
@@ -2462,6 +2952,249 @@ mod windows_spike {
             };
         }
         fallback.to_owned()
+    }
+
+    unsafe fn draw_pet_voice_activity(
+        hdc: isize,
+        rect: Rect,
+        presentation_state: usize,
+        input_level: usize,
+        color: Dword,
+        dpi: u32,
+    ) -> bool {
+        let level = input_level.min(1000) as i32;
+        let live_height = 6 + (level * 14 / 1000);
+        let heights = match presentation_state {
+            x if x == PetVoicePresentationState::Starting as usize => [5, 9, 13],
+            x if x == PetVoicePresentationState::Listening as usize => [
+                (live_height / 2).max(4),
+                live_height,
+                (live_height * 2 / 3).max(4),
+            ],
+            x if x == PetVoicePresentationState::UserSpeaking as usize => [
+                live_height.max(10),
+                (live_height + 5).min(24),
+                (live_height * 3 / 4).max(8),
+            ],
+            x if x == PetVoicePresentationState::Thinking as usize => [5, 5, 5],
+            x if x == PetVoicePresentationState::CompanionSpeaking as usize => [10, 20, 15],
+            x if x == PetVoicePresentationState::BargeIn as usize => [18, 8, 18],
+            _ => return false,
+        };
+        let bar_width = logical_extent_to_physical(3, dpi).max(2);
+        let bar_gap = logical_extent_to_physical(4, dpi).max(3);
+        let center_x = (rect.left + rect.right) / 2;
+        let center_y = (rect.top + rect.bottom) / 2;
+        for (index, logical_height) in heights.iter().enumerate() {
+            let height = logical_extent_to_physical(*logical_height, dpi)
+                .min((rect.bottom - rect.top).max(1));
+            let offset = index as i32 - 1;
+            let x = center_x + offset * (bar_width + bar_gap);
+            let bar = Rect {
+                left: x - bar_width / 2,
+                top: center_y - height / 2,
+                right: x + (bar_width + 1) / 2,
+                bottom: center_y + (height + 1) / 2,
+            };
+            fill_colored_rect(hdc, &bar, color);
+        }
+        true
+    }
+
+    unsafe fn paint_pet_mini_dock(hwnd: Hwnd, hdc: isize, client: Rect) {
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let (_, submenu_color, text_color, accent_color, _) =
+            theme_palette(THEME_INDEX.load(Ordering::Relaxed));
+        let hovered = PET_DOCK_HOVER_SEGMENT.load(Ordering::Relaxed);
+        let inset = logical_extent_to_physical(6, dpi);
+        let gap = logical_extent_to_physical(3, dpi);
+        let width = (client.right - inset * 2).max(3);
+        let caption_expanded = voice_caption_should_expand();
+        let action_top = if caption_expanded {
+            logical_extent_to_physical(38, dpi)
+        } else {
+            0
+        };
+        let voice_capture_active = VOICE_CAPTURE_ACTIVE.load(Ordering::Relaxed);
+        let voice_active = voice_capture_active && VOICE_INPUT_MODE.load(Ordering::Relaxed) == 0;
+        let voice_permission_required = VOICE_PERMISSION_REQUIRED.load(Ordering::Relaxed);
+        let voice_presentation_state = VOICE_PRESENTATION_STATE.load(Ordering::Relaxed);
+        let voice_input_level = VOICE_INPUT_LEVEL.load(Ordering::Relaxed);
+        let voice_error = voice_presentation_state == PetVoicePresentationState::Error as usize;
+        let voice_no_signal =
+            voice_presentation_state == PetVoicePresentationState::NoSignal as usize;
+        let warning_color = colorref_rgb(255, 116, 135);
+
+        if caption_expanded {
+            let caption_card = Rect {
+                left: inset + gap,
+                top: inset,
+                right: client.right - inset - gap,
+                bottom: action_top.saturating_sub(logical_extent_to_physical(3, dpi)),
+            };
+            fill_colored_rect(hdc, &caption_card, colorref_rgb(16, 35, 59));
+            if let Some((caption, is_final)) = voice_caption_display_text() {
+                let caption_warning = voice_permission_required || voice_error || voice_no_signal;
+                let caption_color = if caption_warning {
+                    warning_color
+                } else if is_final {
+                    accent_color
+                } else {
+                    text_color
+                };
+                if is_final {
+                    let indicator = Rect {
+                        left: caption_card.left,
+                        top: caption_card.top,
+                        right: caption_card.left + logical_extent_to_physical(3, dpi),
+                        bottom: caption_card.bottom,
+                    };
+                    fill_colored_rect(hdc, &indicator, accent_color);
+                }
+                let point_size = (10.0 * current_text_scale()).round() as i32;
+                let font_height = -((point_size * dpi as i32 + 95) / 96);
+                let face: Vec<u16> = "Noto Sans Thai\0".encode_utf16().collect();
+                let font = CreateFontW(
+                    font_height,
+                    0,
+                    0,
+                    0,
+                    if is_final { FW_SEMIBOLD } else { FW_NORMAL },
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    DEFAULT_QUALITY,
+                    DEFAULT_PITCH | FF_DONTCARE,
+                    face.as_ptr(),
+                );
+                let previous_font = if font != 0 {
+                    SelectObject(hdc, font)
+                } else {
+                    0
+                };
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, caption_color);
+                let wide: Vec<u16> = caption.encode_utf16().collect();
+                let mut text_rect = Rect {
+                    left: caption_card.left + logical_extent_to_physical(10, dpi),
+                    top: caption_card.top,
+                    right: caption_card.right - logical_extent_to_physical(8, dpi),
+                    bottom: caption_card.bottom,
+                };
+                DrawTextW(
+                    hdc,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    &mut text_rect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+                if font != 0 {
+                    SelectObject(hdc, previous_font);
+                    DeleteObject(font);
+                }
+            }
+            let separator = Rect {
+                left: inset + logical_extent_to_physical(8, dpi),
+                top: action_top.saturating_sub(1),
+                right: client.right - inset - logical_extent_to_physical(8, dpi),
+                bottom: action_top,
+            };
+            fill_colored_rect(hdc, &separator, submenu_color);
+        }
+
+        for index in 0..3 {
+            let left = inset + width * index / 3;
+            let right = inset + width * (index + 1) / 3;
+            let card = Rect {
+                left: left + gap,
+                top: if caption_expanded {
+                    action_top + logical_extent_to_physical(3, dpi)
+                } else {
+                    inset
+                },
+                right: right - gap,
+                bottom: client.bottom - inset,
+            };
+            let under_pointer = hovered == index;
+            let selected = index == 1 && voice_active;
+            let voice_warning =
+                index == 1 && (voice_permission_required || voice_error || voice_no_signal);
+            if under_pointer || selected || voice_warning {
+                fill_colored_rect(hdc, &card, colorref_rgb(25, 46, 75));
+            }
+            if selected {
+                let indicator = Rect {
+                    left: card.left,
+                    top: (card.bottom - logical_extent_to_physical(2, dpi)).max(card.top),
+                    right: card.right,
+                    bottom: card.bottom,
+                };
+                fill_colored_rect(hdc, &indicator, accent_color);
+            }
+
+            let icon_size = logical_extent_to_physical(24, dpi)
+                .min((card.bottom - card.top - logical_extent_to_physical(8, dpi)).max(12));
+            let center_x = (card.left + card.right) / 2;
+            let center_y = (card.top + card.bottom) / 2;
+            let icon_rect = Rect {
+                left: center_x - icon_size / 2,
+                top: center_y - icon_size / 2,
+                right: center_x + icon_size / 2,
+                bottom: center_y + icon_size / 2,
+            };
+            let icon_color = if voice_warning {
+                warning_color
+            } else if selected || under_pointer {
+                accent_color
+            } else {
+                text_color
+            };
+            match index {
+                0 => {
+                    let _ = draw_lucide_svg_icon(hdc, "Chat", icon_rect, icon_color);
+                }
+                1 => {
+                    let drew_voice_activity = voice_active
+                        && draw_pet_voice_activity(
+                            hdc,
+                            icon_rect,
+                            voice_presentation_state,
+                            voice_input_level,
+                            icon_color,
+                            dpi,
+                        );
+                    if !drew_voice_activity {
+                        let _ = draw_lucide_svg_icon(hdc, "Voice", icon_rect, icon_color);
+                    }
+                }
+                _ => {
+                    let dot = logical_extent_to_physical(3, dpi).max(2);
+                    let spacing = logical_extent_to_physical(6, dpi).max(dot + 1);
+                    for offset in [-1, 0, 1] {
+                        let x = center_x + offset * spacing;
+                        let rect = Rect {
+                            left: x - dot / 2,
+                            top: center_y - dot / 2,
+                            right: x + (dot + 1) / 2,
+                            bottom: center_y + (dot + 1) / 2,
+                        };
+                        fill_colored_rect(hdc, &rect, icon_color);
+                    }
+                }
+            }
+            if index < 2 {
+                let separator = Rect {
+                    left: right - 1,
+                    top: card.top + logical_extent_to_physical(6, dpi),
+                    right,
+                    bottom: card.bottom - logical_extent_to_physical(6, dpi),
+                };
+                fill_colored_rect(hdc, &separator, submenu_color);
+            }
+        }
     }
 
     unsafe fn paint(hwnd: Hwnd) {
@@ -2510,10 +3243,13 @@ mod windows_spike {
         // magenta color-key prepaint used by shaped bubble/controller surfaces.
         // Painting magenta first can become visible for one compositor frame
         // while a hover menu is being shown, which looks like a pink flash.
-        let prepaint_is_auxiliary = hwnd == MENU_WINDOW.load(Ordering::Relaxed)
+        let prepaint_is_auxiliary = hwnd == PET_DOCK_WINDOW.load(Ordering::Relaxed)
+            || hwnd == MENU_WINDOW.load(Ordering::Relaxed)
             || hwnd == SUBMENU_WINDOW.load(Ordering::Relaxed)
             || hwnd == CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed);
-        let auxiliary_surface_color = if hwnd == MENU_WINDOW.load(Ordering::Relaxed) {
+        let auxiliary_surface_color = if hwnd == PET_DOCK_WINDOW.load(Ordering::Relaxed)
+            || hwnd == MENU_WINDOW.load(Ordering::Relaxed)
+        {
             theme_palette(THEME_INDEX.load(Ordering::Relaxed)).0
         } else {
             theme_palette(THEME_INDEX.load(Ordering::Relaxed)).1
@@ -2532,7 +3268,8 @@ mod windows_spike {
             "soft" => 6,
             _ => 4,
         };
-        let body = if hwnd == MENU_WINDOW.load(Ordering::Relaxed)
+        let body = if hwnd == PET_DOCK_WINDOW.load(Ordering::Relaxed)
+            || hwnd == MENU_WINDOW.load(Ordering::Relaxed)
             || hwnd == SUBMENU_WINDOW.load(Ordering::Relaxed)
             || hwnd == CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed)
         {
@@ -2568,7 +3305,9 @@ mod windows_spike {
                 "soft" => 0x00412616,
                 _ => 0x00301C10,
             }
-        } else if hwnd == MENU_WINDOW.load(Ordering::Relaxed) {
+        } else if hwnd == PET_DOCK_WINDOW.load(Ordering::Relaxed)
+            || hwnd == MENU_WINDOW.load(Ordering::Relaxed)
+        {
             menu_color
         } else if hwnd == SUBMENU_WINDOW.load(Ordering::Relaxed) {
             submenu_color
@@ -2578,6 +3317,11 @@ mod windows_spike {
         let body_brush = CreateSolidBrush(color);
         FillRect(hdc, &body, body_brush);
         DeleteObject(body_brush);
+        if hwnd == PET_DOCK_WINDOW.load(Ordering::Relaxed) {
+            paint_pet_mini_dock(hwnd, hdc, client);
+            EndPaint(hwnd, &paint);
+            return;
+        }
         let is_auxiliary_surface = hwnd == MENU_WINDOW.load(Ordering::Relaxed)
             || hwnd == SUBMENU_WINDOW.load(Ordering::Relaxed)
             || hwnd == CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed);
@@ -2961,10 +3705,11 @@ mod windows_spike {
                         bottom: row.bottom - hover_vertical_inset,
                     };
                     let submenu_selected = hwnd == MENU_WINDOW.load(Ordering::Relaxed)
-                        && index <= 2
+                        && hover_menu_submenu_mode(index as i32).is_some()
                         && MENU_ACTIVE.load(Ordering::Relaxed)
                         && IsWindowVisible(SUBMENU_WINDOW.load(Ordering::Relaxed)) != 0
-                        && SUBMENU_MODE.load(Ordering::Relaxed) == index as i32;
+                        && hover_menu_submenu_mode(index as i32)
+                            == Some(SUBMENU_MODE.load(Ordering::Relaxed));
                     fill_colored_rect(
                         hdc,
                         &highlight,
@@ -2989,7 +3734,7 @@ mod windows_spike {
                         right: icon_right - logical_extent_to_physical(4, dpi),
                         bottom: row.bottom - logical_extent_to_physical(6, dpi),
                     };
-                    let semantic_label = sound_row_label(hwnd, index, label);
+                    let semantic_label = runtime_row_label(hwnd, index, label);
                     let visible_label = localized_auxiliary_label(&semantic_label);
                     let icon_color = if label == &"Exit" || label == &"Close" {
                         colorref_rgb(255, 116, 135)
@@ -3024,8 +3769,8 @@ mod windows_spike {
                         &mut text_row,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                     );
-                    let has_chevron =
-                        hwnd == MENU_WINDOW.load(Ordering::Relaxed) && matches!(index, 0..=2);
+                    let has_chevron = hwnd == MENU_WINDOW.load(Ordering::Relaxed)
+                        && hover_menu_submenu_mode(index as i32).is_some();
                     if has_chevron {
                         let mut chevron_row = row;
                         chevron_row.left = client.right - logical_extent_to_physical(34, dpi);
@@ -3128,7 +3873,7 @@ mod windows_spike {
                 match SUBMENU_MODE.load(Ordering::Relaxed) {
                     1 => (44, 48, 1),
                     2 => (48, 48, 2),
-                    _ => (44, 32, 4),
+                    _ => (44, 32, auxiliary_labels(hwnd).len() as i32),
                 }
             } else if hwnd == CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed) {
                 (42, 40, 4)
@@ -3147,6 +3892,27 @@ mod windows_spike {
     unsafe fn auxiliary_row_at(hwnd: Hwnd, y: i32) -> Option<i32> {
         let (header_height, row_height, row_count) = auxiliary_layout(hwnd)?;
         popup_row_from_client_y(y, header_height, row_height, row_count)
+    }
+
+    unsafe fn pet_dock_item_at(hwnd: Hwnd, x: i32, y: i32) -> Option<i32> {
+        if hwnd != PET_DOCK_WINDOW.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut client: Rect = std::mem::zeroed();
+        if GetClientRect(hwnd, &mut client) == 0 || y < 0 || y >= client.bottom {
+            return None;
+        }
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let inset = logical_extent_to_physical(6, dpi);
+        let action_top = if voice_caption_should_expand() {
+            logical_extent_to_physical(38, dpi)
+        } else {
+            0
+        };
+        if y < action_top {
+            return None;
+        }
+        popup_segment_from_client_x(x, inset, client.right - inset, 3)
     }
 
     unsafe fn auxiliary_item_at(hwnd: Hwnd, x: i32, y: i32) -> Option<i32> {
@@ -3240,6 +4006,32 @@ mod windows_spike {
         let Some(sequence) = json_number(&payload, "sequence") else {
             return;
         };
+        let source = json_string(&payload, "source").unwrap_or_else(|| "runtime".to_owned());
+        if is_autonomous_bubble_source(&source) {
+            let (interruptions_suppressed, session_unavailable) =
+                query_notification_context().suppression();
+            if interruptions_suppressed || session_unavailable {
+                // Consume, rather than defer, an autonomous request while the
+                // OS says interruptions are unavailable. This prevents a
+                // stale offer from replaying when DND or the lock screen ends.
+                LAST_BUBBLE_SEQUENCE.store(sequence as isize, Ordering::Relaxed);
+                ShowWindow(BUBBLE_WINDOW.load(Ordering::Relaxed), SW_HIDE);
+                if let Some(until) = BUBBLE_UNTIL.get() {
+                    if let Ok(mut value) = until.lock() {
+                        *value = None;
+                    }
+                }
+                println!(
+                    "[native-spike] phase=bubble-request sequence={} visible=false suppressed=true source={}",
+                    sequence as isize, source
+                );
+                qa_native_diagnostic(&format!(
+                    "bubble_request= suppressed sequence={} source={} interruptions_suppressed={} session_unavailable={}",
+                    sequence as isize, source, interruptions_suppressed, session_unavailable
+                ));
+                return;
+            }
+        }
         if LAST_BUBBLE_SEQUENCE.load(Ordering::Relaxed) == sequence as isize {
             return;
         }
@@ -3280,6 +4072,7 @@ mod windows_spike {
         // A runtime bubble is a mutually exclusive auxiliary surface. Close
         // menu/submenu/picker first so a click or an AI response cannot leave
         // multiple panels stacked over the companion.
+        ShowWindow(PET_DOCK_WINDOW.load(Ordering::Relaxed), SW_HIDE);
         ShowWindow(MENU_WINDOW.load(Ordering::Relaxed), SW_HIDE);
         ShowWindow(SUBMENU_WINDOW.load(Ordering::Relaxed), SW_HIDE);
         ShowWindow(CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed), SW_HIDE);
@@ -3289,9 +4082,35 @@ mod windows_spike {
         ShowWindow(bubble, SW_SHOWNOACTIVATE);
         InvalidateRect(bubble, null(), 1);
         println!(
-            "[native-spike] phase=bubble-request text_received=true sequence={} visible=true",
-            sequence as isize
+            "[native-spike] phase=bubble-request text_received=true sequence={} visible=true source={}",
+            sequence as isize, source
         );
+        qa_native_diagnostic(&format!(
+            "bubble_request=visible sequence={} source={} style={}",
+            sequence as isize,
+            source,
+            bubble_style_for_diagnostic()
+        ));
+    }
+
+    fn qa_native_diagnostic(value: &str) {
+        if std::env::var_os("OCP_QA_NATIVE_DIAGNOSTIC").is_none() {
+            return;
+        }
+        let Some(path) = std::env::var_os("OCP_QA_NATIVE_DIAGNOSTIC_PATH") else {
+            return;
+        };
+        use std::io::Write;
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{value}");
+        }
+    }
+
+    fn bubble_style_for_diagnostic() -> String {
+        BUBBLE_STYLE
+            .get()
+            .and_then(|lock| lock.lock().ok().map(|value| value.clone()))
+            .unwrap_or_else(|| "Rounded".to_owned())
     }
 
     unsafe fn expire_runtime_bubble() {
@@ -3312,7 +4131,7 @@ mod windows_spike {
         }
     }
 
-    unsafe fn write_host_handoff(hwnd: Hwnd) -> Result<(), String> {
+    unsafe fn write_host_handoff(hwnd: Hwnd, movement_udp_port: Option<u16>) -> Result<(), String> {
         let Some(path) = handoff_path() else {
             return Ok(());
         };
@@ -3338,7 +4157,7 @@ mod windows_spike {
         if GetWindowRect(hwnd, &mut rect) == 0 {
             return Err("GetWindowRect failed during native host handoff".to_owned());
         }
-        let payload = format!(
+        let mut payload = format!(
             "{{\"status\":\"ready\",\"token\":\"{}\",\"hwnd\":{},\"dpi\":{},\"rect\":[{},{},{},{}]}}",
             token,
             hwnd,
@@ -3348,6 +4167,10 @@ mod windows_spike {
             rect.right,
             rect.bottom
         );
+        if let Some(port) = movement_udp_port {
+            payload.pop();
+            payload.push_str(&format!(",\"movement_udp_port\":{port}}}"));
+        }
         write_handoff_atomically(path, &payload, "native")?;
         println!("[native-spike] phase=host-handoff-ready token_present=true hwnd={hwnd:#x} physics_committed=false");
         Ok(())
@@ -3403,8 +4226,9 @@ mod windows_spike {
                 point.x, point.y
             )
         });
+        let drag_generation = NATIVE_DRAG_GENERATION.load(Ordering::Relaxed);
         let payload = format!(
-            "{{\"status\":\"{phase}\",\"token\":\"{token}\",\"sequence\":{sequence}{extra},\"physics_committed\":false}}"
+            "{{\"status\":\"{phase}\",\"token\":\"{token}\",\"sequence\":{sequence}{extra},\"drag_generation\":{drag_generation},\"physics_committed\":false}}"
         );
         let _ = write_handoff_atomically(path, &payload, "native-event");
         let _ = hwnd;
@@ -3792,6 +4616,14 @@ mod windows_spike {
     }
 
     unsafe fn poll_native_interaction(hwnd: Hwnd) {
+        // Never initiate a drag from global button state. Only recover an
+        // existing native-owned drag when Windows loses WM_LBUTTONUP (e.g.
+        // transparent HWND crossing the top monitor boundary).
+        if DRAG_ACTIVE.load(Ordering::Relaxed)
+            && GetAsyncKeyState(VK_LBUTTON) & i16::MIN == 0
+        {
+            finish_explicit_drag(hwnd, "poll-release-fallback");
+        }
         if CLICK_THROUGH.load(Ordering::Relaxed) {
             return;
         }
@@ -3802,6 +4634,7 @@ mod windows_spike {
         }
 
         let in_visual = cursor_in_visual_hitbox(hwnd, &cursor);
+        let in_dock = cursor_inside_window(PET_DOCK_WINDOW.load(Ordering::Relaxed));
         let in_menu = cursor_inside_window(MENU_WINDOW.load(Ordering::Relaxed));
         let in_submenu = cursor_inside_window(SUBMENU_WINDOW.load(Ordering::Relaxed));
 
@@ -3822,7 +4655,7 @@ mod windows_spike {
         // Explorer, so desktop icon selection and companion dragging happened
         // at the same time. WM_NCHITTEST/HTCAPTION is now the sole drag owner;
         // this poll is hover-only.
-        if in_visual || in_menu || in_submenu {
+        if in_visual || in_dock || in_menu || in_submenu {
             if let Ok(mut deadline) = HOVER_LEAVE_AT.get_or_init(|| Mutex::new(None)).lock() {
                 *deadline = None;
             }
@@ -3832,14 +4665,16 @@ mod windows_spike {
             KillTimer(hwnd, HOVER_CLOSE_TIMER);
             set_auxiliary_visibility(
                 hwnd,
-                MENU_WINDOW.load(Ordering::Relaxed),
-                "menu",
+                PET_DOCK_WINDOW.load(Ordering::Relaxed),
+                "dock",
                 true,
                 "hover-enter",
             );
-        } else if !in_menu
+        } else if !in_dock
+            && !in_menu
             && !in_submenu
-            && IsWindowVisible(MENU_WINDOW.load(Ordering::Relaxed)) != 0
+            && (IsWindowVisible(PET_DOCK_WINDOW.load(Ordering::Relaxed)) != 0
+                || IsWindowVisible(MENU_WINDOW.load(Ordering::Relaxed)) != 0)
         {
             let now = std::time::Instant::now();
             let mut close = false;
@@ -3856,6 +4691,13 @@ mod windows_spike {
                 }
             }
             if close {
+                set_auxiliary_visibility(
+                    hwnd,
+                    PET_DOCK_WINDOW.load(Ordering::Relaxed),
+                    "dock",
+                    false,
+                    "hover-grace-expired",
+                );
                 set_auxiliary_visibility(
                     hwnd,
                     MENU_WINDOW.load(Ordering::Relaxed),
@@ -3878,6 +4720,7 @@ mod windows_spike {
         if !DRAG_ACTIVE.swap(false, Ordering::Relaxed) {
             return;
         }
+        NATIVE_DRAG_GENERATION.fetch_add(1, Ordering::Relaxed);
         log_drag_event(hwnd, "drag-end");
         reset_drag_probe_throttle();
         ReleaseCapture();
@@ -3890,14 +4733,16 @@ mod windows_spike {
             return;
         }
         KillTimer(owner, HOVER_CLOSE_TIMER);
+        ShowWindow(PET_DOCK_WINDOW.load(Ordering::Relaxed), SW_HIDE);
         ShowWindow(MENU_WINDOW.load(Ordering::Relaxed), SW_HIDE);
         ShowWindow(SUBMENU_WINDOW.load(Ordering::Relaxed), SW_HIDE);
         sync_input_proxy_visibility();
         MENU_ACTIVE.store(false, Ordering::Relaxed);
+        PET_MINI_HOVER_ACTIVE.store(false, Ordering::Relaxed);
         // Always notify Runtime even if the native mock window was already
         // hidden; the two presentation surfaces must not drift out of sync.
         write_native_event(owner, "hover-leave", None);
-        println!("[native-spike] phase=hover-lifecycle kind=menu visible=false source=drag-begin owner_unchanged=true");
+        println!("[native-spike] phase=hover-lifecycle kind=dock visible=false source=drag-begin owner_unchanged=true");
     }
 
     unsafe fn apply_runtime_move_request(hwnd: Hwnd) {
@@ -3907,13 +4752,17 @@ mod windows_spike {
         let Ok(payload) = fs::read_to_string(path) else {
             return;
         };
+        apply_runtime_move_payload(hwnd, &payload);
+    }
+
+    unsafe fn apply_runtime_move_payload(hwnd: Hwnd, payload: &str) -> bool {
         let is_move_request = payload.contains("\"status\":\"move-request\"");
         let is_restore_request = payload.contains("\"status\":\"restore-request\"");
         if (!is_move_request && !is_restore_request) || !payload.contains("\"token\":\"") {
-            return;
+            return false;
         }
         let Ok(expected_token) = std::env::var("OCP_NATIVE_HOST_TOKEN") else {
-            return;
+            return false;
         };
         let token_marker = "\"token\":\"";
         let Some(token) = payload
@@ -3921,13 +4770,13 @@ mod windows_spike {
             .nth(1)
             .and_then(|value| value.split('\"').next())
         else {
-            return;
+            return false;
         };
         if token != expected_token {
-            return;
+            return false;
         }
         let Some(sequence) = json_number(&payload, "sequence") else {
-            return;
+            return false;
         };
         // Visibility is authoritative across both native IPC channels. Chat can
         // become active while physics is still emitting walk/climb moves; apply
@@ -3937,18 +4786,29 @@ mod windows_spike {
         if is_move_request {
             apply_runtime_visibility_generation(hwnd, &payload);
         }
-        if LAST_MOVE_SEQUENCE.load(Ordering::Relaxed) == sequence as isize {
-            return;
+        let move_epoch = json_number(&payload, "move_epoch").unwrap_or(1.0);
+        let last_epoch = LAST_MOVE_EPOCH.load(Ordering::Relaxed);
+        let last_sequence = if is_restore_request {
+            LAST_RESTORE_SEQUENCE.load(Ordering::Relaxed)
+        } else {
+            LAST_MOVE_SEQUENCE.load(Ordering::Relaxed)
+        };
+        if is_restore_request {
+            if !accept_newer_sequence(sequence, last_sequence) {
+                return true;
+            }
+        } else if !accept_canonical_move(move_epoch, sequence, last_epoch, last_sequence) {
+            return true;
         }
         let Some(feet_x) = json_number(&payload, "desktop_feet_x")
             .or_else(|| json_array_number(&payload, "desktop_feet", 0))
         else {
-            return;
+            return false;
         };
         let Some(feet_y) = json_number(&payload, "desktop_feet_y")
             .or_else(|| json_array_number(&payload, "desktop_feet", 1))
         else {
-            return;
+            return false;
         };
         let monitors = enumerate_monitors();
         let monitor = monitor_for_logical_point(
@@ -3958,12 +4818,15 @@ mod windows_spike {
             },
             &monitors,
         );
-        let Some(_monitor) = monitor else { return };
+        let Some(_monitor) = monitor else { return false };
         let contact = DesktopLogicalPoint {
             x: feet_x,
             y: feet_y,
         };
-        let anchor = presentation_anchor();
+        // Apply the authored pose anchor atomically with the matching canonical
+        // feet. The legacy 50ms UI anchor channel must never move the HWND
+        // independently of the physics-move sequence.
+        let anchor = canonical_move_anchor(&payload).unwrap_or_else(presentation_anchor);
         let attachment_state = json_string(&payload, "attachment_state").unwrap_or_default();
         let movement_state = json_string(&payload, "movement_state").unwrap_or_default();
         let surface_kind = json_string(&payload, "surface_kind").unwrap_or_default();
@@ -3975,7 +4838,7 @@ mod windows_spike {
                 || (visibility_generation == previous_generation
                     && !RUNTIME_VISIBILITY_DESIRED.load(Ordering::Relaxed))
             {
-                return;
+                return true; // Superseded by newer visibility authority.
             }
             if visibility_generation > previous_generation {
                 LAST_VISIBILITY_GENERATION.store(visibility_generation, Ordering::Relaxed);
@@ -3987,6 +4850,7 @@ mod windows_spike {
             ShowWindow(hwnd, SW_HIDE);
             ShowWindow(RENDER_WINDOW.load(Ordering::Relaxed), SW_HIDE);
             ShowWindow(BUBBLE_WINDOW.load(Ordering::Relaxed), SW_HIDE);
+            ShowWindow(PET_DOCK_WINDOW.load(Ordering::Relaxed), SW_HIDE);
             ShowWindow(MENU_WINDOW.load(Ordering::Relaxed), SW_HIDE);
             ShowWindow(SUBMENU_WINDOW.load(Ordering::Relaxed), SW_HIDE);
             ShowWindow(CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed), SW_HIDE);
@@ -4002,7 +4866,7 @@ mod windows_spike {
             &monitors,
         );
         let Some(mut placement) = placement else {
-            return;
+            return false;
         };
         if should_align_grounded_to_work_area(&attachment_state, &movement_state, &surface_kind) {
             let monitor = placement.monitor_id as Hmonitor;
@@ -4025,9 +4889,10 @@ mod windows_spike {
                 );
             }
         }
-        LAST_MOVE_SEQUENCE.store(sequence as isize, Ordering::Relaxed);
+        let previous_anchor_x = PRESENTATION_ANCHOR_X.swap((anchor.0 as f32).to_bits(), Ordering::Relaxed);
+        let previous_anchor_y = PRESENTATION_ANCHOR_Y.swap((anchor.1 as f32).to_bits(), Ordering::Relaxed);
         CANONICAL_APPLYING.store(true, Ordering::Relaxed);
-        SetWindowPos(
+        let positioned = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
             placement.bounds.left,
@@ -4037,6 +4902,18 @@ mod windows_spike {
             SWP_NOACTIVATE,
         );
         CANONICAL_APPLYING.store(false, Ordering::Relaxed);
+        if positioned == 0 {
+            PRESENTATION_ANCHOR_X.store(previous_anchor_x, Ordering::Relaxed);
+            PRESENTATION_ANCHOR_Y.store(previous_anchor_y, Ordering::Relaxed);
+            return false;
+        }
+        // Commit canonical placement only after Win32 accepted the move.
+        if is_restore_request {
+            LAST_RESTORE_SEQUENCE.store(sequence as isize, Ordering::Relaxed);
+        } else {
+            LAST_MOVE_EPOCH.store(move_epoch as isize, Ordering::Relaxed);
+            LAST_MOVE_SEQUENCE.store(sequence as isize, Ordering::Relaxed);
+        }
         let initial_canonical_reveal =
             !is_restore_request && INITIAL_CANONICAL_REVEAL_PENDING.swap(false, Ordering::Relaxed);
         if is_restore_request || initial_canonical_reveal {
@@ -4061,19 +4938,24 @@ mod windows_spike {
         } else {
             reposition_auxiliary_windows(hwnd);
         }
-        println!(
-            "[native-spike] phase=runtime-move sequence={} desktop_feet=({:.2},{:.2}) monitor={} movement={} attachment={} surface={} floor_aligned={} extent_policy=monitor-dpi physical_size=({},{}) physics_authority=runtime",
-            sequence,
-            feet_x,
-            feet_y,
-            placement.monitor_id,
-            movement_state,
-            attachment_state,
-            surface_kind,
-            should_align_grounded_to_work_area(&attachment_state, &movement_state, &surface_kind),
-            placement.bounds.width,
-            placement.bounds.height,
-        );
+        // A 60 Hz character must not print/flush a line for every native
+        // SetWindowPos. Opt in only for a correlated physical QA trace.
+        static MOVE_TRACE: OnceLock<bool> = OnceLock::new();
+        let trace = *MOVE_TRACE
+            .get_or_init(|| std::env::var("OCP_QA_NATIVE_MOVE_TRACE").ok().as_deref() == Some("1"));
+        if trace || is_restore_request || initial_canonical_reveal {
+            println!(
+                "[native-spike] phase=runtime-move sequence={} kind={} desktop_feet=({:.2},{:.2}) anchor=({:.3},{:.3}) native_rect=({},{},{},{}) monitor={} movement={} attachment={} surface={} floor_aligned={} physics_authority=runtime",
+                sequence,
+                json_string(&payload, "update_kind").unwrap_or_default(),
+                feet_x, feet_y, anchor.0, anchor.1,
+                placement.bounds.left, placement.bounds.top,
+                placement.bounds.width, placement.bounds.height,
+                placement.monitor_id, movement_state, attachment_state, surface_kind,
+                should_align_grounded_to_work_area(&attachment_state, &movement_state, &surface_kind),
+            );
+        }
+        true
     }
 
     fn json_number(payload: &str, key: &str) -> Option<f64> {
@@ -4094,6 +4976,83 @@ mod windows_spike {
         }
     }
 
+    fn accept_newer_sequence(sequence: f64, last: isize) -> bool {
+        sequence.is_finite()
+            && sequence >= 0.0
+            && sequence.fract() == 0.0
+            && sequence < 9_007_199_254_740_992.0
+            && (sequence as isize) > last
+    }
+
+    fn accept_canonical_move(
+        epoch: f64,
+        sequence: f64,
+        last_epoch: isize,
+        last_sequence: isize,
+    ) -> bool {
+        epoch.is_finite()
+            && epoch >= 1.0
+            && epoch.fract() == 0.0
+            && epoch < 9_007_199_254_740_992.0
+            && (epoch as isize) >= last_epoch
+            && accept_newer_sequence(
+                sequence,
+                if (epoch as isize) > last_epoch {
+                    -1
+                } else {
+                    last_sequence
+                },
+            )
+    }
+
+    fn canonical_move_anchor(payload: &str) -> Option<(f64, f64)> {
+        let x = json_array_number(payload, "normalized_anchor", 0)?;
+        let y = json_array_number(payload, "normalized_anchor", 1)?;
+        if x.is_finite() && y.is_finite() && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+            Some((x, y))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    mod movement_authority_tests {
+        use super::{accept_canonical_move, accept_newer_sequence, canonical_move_anchor};
+        #[test]
+        fn older_moves_are_rejected_and_restore_has_independent_sequence() {
+            assert!(accept_newer_sequence(1.0, -1));
+            assert!(accept_newer_sequence(42.0, 41));
+            assert!(!accept_newer_sequence(41.0, 42));
+            assert!(!accept_newer_sequence(42.0, 42));
+            assert!(!accept_newer_sequence(f64::NAN, 42));
+            assert!(!accept_newer_sequence(-1.0, 42));
+            assert!(!accept_newer_sequence(42.5, 42));
+            // A restore wall-clock sequence of 140_000 must not starve the
+            // next physics sequence 43. The two atomics are independent.
+            assert!(accept_newer_sequence(140_000.0, -1));
+            assert!(accept_newer_sequence(43.0, 42));
+            assert!(accept_canonical_move(2.0, 1.0, 1, 140_000));
+            assert!(!accept_canonical_move(1.0, 140_001.0, 2, 1));
+            assert!(!accept_canonical_move(2.0, 1.0, 2, 1));
+            assert!(accept_canonical_move(2.0, 2.0, 2, 1));
+        }
+        #[test]
+        fn native_contact_anchor_is_read_from_the_move_not_ui_replay() {
+            let move_payload = r#"{"status":"move-request","sequence":101,
+                "desktop_feet":[128.0,752.0],"normalized_anchor":[0.5,0.26]}"#;
+            assert_eq!(canonical_move_anchor(move_payload), Some((0.5, 0.26)));
+            assert_eq!(
+                canonical_move_anchor(r#"{"normalized_anchor":[1.1,0.2]}"#),
+                None
+            );
+            assert_eq!(
+                canonical_move_anchor(r#"{"normalized_anchor":[0.5]}"#),
+                None
+            );
+            assert_eq!(canonical_move_anchor("{}"), None);
+        }
+    }
+
     fn presentation_anchor() -> (f64, f64) {
         (
             f64::from(f32::from_bits(
@@ -4106,6 +5065,12 @@ mod windows_spike {
     }
 
     unsafe fn apply_presentation_anchor(hwnd: Hwnd, anchor: (f64, f64)) {
+        // In an attached Runtime the movement channel is the sole authority
+        // for changing the anchor and position together. UI geometry replay
+        // can adjust hitbox/scale but cannot shift a moving companion HWND.
+        if LAST_MOVE_SEQUENCE.load(Ordering::Relaxed) >= 0 {
+            return;
+        }
         let next = (anchor.0.clamp(0.0, 1.0), anchor.1.clamp(0.0, 1.0));
         let previous = presentation_anchor();
         if (next.0 - previous.0).abs() < 0.0001 && (next.1 - previous.1).abs() < 0.0001 {
@@ -4170,6 +5135,18 @@ mod windows_spike {
                 ShowWindow(render, SW_HIDE);
             }
             ShowWindow(BUBBLE_WINDOW.load(Ordering::Relaxed), SW_HIDE);
+            // Visibility suppression ends the current hover session. Directly
+            // hiding the dock bypasses its hover-leave event and can leave the
+            // Runtime waiting forever before scheduling another patrol.
+            KillTimer(hwnd, HOVER_CLOSE_TIMER);
+            MENU_ACTIVE.store(false, Ordering::Relaxed);
+            set_auxiliary_visibility(
+                hwnd,
+                PET_DOCK_WINDOW.load(Ordering::Relaxed),
+                "dock",
+                false,
+                "runtime-visibility",
+            );
             ShowWindow(MENU_WINDOW.load(Ordering::Relaxed), SW_HIDE);
             ShowWindow(SUBMENU_WINDOW.load(Ordering::Relaxed), SW_HIDE);
             ShowWindow(CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed), SW_HIDE);
@@ -4182,6 +5159,70 @@ mod windows_spike {
         true
     }
 
+    // The Runtime publishes a latest-by-status UI snapshot atomically. Read the
+    // file once per 50ms poll; then dispatch each state through the existing
+    // token, visibility-generation and per-status sequence protections.
+    // Legacy single-object payloads remain supported for older Runtime builds.
+    fn auxiliary_payloads(payload: &str) -> Vec<String> {
+        let Ok(document) = serde_json::from_str::<serde_json::Value>(payload) else {
+            return Vec::new();
+        };
+        if let Some(commands) = document.get("commands").and_then(|value| value.as_array()) {
+            return commands
+                .iter()
+                .take(16)
+                .filter(|command| command.is_object())
+                .map(ToString::to_string)
+                .collect();
+        }
+        if document.is_object() {
+            return vec![payload.to_owned()];
+        }
+        Vec::new()
+    }
+
+    #[cfg(test)]
+    mod auxiliary_snapshot_tests {
+        use super::{auxiliary_payloads, json_string};
+
+        #[test]
+        fn hover_geometry_and_voice_are_independently_replayed() {
+            let snapshot = r#"{"version":2,"commands":[{"status":"presentation-geometry-state","token":"qa","sequence":42,"scale":1.0},{"status":"voice-state","token":"qa","sequence":43,"capture_active":false}]}"#;
+            let commands = auxiliary_payloads(snapshot);
+            assert_eq!(commands.len(), 2);
+            assert_eq!(
+                json_string(&commands[0], "status").as_deref(),
+                Some("presentation-geometry-state")
+            );
+            assert_eq!(
+                json_string(&commands[1], "status").as_deref(),
+                Some("voice-state")
+            );
+            assert!(commands
+                .iter()
+                .all(|command| json_string(command, "token").as_deref() == Some("qa")));
+        }
+
+        #[test]
+        fn legacy_single_ui_command_remains_supported() {
+            let commands =
+                auxiliary_payloads(r#"{"status":"theme-request","token":"qa","sequence":1}"#);
+            assert_eq!(commands.len(), 1);
+            assert_eq!(
+                json_string(&commands[0], "status").as_deref(),
+                Some("theme-request")
+            );
+            assert!(auxiliary_payloads("not-json").is_empty());
+            assert!(auxiliary_payloads(r#"{"commands":"invalid"}"#).len() == 1);
+        }
+
+        #[test]
+        fn ui_snapshot_limits_untrusted_command_count() {
+            let snapshot = serde_json::json!({"commands": vec![serde_json::json!({"status":"voice-state"}); 20]});
+            assert_eq!(auxiliary_payloads(&snapshot.to_string()).len(), 16);
+        }
+    }
+
     unsafe fn apply_runtime_auxiliary_request(hwnd: Hwnd) {
         let Some(path) = handoff_ui_command_path().or_else(handoff_command_path) else {
             return;
@@ -4189,6 +5230,32 @@ mod windows_spike {
         let Ok(payload) = fs::read_to_string(path) else {
             return;
         };
+        if payload.len() > 65536 {
+            return;
+        }
+        // Do not parse/re-serialize an unchanged snapshot on every 50ms poll.
+        static LAST_UI_PAYLOAD: OnceLock<Mutex<String>> = OnceLock::new();
+        let Ok(mut previous) = LAST_UI_PAYLOAD
+            .get_or_init(|| Mutex::new(String::new()))
+            .lock()
+        else {
+            return;
+        };
+        if *previous == payload {
+            return;
+        }
+        let commands = auxiliary_payloads(&payload);
+        if commands.is_empty() {
+            return;
+        }
+        *previous = payload;
+        drop(previous);
+        for command in commands {
+            apply_runtime_auxiliary_payload(hwnd, &command);
+        }
+    }
+
+    unsafe fn apply_runtime_auxiliary_payload(hwnd: Hwnd, payload: &str) {
         let Ok(expected_token) = std::env::var("OCP_NATIVE_HOST_TOKEN") else {
             return;
         };
@@ -4302,6 +5369,7 @@ mod windows_spike {
             // Drawing, hover hit-testing and click routing now share the same
             // scaled row metrics, and the native popup bounds must match them.
             reposition_auxiliary_windows(hwnd);
+            InvalidateRect(PET_DOCK_WINDOW.load(Ordering::Relaxed), null(), 1);
             InvalidateRect(MENU_WINDOW.load(Ordering::Relaxed), null(), 1);
             InvalidateRect(SUBMENU_WINDOW.load(Ordering::Relaxed), null(), 1);
             InvalidateRect(CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed), null(), 1);
@@ -4332,6 +5400,94 @@ mod windows_spike {
             InvalidateRect(SUBMENU_WINDOW.load(Ordering::Relaxed), null(), 1);
             println!(
                 "[native-spike] phase=sound-state master_muted={master_muted} sfx_enabled={sfx_enabled} source=runtime"
+            );
+        } else if status == "voice-state" {
+            if LAST_VOICE_STATE_SEQUENCE.load(Ordering::Relaxed) == sequence as isize {
+                return;
+            }
+            let was_caption_expanded = voice_caption_should_expand();
+            let Some(capture_active) = json_bool(&payload, "capture_active") else {
+                return;
+            };
+            LAST_VOICE_STATE_SEQUENCE.store(sequence as isize, Ordering::Relaxed);
+            VOICE_CAPTURE_ACTIVE.store(capture_active, Ordering::Relaxed);
+            let input_mode =
+                json_string(&payload, "input_mode").unwrap_or_else(|| "voice".to_owned());
+            VOICE_INPUT_MODE.store(
+                if input_mode == "dictation" { 1 } else { 0 },
+                Ordering::Relaxed,
+            );
+            let state = json_string(&payload, "state").unwrap_or_else(|| {
+                if capture_active {
+                    "listening".to_owned()
+                } else {
+                    "off".to_owned()
+                }
+            });
+            VOICE_PERMISSION_REQUIRED.store(state == "permission-required", Ordering::Relaxed);
+            let reason = json_string(&payload, "reason").unwrap_or_default();
+            VOICE_ERROR_KIND.store(voice_error_kind(&state, &reason), Ordering::Relaxed);
+            let presentation_state =
+                json_string(&payload, "presentation_state").unwrap_or_else(|| state.clone());
+            VOICE_PRESENTATION_STATE.store(
+                pet_voice_presentation_state(&presentation_state, capture_active) as usize,
+                Ordering::Relaxed,
+            );
+            let input_peak = json_number(&payload, "input_peak").unwrap_or(0.0);
+            VOICE_INPUT_LEVEL.store(pet_voice_meter_level(input_peak), Ordering::Relaxed);
+            let transcript = json_string(&payload, "transcript").unwrap_or_default();
+            let transcript_final = json_bool(&payload, "transcript_final").unwrap_or(false);
+            let transcript_sequence = json_number(&payload, "transcript_sequence")
+                .map(|value| value.round() as isize)
+                .unwrap_or(-1);
+            let new_transcript_event = transcript_sequence >= 0
+                && LAST_VOICE_TRANSCRIPT_SEQUENCE.swap(transcript_sequence, Ordering::Relaxed)
+                    != transcript_sequence;
+            if let Ok(mut stored) = VOICE_TRANSCRIPT_TEXT
+                .get_or_init(|| Mutex::new(String::new()))
+                .lock()
+            {
+                *stored = transcript.clone();
+            }
+            VOICE_TRANSCRIPT_FINAL.store(transcript_final, Ordering::Relaxed);
+            if transcript_final && !transcript.trim().is_empty() && new_transcript_event {
+                if let Ok(mut until) = VOICE_TRANSCRIPT_UNTIL
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                {
+                    *until =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(1800));
+                }
+                let owner = MAIN_WINDOW.load(Ordering::Relaxed);
+                if owner != 0 {
+                    SetTimer(owner, VOICE_CAPTION_TIMER, 100, 0);
+                }
+            } else if !transcript_final {
+                if let Ok(mut until) = VOICE_TRANSCRIPT_UNTIL
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                {
+                    *until = None;
+                }
+                let owner = MAIN_WINDOW.load(Ordering::Relaxed);
+                if owner != 0 {
+                    KillTimer(owner, VOICE_CAPTION_TIMER);
+                }
+            }
+            let caption_expanded = voice_caption_should_expand();
+            if was_caption_expanded != caption_expanded {
+                let owner = MAIN_WINDOW.load(Ordering::Relaxed);
+                if owner != 0 {
+                    reposition_auxiliary_windows(owner);
+                }
+            }
+            InvalidateRect(PET_DOCK_WINDOW.load(Ordering::Relaxed), null(), 1);
+            InvalidateRect(MENU_WINDOW.load(Ordering::Relaxed), null(), 1);
+            println!(
+                "[native-spike] phase=voice-state capture_active={capture_active} input_mode={input_mode} state={state} presentation={presentation_state} input_peak={input_peak:.6} meter={} transcript_chars={} transcript_final={} source=runtime",
+                VOICE_INPUT_LEVEL.load(Ordering::Relaxed),
+                transcript.chars().count(),
+                transcript_final
             );
         } else if status == "presentation-geometry-state" {
             if LAST_PRESENTATION_SCALE_SEQUENCE.load(Ordering::Relaxed) == sequence as isize {
@@ -4531,14 +5687,11 @@ mod windows_spike {
         if hwnd == 0 || width <= 0 || height <= 0 {
             return;
         }
-        let radius = if style.eq_ignore_ascii_case("compact") {
-            10
-        } else if style.eq_ignore_ascii_case("soft") {
-            30
-        } else {
-            22
-        };
-        let region = CreateRoundRectRgn(0, 0, width, height, radius, radius);
+        let ellipse = logical_extent_to_physical(
+            bubble_corner_ellipse_logical(style),
+            GetDpiForWindow(hwnd).max(96),
+        );
+        let region = CreateRoundRectRgn(0, 0, width, height, ellipse, ellipse);
         if region != 0 {
             SetWindowRgn(hwnd, region, 1);
         }
@@ -4596,22 +5749,17 @@ mod windows_spike {
             .get()
             .and_then(|lock| lock.lock().ok().map(|value| value.clone()))
             .unwrap_or_else(|| String::from("Rounded"));
-        let bubble_width_factor = if bubble_style.eq_ignore_ascii_case("compact") {
-            0.62
-        } else if bubble_style.eq_ignore_ascii_case("soft") {
-            0.78
-        } else {
-            0.72
-        };
-        let base_bubble_height = if bubble_style.eq_ignore_ascii_case("compact") {
-            dpi_scaled(owner, 64)
-        } else if bubble_style.eq_ignore_ascii_case("soft") {
-            dpi_scaled(owner, 92)
-        } else {
-            dpi_scaled(owner, 80)
-        };
-        let bubble_height = ((base_bubble_height as f64) * current_text_scale()).round() as i32;
-        let bubble_width = (owner_bounds.width as f32 * bubble_width_factor).round() as i32;
+        let bubble_text = BUBBLE_TEXT
+            .get()
+            .and_then(|lock| lock.lock().ok().map(|value| value.clone()))
+            .unwrap_or_default();
+        let (bubble_logical_width, bubble_logical_height) =
+            bubble_surface_size_logical(&bubble_text, &bubble_style);
+        let bubble_width = ((dpi_scaled(owner, bubble_logical_width) as f64) * current_text_scale())
+            .round() as i32;
+        let bubble_height = ((dpi_scaled(owner, bubble_logical_height) as f64)
+            * current_text_scale())
+        .round() as i32;
         // Place UI next to the declared visual hitbox instead of the full
         // transparent render client. This keeps the pointer travel distance
         // short for characters with large transparent frame padding.
@@ -4633,6 +5781,45 @@ mod windows_spike {
                 SWP_NOACTIVATE,
             );
         }
+        let caption_expanded = voice_caption_should_expand();
+        let dock_logical_width = if caption_expanded { 320 } else { 204 };
+        let dock_logical_height = if caption_expanded { 92 } else { 54 };
+        let dock_width =
+            ((dpi_scaled(owner, dock_logical_width) as f64) * current_text_scale()).round() as i32;
+        let dock_height =
+            ((dpi_scaled(owner, dock_logical_height) as f64) * current_text_scale()).round() as i32;
+        let dock_size = if caption_expanded {
+            (
+                dock_width.clamp(dpi_scaled(owner, 280), dpi_scaled(owner, 380)),
+                dock_height.clamp(dpi_scaled(owner, 84), dpi_scaled(owner, 116)),
+            )
+        } else {
+            (
+                dock_width.clamp(dpi_scaled(owner, 180), dpi_scaled(owner, 280)),
+                dock_height.clamp(dpi_scaled(owner, 48), dpi_scaled(owner, 76)),
+            )
+        };
+        let dock_result =
+            place_drag_safe_auxiliary_menu(drag_safe_bounds, dock_size, dock_size, work, gap);
+        PET_DOCK_DRAG_SAFE.store(dock_result.is_some(), Ordering::Relaxed);
+        let dock = PET_DOCK_WINDOW.load(Ordering::Relaxed);
+        if dock != 0 {
+            if let Some(result) = dock_result {
+                SetWindowPos(
+                    dock,
+                    HWND_TOPMOST,
+                    result.bounds.left,
+                    result.bounds.top,
+                    result.bounds.width,
+                    result.bounds.height,
+                    SWP_NOACTIVATE,
+                );
+                apply_rounded_region(dock, result.bounds.width, result.bounds.height);
+            } else {
+                ShowWindow(dock, SW_HIDE);
+            }
+        }
+
         let normal_menu_size = (
             menu_width.clamp(dpi_scaled(owner, 220), dpi_scaled(owner, 340)),
             menu_height,
@@ -4751,7 +5938,7 @@ mod windows_spike {
             } else if is_sound_submenu {
                 48 + 48 * 2
             } else {
-                44 + 32 * 4
+                44 + 32 * auxiliary_labels(submenu).len() as i32
             };
             let submenu_height = ((dpi_scaled(owner, submenu_logical_height) as f64)
                 * current_text_scale())
@@ -4764,10 +5951,10 @@ mod windows_spike {
                 // hiding. Keeping one placement model also avoids surprising
                 // movement when the pointer crosses between menu rows.
                 let row_index = match submenu_mode {
-                    0 => 0, // Actions
-                    1 => 1, // Size
-                    2 => 2, // Sound
-                    _ => 0,
+                    0 => 1, // Actions follows Accept suggestion
+                    1 => 2, // Size
+                    2 => 3, // Sound
+                    _ => 1,
                 };
                 let anchor = auxiliary_layout(menu)
                     .and_then(|(header_height, row_height, _)| {
@@ -4861,7 +6048,8 @@ mod windows_spike {
             hide_auxiliary_window(window);
         } else {
             reposition_auxiliary_windows(owner);
-            if (kind == "menu" && !MENU_DRAG_SAFE.load(Ordering::Relaxed))
+            if (kind == "dock" && !PET_DOCK_DRAG_SAFE.load(Ordering::Relaxed))
+                || (kind == "menu" && !MENU_DRAG_SAFE.load(Ordering::Relaxed))
                 || (kind == "submenu" && !SUBMENU_DRAG_SAFE.load(Ordering::Relaxed))
             {
                 println!(
@@ -4922,12 +6110,19 @@ mod windows_spike {
         visible: bool,
         source: &str,
     ) {
-        if window == 0 || (IsWindowVisible(window) != 0) == visible {
+        if window == 0 {
+            return;
+        }
+        if (IsWindowVisible(window) != 0) == visible {
+            if kind == "dock" && !visible && PET_MINI_HOVER_ACTIVE.swap(false, Ordering::Relaxed) {
+                write_native_event(owner, "hover-leave", None);
+            }
             return;
         }
         if visible {
             reposition_auxiliary_windows(owner);
-            if (kind == "menu" && !MENU_DRAG_SAFE.load(Ordering::Relaxed))
+            if (kind == "dock" && !PET_DOCK_DRAG_SAFE.load(Ordering::Relaxed))
+                || (kind == "menu" && !MENU_DRAG_SAFE.load(Ordering::Relaxed))
                 || (kind == "submenu" && !SUBMENU_DRAG_SAFE.load(Ordering::Relaxed))
             {
                 println!(
@@ -4947,16 +6142,14 @@ mod windows_spike {
         // explicitly restoring interactive popups above it in the z-order.
         sync_input_proxy_visibility();
         println!("[native-spike] phase=hover-lifecycle kind={kind} visible={visible} source={source} owner_unchanged=true");
-        if kind == "menu" {
-            write_native_event(
-                owner,
-                if visible {
-                    "hover-enter"
-                } else {
-                    "hover-leave"
-                },
-                None,
-            );
+        if kind == "dock" {
+            if visible {
+                if !PET_MINI_HOVER_ACTIVE.swap(true, Ordering::Relaxed) {
+                    write_native_event(owner, "hover-enter", None);
+                }
+            } else if PET_MINI_HOVER_ACTIVE.swap(false, Ordering::Relaxed) {
+                write_native_event(owner, "hover-leave", None);
+            }
         }
     }
 
@@ -5002,6 +6195,14 @@ mod windows_spike {
     }
 
     unsafe fn update_hover_item(hwnd: Hwnd, x: i32, y: i32) {
+        if hwnd == PET_DOCK_WINDOW.load(Ordering::Relaxed) {
+            let next = pet_dock_item_at(hwnd, x, y).unwrap_or(-1);
+            let previous = PET_DOCK_HOVER_SEGMENT.swap(next, Ordering::Relaxed);
+            if previous != next {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            return;
+        }
         let slot = if hwnd == MENU_WINDOW.load(Ordering::Relaxed) {
             &MENU_HOVER_ROW
         } else if hwnd == SUBMENU_WINDOW.load(Ordering::Relaxed) {
@@ -5036,6 +6237,7 @@ mod windows_spike {
             // alpha input proxy instead of hiding the proxy while menus are open.
             for surface in [
                 BUBBLE_WINDOW.load(Ordering::Relaxed),
+                PET_DOCK_WINDOW.load(Ordering::Relaxed),
                 MENU_WINDOW.load(Ordering::Relaxed),
                 SUBMENU_WINDOW.load(Ordering::Relaxed),
                 CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed),
@@ -5145,6 +6347,7 @@ mod windows_spike {
             || target == companion
             || target == RENDER_WINDOW.load(Ordering::Relaxed)
             || target == BUBBLE_WINDOW.load(Ordering::Relaxed)
+            || target == PET_DOCK_WINDOW.load(Ordering::Relaxed)
             || target == MENU_WINDOW.load(Ordering::Relaxed)
         {
             return;
@@ -5247,8 +6450,43 @@ mod windows_spike {
             // hover menus and drag capture entirely.
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
+        let use_udp_motion = std::env::var("OCP_MOVEMENT_TRANSPORT").ok().as_deref() == Some("udp")
+            || std::env::var("OCP_QA_MOVEMENT_UDP").ok().as_deref() == Some("1");
+        let udp_motion_socket = if use_udp_motion {
+            let port: u16 = std::env::var("OCP_NATIVE_MOVE_UDP_PORT")
+                .map_err(|_| "Movement UDP enabled without OCP_NATIVE_MOVE_UDP_PORT".to_owned())?
+                .parse()
+                .map_err(|_| "Invalid movement UDP port".to_owned())?;
+            let allocate = port == 0
+                && handoff_mode
+                && std::env::var("OCP_NATIVE_PRODUCTION_ENABLED").ok().as_deref() == Some("1")
+                && std::env::var("OCP_MOVEMENT_TRANSPORT").ok().as_deref() == Some("udp")
+                && std::env::var("OCP_QA_MOVEMENT_UDP").ok().as_deref() == Some("0")
+                && std::env::var("OCP_SOURCE_QA_HARNESS").ok().as_deref() != Some("1");
+            let socket = if allocate {
+                move_udp::bind_allocated_loopback_port()?
+            } else {
+                move_udp::bind_loopback_port(port)?
+            };
+            let bound_port = socket.local_addr().map_err(|err| err.to_string())?.port();
+            println!("[native-spike] movement UDP bound loopback port={bound_port}; critical-move-file=retained");
+            Some(socket)
+        } else {
+            None
+        };
+        let udp_token = if use_udp_motion {
+            std::env::var("OCP_NATIVE_HOST_TOKEN")
+                .map_err(|_| "Movement UDP enabled without native token".to_owned())?
+        } else {
+            String::new()
+        };
+        let movement_udp_port = udp_motion_socket
+            .as_ref()
+            .map(|socket| socket.local_addr().map(|addr| addr.port()))
+            .transpose()
+            .map_err(|err| err.to_string())?;
         if handoff_mode {
-            write_host_handoff(hwnd)?;
+            write_host_handoff(hwnd, movement_udp_port)?;
         }
         RegisterHotKey(hwnd, HOTKEY_CLICK_THROUGH, MOD_CONTROL | MOD_ALT, VK_C);
         RegisterHotKey(hwnd, HOTKEY_QUIT, MOD_CONTROL | MOD_ALT, VK_Q);
@@ -5280,6 +6518,20 @@ mod windows_spike {
             0,
             1,
             1,
+            hwnd,
+            0,
+            instance,
+            null(),
+        );
+        let pet_dock = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            CLASS_NAME.as_ptr(),
+            TITLE.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            196,
+            56,
             hwnd,
             0,
             instance,
@@ -5327,12 +6579,19 @@ mod windows_spike {
             instance,
             null(),
         );
-        if input == 0 || bubble == 0 || menu == 0 || submenu == 0 || character_picker == 0 {
+        if input == 0
+            || bubble == 0
+            || pet_dock == 0
+            || menu == 0
+            || submenu == 0
+            || character_picker == 0
+        {
             DestroyWindow(hwnd);
             return Err("Create auxiliary window failed".to_owned());
         }
         INPUT_WINDOW.store(input, Ordering::Relaxed);
         BUBBLE_WINDOW.store(bubble, Ordering::Relaxed);
+        PET_DOCK_WINDOW.store(pet_dock, Ordering::Relaxed);
         MENU_WINDOW.store(menu, Ordering::Relaxed);
         SUBMENU_WINDOW.store(submenu, Ordering::Relaxed);
         CHARACTER_PICKER_WINDOW.store(character_picker, Ordering::Relaxed);
@@ -5380,6 +6639,14 @@ mod windows_spike {
         let mut embedded_child: Hwnd = 0;
         let mut next_ui_ipc_poll = std::time::Instant::now();
         let mut next_lifecycle_ipc_poll = std::time::Instant::now();
+        let reliable_motion = use_udp_motion
+            && std::env::var("OCP_SOURCE_QA_HARNESS").ok().as_deref() == Some("1")
+            && std::env::var("OCP_NATIVE_MOVE_RELIABLE_V1").ok().as_deref() == Some("1");
+        let mut reliable_receiver = move_udp::ReliableReceiver::default();
+        if reliable_motion {
+            println!("[NativeMoveReliable] receiver=v1");
+        }
+        let mut next_critical_move_file_poll = std::time::Instant::now();
         loop {
             if PeekMessageW(&mut message, 0, 0, 0, PM_REMOVE) != 0 {
                 if message.message == 0x0012 {
@@ -5439,13 +6706,39 @@ mod windows_spike {
                     adopt_render_window(hwnd, child)?;
                     embedded_child = child;
                     place_initial_fallback(hwnd);
-                    write_handoff_status("embedded", ",\"physics_committed\":false")?;
+                    write_handoff_status("embedded", if reliable_motion {
+                        ",\"physics_committed\":false,\"movement_control\":\"ack-v1\""
+                    } else { ",\"physics_committed\":false" })?;
                     println!("[native-spike] phase=godot-surface-adopted controller={hwnd:#x} render={child:#x} top_level=true physics_committed=false");
                 }
                 if handoff_mode && embed_mode && !smoke_closed && embedded_child != 0 {
                     // Movement remains a 60 Hz-class path so native placement tracks
                     // Godot smoothly. Slower UI/lifecycle IPC is polled below.
-                    apply_runtime_move_request(hwnd);
+                    if let Some(socket) = udp_motion_socket.as_ref() {
+                        if reliable_motion {
+                            reliable_receiver.poll(socket, &udp_token, |packet| {
+                                let generation = NATIVE_DRAG_GENERATION.load(Ordering::Relaxed) as u64;
+                                if !move_udp::allows_native_placement(packet, generation, DRAG_ACTIVE.load(Ordering::Relaxed)) {
+                                    // This packet belongs to a superseded native drag owner. ACK
+                                    // consumption, not physical placement; never move the dragged HWND.
+                                    return move_udp::superseded_by_native_drag(packet, generation, DRAG_ACTIVE.load(Ordering::Relaxed));
+                                }
+                                apply_runtime_move_payload(hwnd, &packet.json)
+                            });
+                        } else if let Some(latest) = move_udp::poll_latest(socket, &udp_token) {
+                            apply_runtime_move_payload(hwnd, &latest.json);
+                        }
+                        // Critical transitions (spawn/drag commit/arrival/restore)
+                        // remain on the file channel; do not poll disk every
+                        // frame when the stream is active.
+                        if !reliable_motion && std::time::Instant::now() >= next_critical_move_file_poll {
+                            apply_runtime_move_request(hwnd);
+                            next_critical_move_file_poll =
+                                std::time::Instant::now() + std::time::Duration::from_millis(50);
+                        }
+                    } else {
+                        apply_runtime_move_request(hwnd);
+                    }
                     sync_render_window_to_controller(hwnd);
                     let now = std::time::Instant::now();
                     if now >= next_ui_ipc_poll {
@@ -5488,6 +6781,7 @@ mod windows_spike {
                 // needs a 60 Hz ceiling in the idle path; Godot owns animation and
                 // physics state, while Win32 mouse messages still drive explicit drag.
                 let interaction_active = DRAG_ACTIVE.load(Ordering::Relaxed)
+                    || IsWindowVisible(PET_DOCK_WINDOW.load(Ordering::Relaxed)) != 0
                     || IsWindowVisible(MENU_WINDOW.load(Ordering::Relaxed)) != 0
                     || IsWindowVisible(SUBMENU_WINDOW.load(Ordering::Relaxed)) != 0
                     || IsWindowVisible(CHARACTER_PICKER_WINDOW.load(Ordering::Relaxed)) != 0;

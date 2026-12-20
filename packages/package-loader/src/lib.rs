@@ -59,6 +59,7 @@ pub enum PackageType {
     Voice,
     #[serde(rename = "effect-pack")]
     EffectPack,
+    Skill,
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -188,7 +189,7 @@ pub fn load(bytes: &[u8], trust: &TrustStore) -> Result<LoadedPackage, LoadError
         let mut file = archive
             .by_index(index)
             .map_err(|_| LoadError::InvalidArchive)?;
-        let name = file.name().to_owned();
+        let name = file.name().map_err(|_| LoadError::UnsafePath)?.into_owned();
         if file.is_dir() {
             continue;
         }

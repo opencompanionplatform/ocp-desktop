@@ -1,0 +1,4 @@
+.preparation-draft-layout { display: flex; flex-direction: column; height: 100vh; min-height: 0; }
+.preparation-draft-layout > main { flex: 1; min-height: 0; height: auto; }
+.preparation-draft-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 14px; background: #10283c; border-bottom: 1px solid #32617e; color: #d5f2ff; font-size: .8rem; }
+.preparation-draft-notice button { border: 1px solid #51b8dc; border-radius: 6px; padding: 5px 8px; background: #183a52; color: inherit; cursor: pointer; }

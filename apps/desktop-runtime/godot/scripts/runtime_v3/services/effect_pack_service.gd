@@ -13,7 +13,7 @@ const STARTER_ID := "effect.starter-neon"
 const STARTER_VERSION := "1.0.0"
 const STARTER_FILENAME := "effect.starter-neon-1.0.0.ocp"
 const STARTER_ENV := "OCP_EMBEDDED_STARTER_EFFECT_PACK"
-const STARTER_DEFAULTS_SCHEMA := 1
+const STARTER_DEFAULTS_SCHEMA := 2
 const STARTER_CONTENT_SCHEMA := 2
 const SLOT_NAMES := ["bodyAura", "groundRune", "levelUpBurst"]
 const BOND_ORDER := {
@@ -146,7 +146,18 @@ func _ensure_starter_slot_defaults(loadout: Dictionary) -> bool:
 	var enabled_value: Variant = state.get("effectSlotEnabled", {})
 	var enabled: Dictionary = enabled_value.duplicate(true) if enabled_value is Dictionary else {}
 	var changed := false
-	var defaults := {"bodyAura": true, "groundRune": false, "levelUpBurst": true}
+	var schema := int(state.get("effectStarterDefaultsSchema", 0))
+	var defaults := {"bodyAura": false, "groundRune": false, "levelUpBurst": true}
+	# Schema 2 removes the duplicate legacy Aura gate. Preserve the user's
+	# previous effective Aura choice by migrating progression_aura_enabled into
+	# the authoritative per-slot switch once, then let Character Effects own it.
+	if schema < 2 and not enabled.has("bodyAura"):
+		var aura_identity_value: Variant = loadout.get("bodyAura", {})
+		if aura_identity_value is Dictionary:
+			var aura_identity := aura_identity_value as Dictionary
+			if str(aura_identity.get("packageId", "")) == STARTER_ID and str(aura_identity.get("version", "")) == STARTER_VERSION:
+				enabled["bodyAura"] = bool(context.settings.get("progression_aura_enabled", false)) if is_instance_valid(context) else false
+				changed = true
 	for slot_name in SLOT_NAMES:
 		if enabled.has(slot_name):
 			continue
@@ -158,7 +169,7 @@ func _ensure_starter_slot_defaults(loadout: Dictionary) -> bool:
 			continue
 		enabled[slot_name] = bool(defaults.get(slot_name, true))
 		changed = true
-	if int(state.get("effectStarterDefaultsSchema", 0)) < STARTER_DEFAULTS_SCHEMA:
+	if schema < STARTER_DEFAULTS_SCHEMA:
 		state["effectStarterDefaultsSchema"] = STARTER_DEFAULTS_SCHEMA
 		changed = true
 	if not changed:
@@ -276,10 +287,101 @@ func resolve_slot(slot_name: String, include_disabled: bool = false, character_i
 	return _resolve_slot_internal(slot_name, include_disabled, character_id_override, "")
 
 
+# Canonical equipped slots share one state read and one fresh verification
+# per distinct installed identity. No preview rank or persistent trust cache.
+func resolve_equipped_slots(slot_names: Array) -> Dictionary:
+	var state := _read_state()
+	var prepared := prepare_equipped_packages(state, slot_names)
+	var verified := {}
+	for key in prepared:
+		verified[key] = verify_package_candidate(prepared[key])
+	return resolve_equipped_slots_from_verified(slot_names, state, verified)
+
+
+func capture_equipped_state() -> Dictionary:
+	return _read_state()
+
+
+# Stateless worker entry: only metadata discovery, never native verification.
+static func prepare_equipped_packages(state: Dictionary, slot_names: Array) -> Dictionary:
+	var loadout: Dictionary = state.get("effectLoadout", {}) if state.get("effectLoadout", {}) is Dictionary else {}
+	var enabled: Dictionary = state.get("effectSlotEnabled", {}) if state.get("effectSlotEnabled", {}) is Dictionary else {}
+	var repository := RepositoryScript.new()
+	var verified := {}
+	for slot_name in slot_names:
+		if slot_name not in SLOT_NAMES or not bool(enabled.get(slot_name, true)):
+			continue
+		var identity: Variant = loadout.get(slot_name, {})
+		if not identity is Dictionary:
+			continue
+		var package_id := str(identity.get("packageId", ""))
+		var version := str(identity.get("version", ""))
+		if package_id.is_empty() or version.is_empty():
+			continue
+		var key := JSON.stringify([package_id, version])
+		if not verified.has(key):
+			verified[key] = repository.prepare_candidate(package_id, version)
+	return verified
+
+
+func resolve_equipped_slots_from_verified(slot_names: Array, state: Dictionary, verified: Dictionary) -> Dictionary:
+	var loadout: Dictionary = state.get("effectLoadout", {}) if state.get("effectLoadout", {}) is Dictionary else {}
+	var enabled: Dictionary = state.get("effectSlotEnabled", {}) if state.get("effectSlotEnabled", {}) is Dictionary else {}
+	var inputs := _capture_resolution_inputs("")
+	var result := {}
+	for slot_name in slot_names:
+		if slot_name not in SLOT_NAMES or not bool(enabled.get(slot_name, true)):
+			continue
+		var identity: Variant = loadout.get(slot_name, {})
+		if not identity is Dictionary:
+			continue
+		var package_id := str(identity.get("packageId", ""))
+		var version := str(identity.get("version", ""))
+		if package_id.is_empty() or version.is_empty():
+			continue
+		var key := JSON.stringify([package_id, version])
+		var item: Dictionary = verified.get(key, {})
+		var resolved := _resolve_preview_item(item, str(slot_name), "", "", true, inputs)
+		if not resolved.is_empty():
+			result[slot_name] = resolved
+	return result
+
+
 func resolve_slot_for_preview(slot_name: String, include_disabled: bool = false, character_id_override: String = "") -> Dictionary:
 	# Preview resolution may opt into the temporary bond-rank palette while the
 	# live desktop companion remains on canonical Cloud progression.
 	return _resolve_slot_internal(slot_name, include_disabled, character_id_override, _preview_rank)
+
+
+func resolve_slots_for_preview(character_id: String) -> Dictionary:
+	# One verified repository scan and one runtime-state read for all three
+	# Character Manager slots. The previous caller did three resolve_slot calls,
+	# each doing get_loadout() + find_exact() and repeated disk verification.
+	var state := _read_state()
+	var loadout_value: Variant = state.get("effectLoadout", {})
+	var raw_loadout: Dictionary = loadout_value if loadout_value is Dictionary else {}
+	var installed_index := {}
+	for item_value in list_installed():
+		if not item_value is Dictionary:
+			continue
+		var item := item_value as Dictionary
+		var key := "%s@%s" % [str(item.get("packageId", "")), str(item.get("version", ""))]
+		installed_index[key] = item
+	var result := {}
+	var resolution_inputs := _capture_resolution_inputs(character_id)
+	for slot_name in SLOT_NAMES:
+		var identity_value: Variant = raw_loadout.get(slot_name, {})
+		if not identity_value is Dictionary:
+			continue
+		var identity := identity_value as Dictionary
+		var key := "%s@%s" % [str(identity.get("packageId", "")), str(identity.get("version", ""))]
+		var item_value: Variant = installed_index.get(key, {})
+		if not item_value is Dictionary:
+			continue
+		var resolved := _resolve_preview_item(item_value as Dictionary, slot_name, character_id, _preview_rank, true, resolution_inputs)
+		if not resolved.is_empty():
+			result[slot_name] = resolved
+	return result
 
 
 func _resolve_slot_internal(slot_name: String, include_disabled: bool, character_id_override: String, preview_rank_override: String) -> Dictionary:
@@ -308,7 +410,7 @@ func resolve_comparison_slot(slot_name: String, variant: String, character_id: S
 	return {}
 
 
-func _resolve_preview_item(item: Dictionary, slot_name: String, character_id_override: String, preview_rank_override: String, apply_profile: bool) -> Dictionary:
+func _resolve_preview_item(item: Dictionary, slot_name: String, character_id_override: String, preview_rank_override: String, apply_profile: bool, resolution_inputs: Dictionary = {}) -> Dictionary:
 	if item.is_empty():
 		return {}
 	var entry := item.get("entry", {}) as Dictionary
@@ -323,10 +425,11 @@ func _resolve_preview_item(item: Dictionary, slot_name: String, character_id_ove
 		character_id = str(context.character.get("id", "")).strip_edges()
 	# Resolution order is intentionally deterministic:
 	# .ocp base/progression -> OCP rank palette -> per-character override.
-	_apply_progression_variant(slot_name, entry, slot, character_id, preview_rank_override)
-	_apply_standard_rank_palette(slot_name, slot, character_id, preview_rank_override)
+	var inputs := resolution_inputs if not resolution_inputs.is_empty() else _capture_resolution_inputs(character_id, apply_profile)
+	_apply_progression_variant(slot_name, entry, slot, character_id, preview_rank_override, inputs["progression"])
+	_apply_standard_rank_palette(slot_name, slot, character_id, preview_rank_override, inputs["progression"])
 	if apply_profile:
-		_apply_character_profile(character_id, slot_name, slot)
+		_apply_character_profile(character_id, slot_name, slot, inputs["profile"])
 	return {
 		"packageId": str(item.get("packageId", "")),
 		"version": str(item.get("version", "")),
@@ -508,8 +611,16 @@ func _normalize_character_effect_overrides(overrides: Dictionary) -> Dictionary:
 	return result
 
 
-func _apply_standard_rank_palette(slot_name: String, slot: Dictionary, character_id_override: String = "", preview_rank_override: String = "") -> void:
-	var state := _current_progression(character_id_override)
+func _capture_resolution_inputs(character_id: String, include_profile: bool = true) -> Dictionary:
+	# Per-call inputs only. Never persist a trust or filesystem cache here.
+	var effective_id := character_id.strip_edges()
+	if effective_id.is_empty() and is_instance_valid(context):
+		effective_id = str(context.character.get("id", "")).strip_edges()
+	return {"progression": _current_progression(effective_id), "profile": character_profile(effective_id) if include_profile else {}}
+
+
+func _apply_standard_rank_palette(slot_name: String, slot: Dictionary, character_id_override: String = "", preview_rank_override: String = "", progression_snapshot: Variant = null) -> void:
+	var state: Dictionary = progression_snapshot if progression_snapshot is Dictionary else _current_progression(character_id_override)
 	var rank := preview_rank_override if not preview_rank_override.is_empty() else str(state.get("bondRank", "stranger"))
 	if not RANK_PALETTES.has(rank):
 		rank = "stranger"
@@ -523,10 +634,10 @@ func _apply_standard_rank_palette(slot_name: String, slot: Dictionary, character
 	slot["_rankPreset"] = str(palette.get("name", rank))
 
 
-func _apply_character_profile(character_id: String, slot_name: String, slot: Dictionary) -> void:
+func _apply_character_profile(character_id: String, slot_name: String, slot: Dictionary, profile_snapshot: Variant = null) -> void:
 	if character_id.is_empty():
 		return
-	var profile := character_profile(character_id)
+	var profile: Dictionary = profile_snapshot if profile_snapshot is Dictionary else character_profile(character_id)
 	var slots_value: Variant = profile.get("slots", {})
 	if not slots_value is Dictionary:
 		return
@@ -605,40 +716,106 @@ func set_slot_enabled(slot_name: String, enabled: bool) -> bool:
 	return true
 
 
+# Display invalidation key only. Never use it to authorize package loading.
+# Effect variants and rank palettes depend on level/rank, not XP or revision.
+func projection_progression_key(character_id: String) -> Array:
+	var state := _current_progression(character_id)
+	return [int(state.get("level", 1)), str(state.get("bondRank", "stranger"))]
+
+
 func snapshot() -> Dictionary:
+	return _snapshot_for_character("")
+
+
+func snapshot_for_preview(character_id: String) -> Dictionary:
+	# The UI needs the installed list, loadout and preview resolution together.
+	# Share the same verified repository scan; do not cache trust decisions.
+	return _snapshot_for_character(character_id.strip_edges())
+
+
+static func prepare_projection_packages() -> Array:
+	return RepositoryScript.new().list_prepared_candidates()
+
+
+func verify_package_candidate(candidate: Dictionary) -> Dictionary:
+	# Godot-rust bridge in the deployed DLL is owner-thread-only.
+	return RepositoryScript.new().verify_prepared_candidate(candidate)
+
+
+func snapshot_from_verified(preview_character_id: String, items: Array) -> Dictionary:
+	return _snapshot_for_character(preview_character_id.strip_edges(), items)
+
+
+func _snapshot_for_character(preview_character_id: String, verified_items: Variant = null) -> Dictionary:
+	# A full snapshot is built only on an Effect change or preview cache miss.
+	# Previously this rescanned the installed repository for every slot and
+	# parsed the same effect state multiple times per snapshot, blocking Godot.
+	# Keep the resolver/progression contract while sharing one verified index.
+	var state := _read_state()
+	var raw_loadout: Dictionary = state.get("effectLoadout", {}) if state.get("effectLoadout", {}) is Dictionary else {}
+	var raw_enabled: Dictionary = state.get("effectSlotEnabled", {}) if state.get("effectSlotEnabled", {}) is Dictionary else {}
 	var installed := []
-	for item_value in list_installed():
+	var installed_index := {}
+	var items: Array = verified_items if verified_items is Array else list_installed()
+	for item_value in items:
+		if not item_value is Dictionary:
+			continue
 		var item := item_value as Dictionary
 		var entry := item.get("entry", {}) as Dictionary
+		var package_id := str(item.get("packageId", ""))
+		var version := str(item.get("version", ""))
+		var versions: Dictionary = installed_index.get(package_id, {})
+		if not versions.has(version):
+			versions[version] = item
+			installed_index[package_id] = versions
 		installed.append({
-			"packageId": item.get("packageId", ""),
-			"version": item.get("version", ""),
-			"name": entry.get("name", item.get("packageId", "")),
+			"packageId": package_id,
+			"version": version,
+			"name": entry.get("name", package_id),
 			"slots": (entry.get("slots", {}) as Dictionary).keys(),
 			"progression": entry.get("progression", null),
 		})
+	var loadout := {}
+	var enabled := {}
 	var resolved := {}
+	var resolution_inputs := _capture_resolution_inputs(preview_character_id)
 	for slot_name in SLOT_NAMES:
-		var slot := resolve_slot(slot_name)
+		enabled[slot_name] = bool(raw_enabled.get(slot_name, true))
+		var identity_value: Variant = raw_loadout.get(slot_name, {})
+		if not identity_value is Dictionary:
+			continue
+		var identity := identity_value as Dictionary
+		var package_id := str(identity.get("packageId", ""))
+		var version := str(identity.get("version", ""))
+		var versions: Dictionary = installed_index.get(package_id, {})
+		var item: Dictionary = versions.get(version, {})
+		if item.is_empty():
+			continue
+		loadout[slot_name] = {
+			"packageId": package_id,
+			"version": version,
+		}
+		var is_preview := not preview_character_id.is_empty()
+		if not is_preview and not bool(enabled[slot_name]):
+			continue
+		var rank := _preview_rank if is_preview else ""
+		var slot := _resolve_preview_item(item, slot_name, preview_character_id, rank, true, resolution_inputs)
 		if not slot.is_empty():
 			resolved[slot_name] = slot
-	var enabled := {}
-	for slot_name in SLOT_NAMES:
-		enabled[slot_name] = is_slot_enabled(slot_name)
 	return {
 		"installed": installed,
-		"loadout": get_loadout(),
+		"loadout": loadout,
 		"enabled": enabled,
 		"resolved": resolved,
 		"previewRank": _preview_rank,
 	}
 
 
-func _apply_progression_variant(slot_name: String, entry: Dictionary, slot: Dictionary, character_id_override: String = "", preview_rank_override: String = "") -> void:
+func _apply_progression_variant(slot_name: String, entry: Dictionary, slot: Dictionary, character_id_override: String = "", preview_rank_override: String = "", progression_snapshot: Variant = null) -> void:
 	var progression_value: Variant = entry.get("progression", null)
 	if not progression_value is Dictionary:
 		return
-	var state := _current_progression(character_id_override)
+	var state: Dictionary = progression_snapshot if progression_snapshot is Dictionary else _current_progression(character_id_override)
 	var level := int(state.get("level", 1))
 	var rank := preview_rank_override if not preview_rank_override.is_empty() else str(state.get("bondRank", "stranger"))
 	var rank_order := int(BOND_ORDER.get(rank, 0))

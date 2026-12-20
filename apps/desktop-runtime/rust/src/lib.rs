@@ -23,6 +23,10 @@
 //! or stream-splitting API whose availability we haven't verified for the
 //! `interprocess` version pinned in `packages/ipc`.
 
+// Godot-exposed bridge methods mirror stable GDScript ABI shapes, several of
+// which intentionally exceed Clippy's generic argument-count heuristic.
+#![allow(clippy::too_many_arguments)]
+
 use std::thread;
 use std::time::Duration;
 use std::{
@@ -47,7 +51,8 @@ use ocp_llm_router::{CredentialStore, OsKeystoreCredentialStore};
 use ocp_package_loader::{load as load_package, PackageType, TrustStore};
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
-use sysinfo::{ProcessesToUpdate, System};
+mod resource_probe;
+mod snapshot_publish;
 
 use ocp_ipc::transport::{connect_authenticated_with_intent, set_receive_timeout};
 use ocp_ipc::{recv_envelope, send_envelope, IpcError, INTENT_PUBLISH, INTENT_SUBSCRIBE};
@@ -57,8 +62,16 @@ use ocp_runtime_api::{
     LookAtCursorRequested, Position, SpeechRequested, WindowPolicy,
 };
 use ocp_shared_types::Envelope;
-use ocp_voice::{VadConfig, VadState, VadTransition, VoiceActivityDetector};
+use ocp_voice::{
+    AcousticEchoCanceller, VadConfig, VadState, VadTransition, VoiceActivityDetector,
+    WakeWordConfig, WakeWordDetector,
+};
+use serde::Deserialize;
 
+#[cfg(all(windows, feature = "agent-host-bootstrap"))]
+mod agent_cloud_proof;
+#[cfg(all(windows, feature = "agent-task-preview"))]
+mod agent_dpapi;
 mod credential_broker;
 
 #[cfg(target_os = "windows")]
@@ -294,6 +307,91 @@ fn parse_companion_presentation_state(
     })
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProactiveSuggestionWire {
+    schema: String,
+    suggestion_id: String,
+    skill_id: String,
+    action_id: String,
+    observed_event_id: String,
+    observed_event_type: String,
+    privacy_projection: String,
+    requires_user_choice: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProactivePreferencesWire {
+    schema: String,
+    enabled: bool,
+    allowed_skill_ids: Vec<String>,
+    quiet_hours_enabled: bool,
+    quiet_start_minute: u16,
+    quiet_end_minute: u16,
+    cooldown_minutes: u16,
+    suppress_when_do_not_disturb: bool,
+    suppress_when_session_locked: bool,
+}
+
+fn valid_proactive_skill_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 128
+        || !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit()
+    {
+        return false;
+    }
+    bytes.iter().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(*byte, b'.' | b'_' | b'-')
+    })
+}
+
+fn proactive_preferences_envelope(raw_json: &str) -> Option<Envelope> {
+    if raw_json.is_empty() || raw_json.len() > 8_192 {
+        return None;
+    }
+    let wire: ProactivePreferencesWire = serde_json::from_str(raw_json).ok()?;
+    if wire.schema != "ocp.proactive-preferences/1"
+        || wire.allowed_skill_ids.len() > 64
+        || wire.quiet_start_minute >= 1440
+        || wire.quiet_end_minute >= 1440
+        || (wire.quiet_hours_enabled && wire.quiet_start_minute == wire.quiet_end_minute)
+        || !(1..=1440).contains(&wire.cooldown_minutes)
+        || wire
+            .allowed_skill_ids
+            .iter()
+            .any(|skill_id| !valid_proactive_skill_id(skill_id))
+    {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    if wire
+        .allowed_skill_ids
+        .iter()
+        .any(|skill_id| !seen.insert(skill_id.as_str()))
+    {
+        return None;
+    }
+
+    Envelope::new(
+        "ocp.runtime.proactive-preferences-changed",
+        "runtime",
+        serde_json::json!({
+            "schema": wire.schema,
+            "enabled": wire.enabled,
+            "allowedSkillIds": wire.allowed_skill_ids,
+            "quietHoursEnabled": wire.quiet_hours_enabled,
+            "quietStartMinute": wire.quiet_start_minute,
+            "quietEndMinute": wire.quiet_end_minute,
+            "cooldownMinutes": wire.cooldown_minutes,
+            "suppressWhenDoNotDisturb": wire.suppress_when_do_not_disturb,
+            "suppressWhenSessionLocked": wire.suppress_when_session_locked,
+        }),
+    )
+    .ok()
+}
+
 fn companion_position_request_envelope(companion_id: &str, x: f64, y: f64) -> Option<Envelope> {
     if companion_id.trim().is_empty() || !x.is_finite() || !y.is_finite() {
         return None;
@@ -481,6 +579,8 @@ fn install_verified_character_archive_with_expectations(
     Ok((package.manifest.id, package.manifest.version))
 }
 
+#[cfg(feature = "agent-pack-marketplace-preview")]
+mod agent_pack_cloud;
 mod cloud_package;
 
 struct OcpExtension;
@@ -510,6 +610,11 @@ const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 #[class(base=Node)]
 pub struct OcpRuntimeBridge {
     base: Base<Node>,
+    // Privileged, typed one-shot Host bootstrap; never exported to Godot signals.
+    #[cfg(all(windows, feature = "agent-host-bootstrap"))]
+    agent_host_bootstrap: Option<ocp_ipc::host_bootstrap::HostBootstrapPayload>,
+    #[cfg(all(windows, feature = "agent-host-bootstrap"))]
+    agent_cloud_proof: agent_cloud_proof::NativeAgentCloudProof,
     inbox: Option<Receiver<Inbound>>,
     outbox: Option<Sender<Envelope>>,
     connected: bool,
@@ -536,9 +641,12 @@ pub struct OcpRuntimeBridge {
     render_host_attached: bool,
     worker_stop: Arc<AtomicBool>,
     worker_threads: Vec<thread::JoinHandle<()>>,
-    resource_system: System,
+    resource_probe: resource_probe::ResourceProbe,
     credential_broker: Option<credential_broker::CredentialBroker>,
     voice_vad: VoiceActivityDetector,
+    voice_aec: AcousticEchoCanceller,
+    wake_word: Option<WakeWordDetector>,
+    wake_word_error: String,
 }
 
 /// The local WAV path for an `audioRef` id (I7 V1 slice 4b, file-backed audio
@@ -740,19 +848,60 @@ impl INode for OcpRuntimeBridge {
             inbox: None,
             outbox: None,
             connected: false,
+            #[cfg(all(windows, feature = "agent-host-bootstrap"))]
+            agent_host_bootstrap: None,
+            #[cfg(all(windows, feature = "agent-host-bootstrap"))]
+            agent_cloud_proof: agent_cloud_proof::NativeAgentCloudProof::new(),
             pending_speech: std::collections::HashMap::new(),
             pending_animation: std::collections::HashMap::new(),
             pending_emotion: std::collections::HashMap::new(),
             render_host_attached: false,
             worker_stop: Arc::new(AtomicBool::new(false)),
             worker_threads: Vec::new(),
-            resource_system: System::new(),
+            resource_probe: resource_probe::ResourceProbe::default(),
             credential_broker: None,
             voice_vad: VoiceActivityDetector::new(VadConfig::default()),
+            voice_aec: AcousticEchoCanceller::new(),
+            wake_word: None,
+            wake_word_error: String::new(),
         }
     }
 
     fn ready(&mut self) {
+        #[cfg(all(windows, feature = "agent-host-bootstrap"))]
+        if let Ok(pipe) = std::env::var("OCP_AGENT_BOOTSTRAP_PIPE") {
+            // Fail-closed Agent only; the ordinary Desktop IPC path continues.
+            // The parent is obtained from Windows process metadata, NOT UI JSON.
+            use ocp_ipc::host_bootstrap::{
+                receive_once, BootstrapAudience, TrustedBootstrapProcess,
+            };
+            let receive = (|| -> Result<_, String> {
+                let host = TrustedBootstrapProcess::parent_of_current()
+                    .map_err(|_| "parent process proof unavailable")?;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| "Agent bootstrap executor unavailable")?;
+                let packet = runtime
+                    .block_on(receive_once(
+                        &pipe,
+                        &host,
+                        BootstrapAudience::RuntimeNativeExtension,
+                        Duration::from_secs(75),
+                    ))
+                    .map_err(|_| "Agent bootstrap process verification rejected")?;
+                if packet.agent_server().is_none() {
+                    return Err("Agent Kernel identity missing".to_owned());
+                }
+                Ok(packet)
+            })();
+            match receive {
+                Ok(packet) => {
+                    self.agent_host_bootstrap = Some(packet);
+                }
+                Err(reason) => godot_error!("OcpRuntimeBridge: {reason}; Agent disabled"),
+            }
+        }
         // Provisioning is out-of-band per packages/ipc::transport docs; the
         // skeleton reads env vars set by whatever launches the editor/build.
         // TODO(I2 follow-up): real secure token delivery from the kernel
@@ -778,8 +927,9 @@ impl INode for OcpRuntimeBridge {
         self.worker_threads.push(thread::spawn(move || {
             read_loop(read_socket, read_token, in_tx, read_stop)
         }));
+        let write_stop = Arc::clone(&self.worker_stop);
         self.worker_threads.push(thread::spawn(move || {
-            write_loop(socket_name, token, out_rx)
+            write_loop(socket_name, token, out_rx, write_stop)
         }));
     }
 
@@ -806,12 +956,330 @@ impl INode for OcpRuntimeBridge {
     }
 
     fn exit_tree(&mut self) {
+        self.resource_probe.stop();
+        // Dispose the privileged opt-in bootstrap immediately on Runtime exit.
+        // Zeroizing<String> prevents keeping the SEC-040 secret alive for a
+        // Godot object that may outlive its scene/node lifecycle.
+        #[cfg(all(windows, feature = "agent-host-bootstrap"))]
+        self.agent_cloud_proof.revoke();
+        #[cfg(all(windows, feature = "agent-host-bootstrap"))]
+        self.agent_host_bootstrap.take();
         self.shutdown_ipc_workers();
     }
 }
 
+fn json_value_gstring(value: serde_json::Value) -> GString {
+    let text = value.to_string();
+    GString::from(text.as_str())
+}
+
+#[allow(clippy::too_many_arguments)]
 #[godot_api]
 impl OcpRuntimeBridge {
+    /// S1.1M: invoked ONLY by the trusted CloudSession Service after a direct,
+    /// explicit user activation. This never accepts a profileId, userId or
+    /// session authority from UI JSON; Kernel independently verifies /v1/me.
+    /// Result means a pending private challenge started, NOT a Cloud grant.
+    #[func]
+    fn agent_activate_cloud_proof(&mut self, token: GString, generation: i64) -> bool {
+        #[cfg(all(windows, feature = "agent-host-bootstrap"))]
+        {
+            if generation <= 0 {
+                return false;
+            }
+            let Some(boot) = self.agent_host_bootstrap.as_ref() else {
+                return false;
+            };
+            self.agent_cloud_proof
+                .activate(
+                    boot,
+                    zeroize::Zeroizing::new(token.to_string()),
+                    generation as u64,
+                )
+                .is_ok()
+        }
+        #[cfg(not(all(windows, feature = "agent-host-bootstrap")))]
+        {
+            let _ = (token, generation);
+            false
+        }
+    }
+
+    /// Called synchronously from the CloudSession invalidation signal. This
+    /// stops the native proof worker and drops its OS-pinned private pipe.
+    /// No Task execution or UI-owned grant is created by this API.
+    #[func]
+    fn agent_revoke_cloud_proof(&mut self) -> bool {
+        #[cfg(all(windows, feature = "agent-host-bootstrap"))]
+        {
+            self.agent_cloud_proof.revoke()
+        }
+        #[cfg(not(all(windows, feature = "agent-host-bootstrap")))]
+        {
+            false
+        }
+    }
+
+    /// Separate Scheduler consent; no token or identity enters the command body.
+    #[func]
+    fn agent_scheduler_start(
+        &mut self,
+        token: GString,
+        generation: i64,
+        request_id: GString,
+    ) -> bool {
+        #[cfg(all(windows, feature = "agent-scheduler-experimental"))]
+        {
+            if generation <= 0 {
+                return false;
+            }
+            let Ok(id) = uuid::Uuid::parse_str(&request_id.to_string()) else {
+                return false;
+            };
+            let Some(boot) = self.agent_host_bootstrap.as_ref() else {
+                return false;
+            };
+            self.agent_cloud_proof
+                .start_scheduler(
+                    boot,
+                    zeroize::Zeroizing::new(token.to_string()),
+                    generation as u64,
+                    id,
+                )
+                .is_ok()
+        }
+        #[cfg(not(all(windows, feature = "agent-scheduler-experimental")))]
+        {
+            let _ = (token, generation, request_id);
+            false
+        }
+    }
+
+    #[func]
+    fn agent_scheduler_submit(
+        &mut self,
+        generation: i64,
+        request_id: GString,
+        request: GString,
+    ) -> bool {
+        #[cfg(all(windows, feature = "agent-scheduler-experimental"))]
+        {
+            if generation <= 0 {
+                return false;
+            }
+            let Ok(id) = uuid::Uuid::parse_str(&request_id.to_string()) else {
+                return false;
+            };
+            self.agent_cloud_proof
+                .scheduler_submit(generation as u64, id, &request.to_string())
+        }
+        #[cfg(not(all(windows, feature = "agent-scheduler-experimental")))]
+        {
+            let _ = (generation, request_id, request);
+            false
+        }
+    }
+
+    #[func]
+    fn agent_scheduler_take_result(&mut self, generation: i64) -> GString {
+        #[cfg(all(windows, feature = "agent-scheduler-experimental"))]
+        {
+            if generation <= 0 {
+                return GString::from("");
+            }
+            GString::from(
+                self.agent_cloud_proof
+                    .take_scheduler_result(generation as u64)
+                    .unwrap_or_default()
+                    .as_str(),
+            )
+        }
+        #[cfg(not(all(windows, feature = "agent-scheduler-experimental")))]
+        {
+            let _ = generation;
+            GString::from("")
+        }
+    }
+
+    /// Trusted CloudSession invokes this ONLY for one explicit user request.
+    /// The Cloud bearer is never placed in Shell IPC, Task JSON or events.
+    /// A pending result is not an authorization or proof of Task success.
+    #[func]
+    fn agent_preview_meeting_notes(
+        &mut self,
+        token: GString,
+        generation: i64,
+        protected_notes: GString,
+        request_key: GString,
+        account_binding: GString,
+        use_local_model: bool,
+    ) -> bool {
+        #[cfg(all(windows, feature = "agent-task-preview"))]
+        {
+            if generation <= 0 {
+                return false;
+            }
+            // DPAPI requires the same Windows logon identity as Electron
+            // Main. Never accept plaintext notes from Godot/command file.
+            let Ok(notes) = crate::agent_dpapi::decrypt_notes(
+                &protected_notes.to_string(),
+                &account_binding.to_string(),
+            ) else {
+                return false;
+            };
+            let Some(boot) = self.agent_host_bootstrap.as_ref() else {
+                return false;
+            };
+            self.agent_cloud_proof
+                .start_preview_meeting_notes(
+                    boot,
+                    zeroize::Zeroizing::new(token.to_string()),
+                    generation as u64,
+                    notes,
+                    request_key.to_string(),
+                    use_local_model,
+                )
+                .is_ok()
+        }
+        #[cfg(not(all(windows, feature = "agent-task-preview")))]
+        {
+            let _ = (
+                token,
+                generation,
+                protected_notes,
+                request_key,
+                account_binding,
+                use_local_model,
+            );
+            false
+        }
+    }
+
+    /// S7 opt-in, verified owner-bound delegation preview. Kernel controls
+    /// Task ownership; untrusted UI identifiers never become credentials.
+    #[func]
+    fn agent_preview_delegation_request(
+        &mut self,
+        token: GString,
+        generation: i64,
+        task_id: GString,
+        child_id: GString,
+        request_key: GString,
+        operation: GString,
+    ) -> bool {
+        #[cfg(all(windows, feature = "agent-delegation-experimental"))]
+        {
+            if generation <= 0 { return false; }
+            let Ok(task) = uuid::Uuid::parse_str(task_id.to_string().as_str()) else { return false; };
+            let Ok(child) = uuid::Uuid::parse_str(child_id.to_string().as_str()) else { return false; };
+            let Some(boot) = self.agent_host_bootstrap.as_ref() else { return false; };
+            self.agent_cloud_proof.start_preview_delegation_request(
+                boot,
+                zeroize::Zeroizing::new(token.to_string()),
+                generation as u64,
+                task,
+                child,
+                request_key.to_string(),
+                operation.to_string().as_str(),
+            ).is_ok()
+        }
+        #[cfg(not(all(windows, feature = "agent-delegation-experimental")))]
+        {
+            let _ = (token, generation, task_id, child_id, request_key, operation);
+            false
+        }
+    }
+
+    /// Consume a completed preview result once; the OS-pinned native worker
+    /// owns it until this direct trusted CloudSession call. No EventBus copy.
+    #[func]
+    fn agent_take_meeting_notes_result(&mut self) -> GString {
+        #[cfg(all(windows, feature = "agent-task-preview"))]
+        {
+            GString::from(
+                self.agent_cloud_proof
+                    .take_preview_result()
+                    .unwrap_or_default()
+                    .as_str(),
+            )
+        }
+        #[cfg(not(all(windows, feature = "agent-task-preview")))]
+        {
+            GString::from("")
+        }
+    }
+
+    /// QA-only fixed offline mock email. Electron MAIN must obtain explicit
+    /// consent before this Runtime method can be reached. The Kernel's real
+    /// OS-pinned native dialog remains the only place for Allow Once/Deny.
+    #[func]
+    fn agent_preview_mock_email(
+        &mut self,
+        token: GString,
+        generation: i64,
+        request_key: GString,
+    ) -> bool {
+        #[cfg(all(windows, feature = "agent-task-preview"))]
+        {
+            if generation <= 0 {
+                return false;
+            }
+            let Some(boot) = self.agent_host_bootstrap.as_ref() else {
+                return false;
+            };
+            self.agent_cloud_proof
+                .start_preview_mock_email(
+                    boot,
+                    zeroize::Zeroizing::new(token.to_string()),
+                    generation as u64,
+                    request_key.to_string(),
+                )
+                .is_ok()
+        }
+        #[cfg(not(all(windows, feature = "agent-task-preview")))]
+        {
+            let _ = (token, generation, request_key);
+            false
+        }
+    }
+
+    #[func]
+    fn agent_take_mock_email_result(&mut self) -> GString {
+        #[cfg(all(windows, feature = "agent-task-preview"))]
+        {
+            GString::from(
+                self.agent_cloud_proof
+                    .take_preview_result()
+                    .unwrap_or_default()
+                    .as_str(),
+            )
+        }
+        #[cfg(not(all(windows, feature = "agent-task-preview")))]
+        {
+            GString::from("")
+        }
+    }
+
+    /// Safe diagnostic state: no token, SID, profileId, pipe, or Cloud user.
+    #[func]
+    fn agent_cloud_proof_state(&self) -> GString {
+        #[cfg(all(windows, feature = "agent-host-bootstrap"))]
+        {
+            let state = match self.agent_cloud_proof.state() {
+                agent_cloud_proof::ProofState::Idle => "disabled",
+                agent_cloud_proof::ProofState::Pending => "pending",
+                agent_cloud_proof::ProofState::Verified => "verified-cloud-only",
+                agent_cloud_proof::ProofState::Revoked => "revoked",
+                agent_cloud_proof::ProofState::Failed => "denied",
+            };
+            GString::from(state)
+        }
+        #[cfg(not(all(windows, feature = "agent-host-bootstrap")))]
+        {
+            GString::from("disabled")
+        }
+    }
+
     /// Lazily start the ADR-0042 Windows-only credential broker. The returned
     /// launch arguments are passed directly to Electron main by trusted Runtime
     /// code; renderer code never receives the pipe name or capability.
@@ -857,89 +1325,22 @@ impl OcpRuntimeBridge {
     /// process-family breakdown so Settings can show the actual OCP footprint.
     #[func]
     fn resource_usage(&mut self) -> Dictionary<Variant, Variant> {
-        self.resource_system.refresh_cpu_usage();
-        self.resource_system.refresh_memory();
-        self.resource_system
-            .refresh_processes(ProcessesToUpdate::All, true);
-
-        let total_memory = self.resource_system.total_memory();
-        let used_memory = self.resource_system.used_memory();
-        let system_memory_percent = if total_memory == 0 {
-            0.0
-        } else {
-            (used_memory as f64 / total_memory as f64) * 100.0
-        };
-
-        let current_pid = std::process::id();
-        let mut runtime_memory_bytes = 0_u64;
-        let mut desktop_shell_memory_bytes = 0_u64;
-        let mut kernel_memory_bytes = 0_u64;
-        let mut native_host_memory_bytes = 0_u64;
-        let mut ai_memory_bytes = 0_u64;
-
-        for (pid, process) in self.resource_system.processes() {
-            let memory_bytes = process.memory();
-            let name = process.name().to_string_lossy().to_ascii_lowercase();
-            let command = process
-                .cmd()
-                .iter()
-                .map(|part| part.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_ascii_lowercase();
-
-            if pid.as_u32() == current_pid {
-                runtime_memory_bytes = runtime_memory_bytes.saturating_add(memory_bytes);
-                continue;
-            }
-            if name == "ocp.exe"
-                || name == "ocp-desktop-dev.exe"
-                || (name == "electron.exe"
-                    && (command.contains("apps\\desktop-shell")
-                        || command.contains("apps/desktop-shell")
-                        || command.contains("dist-electron")))
-            {
-                desktop_shell_memory_bytes =
-                    desktop_shell_memory_bytes.saturating_add(memory_bytes);
-                continue;
-            }
-            if name == "ocp-kernel.exe" {
-                kernel_memory_bytes = kernel_memory_bytes.saturating_add(memory_bytes);
-                continue;
-            }
-            if name == "ocp-native-companion-window.exe"
-                || name == "ocp-native-companion-window-spike.exe"
-            {
-                native_host_memory_bytes = native_host_memory_bytes.saturating_add(memory_bytes);
-                continue;
-            }
-            if name.starts_with("ollama") {
-                ai_memory_bytes = ai_memory_bytes.saturating_add(memory_bytes);
-            }
-        }
-
-        let ocp_memory_bytes = runtime_memory_bytes
-            .saturating_add(desktop_shell_memory_bytes)
-            .saturating_add(kernel_memory_bytes)
-            .saturating_add(native_host_memory_bytes);
-
         let mut usage: Dictionary<Variant, Variant> = Dictionary::new();
+        let Some(sample) = self.resource_probe.poll() else {
+            usage.set("available", false);
+            return usage;
+        };
         usage.set("available", true);
-        usage.set(
-            "system_cpu_percent",
-            f64::from(self.resource_system.global_cpu_usage()),
-        );
-        usage.set("system_memory_percent", system_memory_percent);
-        usage.set("ocp_memory_bytes", ocp_memory_bytes as i64);
-        usage.set("runtime_memory_bytes", runtime_memory_bytes as i64);
-        usage.set(
-            "desktop_shell_memory_bytes",
-            desktop_shell_memory_bytes as i64,
-        );
-        usage.set("kernel_memory_bytes", kernel_memory_bytes as i64);
-        usage.set("native_host_memory_bytes", native_host_memory_bytes as i64);
-        usage.set("ai_memory_bytes", ai_memory_bytes as i64);
-        usage.set("sampled_at_ms", chrono::Utc::now().timestamp_millis());
+        usage.set("system_cpu_percent", sample.system_cpu_percent);
+        usage.set("system_memory_percent", sample.system_memory_percent);
+        usage.set("ocp_memory_bytes", sample.ocp_memory_bytes as i64);
+        usage.set("runtime_memory_bytes", sample.runtime_memory_bytes as i64);
+        usage.set("desktop_shell_memory_bytes", sample.desktop_shell_memory_bytes as i64);
+        usage.set("kernel_memory_bytes", sample.kernel_memory_bytes as i64);
+        usage.set("native_host_memory_bytes", sample.native_host_memory_bytes as i64);
+        usage.set("ai_memory_bytes", sample.ai_memory_bytes as i64);
+        usage.set("sampled_at_ms", sample.sampled_at_ms);
+        usage.set("scan_ms", sample.scan_ms);
         usage
     }
 
@@ -1152,6 +1553,20 @@ impl OcpRuntimeBridge {
             .is_some_and(|sender| sender.send(env).is_ok())
     }
 
+    /// Publish the user's persisted Sprint3 proactive preferences to Kernel.
+    /// Rust re-validates the complete bounded schema before it enters the
+    /// authenticated INTENT_PUBLISH channel. This carries policy only and
+    /// cannot request a Skill/action execution.
+    #[func]
+    fn publish_proactive_preferences(&mut self, preferences_json: GString) -> bool {
+        let Some(env) = proactive_preferences_envelope(&preferences_json.to_string()) else {
+            return false;
+        };
+        self.outbox
+            .as_ref()
+            .is_some_and(|sender| sender.send(env).is_ok())
+    }
+
     /// Request a bounded, allowlisted autonomous movement. Kernel validates
     /// the request and remains the sole Physics/coordinate authority.
     #[func]
@@ -1245,10 +1660,148 @@ impl OcpRuntimeBridge {
             .is_some_and(|sender| sender.send(env).is_ok())
     }
 
+    /// Configure the optional offline sherpa-onnx wake-word detector. The model
+    /// directory is local-only; microphone audio never leaves the process for
+    /// wake-word detection. Missing/invalid models fail visibly and leave the
+    /// detector disabled.
+    #[func]
+    fn voice_wake_word_configure(&mut self, model_dir: GString) -> bool {
+        let model_dir = model_dir.to_string().trim().to_owned();
+        if model_dir.is_empty() || model_dir.len() > 4096 {
+            self.wake_word = None;
+            self.wake_word_error = "wake-word model directory is missing or invalid".to_owned();
+            return false;
+        }
+        let config = WakeWordConfig::from_model_dir(model_dir);
+        match WakeWordDetector::create(&config) {
+            Ok(detector) => {
+                self.wake_word = Some(detector);
+                self.wake_word_error.clear();
+                true
+            }
+            Err(error) => {
+                self.wake_word = None;
+                self.wake_word_error = error;
+                false
+            }
+        }
+    }
+
+    #[func]
+    fn voice_wake_word_disable(&mut self) {
+        self.wake_word = None;
+        self.wake_word_error.clear();
+    }
+
+    #[func]
+    fn voice_wake_word_reset(&mut self) {
+        if let Some(detector) = self.wake_word.as_mut() {
+            detector.reset();
+        }
+    }
+
+    /// Feed one 16 kHz mono PCM16 frame to the offline detector. The return
+    /// payload is intentionally tiny JSON so GDScript can distinguish
+    /// unavailable / idle / detected without receiving model internals.
+    #[func]
+    fn voice_wake_word_process_pcm16(&mut self, pcm: PackedByteArray) -> GString {
+        let bytes = pcm.as_slice();
+        if bytes.is_empty() || bytes.len() > 64 * 1024 || !bytes.len().is_multiple_of(2) {
+            return json_value_gstring(serde_json::json!({"ok": false, "error": "invalid-pcm"}));
+        }
+        let Some(detector) = self.wake_word.as_mut() else {
+            return json_value_gstring(serde_json::json!({
+                "ok": false,
+                "error": if self.wake_word_error.is_empty() { "wake-word-unavailable" } else { self.wake_word_error.as_str() },
+            }));
+        };
+        match detector.process_pcm16_le(bytes) {
+            Ok(Some(hit)) => json_value_gstring(serde_json::json!({
+                "ok": true,
+                "detected": true,
+                "keyword": hit.keyword,
+                "startTimeSeconds": hit.start_time_seconds,
+            })),
+            Ok(None) => json_value_gstring(serde_json::json!({"ok": true, "detected": false})),
+            Err(error) => {
+                self.wake_word_error = error.clone();
+                json_value_gstring(serde_json::json!({"ok": false, "error": error}))
+            }
+        }
+    }
+
+    #[func]
+    fn voice_wake_word_status_json(&self) -> GString {
+        json_value_gstring(serde_json::json!({
+            "available": self.wake_word.is_some(),
+            "error": self.wake_word_error,
+            "backend": "sherpa-onnx-offline",
+        }))
+    }
+
+    /// Reset the local acoustic echo canceller and discard stale far-end reference.
+    #[func]
+    fn voice_aec_reset(&mut self) {
+        self.voice_aec.reset();
+    }
+
+    /// Feed the exact PCM rendered by OCP into the AEC far-end reference path.
+    #[func]
+    fn voice_aec_push_reference_pcm16(&mut self, pcm: PackedByteArray, sample_rate: i64) -> bool {
+        let bytes = pcm.as_slice();
+        if bytes.is_empty() || bytes.len() > 256 * 1024 || !bytes.len().is_multiple_of(2) {
+            return false;
+        }
+        let Ok(sample_rate) = u32::try_from(sample_rate) else {
+            return false;
+        };
+        if !(8_000..=96_000).contains(&sample_rate) {
+            return false;
+        }
+        self.voice_aec.push_reference_pcm16_le(bytes, sample_rate);
+        true
+    }
+
+    /// Return one echo-cancelled 16 kHz PCM16 microphone frame. Invalid input
+    /// degrades to an empty packet so Godot can keep its original PCM fallback.
+    #[func]
+    fn voice_aec_process_pcm16(&mut self, pcm: PackedByteArray) -> PackedByteArray {
+        let bytes = pcm.as_slice();
+        if bytes.is_empty() || bytes.len() > 64 * 1024 || !bytes.len().is_multiple_of(2) {
+            return PackedByteArray::new();
+        }
+        PackedByteArray::from(self.voice_aec.process_mic_pcm16_le(bytes).as_slice())
+    }
+
+    #[func]
+    fn voice_aec_metrics_json(&self) -> GString {
+        let metrics = self.voice_aec.metrics();
+        json_value_gstring(serde_json::json!({
+            "estimatedDelayMs": metrics.estimated_delay_ms,
+            "referenceCorrelation": metrics.reference_correlation,
+            "micRms": metrics.mic_rms,
+            "referenceRms": metrics.reference_rms,
+            "outputRms": metrics.output_rms,
+            "erleDb": metrics.erle_db,
+        }))
+    }
+
     /// Reset the allocation-free client-side voice activity detector.
     #[func]
     fn voice_vad_reset(&mut self) {
         self.voice_vad.reset();
+    }
+
+    /// Calibrate VAD against the current microphone environment. Runtime
+    /// measures a short startup noise window and sends its lower-percentile RMS
+    /// here; the detector raises (never lowers) its start/continue thresholds.
+    #[func]
+    fn voice_vad_set_noise_floor(&mut self, noise_floor: f64) -> bool {
+        if !noise_floor.is_finite() || !(0.0..=1.0).contains(&noise_floor) {
+            return false;
+        }
+        self.voice_vad.set_noise_floor(noise_floor as f32);
+        true
     }
 
     /// Raise/lower VAD thresholds while OCP's own TTS is audible. This is a
@@ -1276,7 +1829,7 @@ impl OcpRuntimeBridge {
     #[func]
     fn voice_vad_process_pcm16(&mut self, pcm: PackedByteArray) -> i64 {
         let bytes = pcm.as_slice();
-        if bytes.is_empty() || bytes.len() > 64 * 1024 || bytes.len() % 2 != 0 {
+        if bytes.is_empty() || bytes.len() > 64 * 1024 || !bytes.len().is_multiple_of(2) {
             return -1;
         }
         let decision = self.voice_vad.process_pcm16_le_bytes(bytes);
@@ -1344,7 +1897,7 @@ impl OcpRuntimeBridge {
             || sample_rate != 16_000
             || bytes.is_empty()
             || bytes.len() > 64 * 1024
-            || bytes.len() % 2 != 0
+            || !bytes.len().is_multiple_of(2)
         {
             return false;
         }
@@ -1420,6 +1973,84 @@ impl OcpRuntimeBridge {
             .is_some_and(|sender| sender.send(env).is_ok())
     }
 
+    /// Open an explicitly selected Live Voice provider. Gemini remains the
+    /// default for compatibility; OpenAI Realtime is optional and uses a
+    /// distinct API-key credential namespace.
+    #[func]
+    fn request_live_voice_start_with_provider(
+        &mut self,
+        session_id: GString,
+        system_instruction: GString,
+        provider_id: GString,
+    ) -> bool {
+        let session_id = session_id.to_string();
+        let session_id = session_id.trim();
+        let provider_id = provider_id.to_string().trim().to_ascii_lowercase();
+        if session_id.is_empty()
+            || session_id.len() > 128
+            || !matches!(provider_id.as_str(), "gemini-live" | "openai-realtime")
+        {
+            return false;
+        }
+        let (instruction, _) = sanitize_display_text(&system_instruction.to_string());
+        let instruction: String = instruction.chars().take(2400).collect();
+        let Ok(env) = Envelope::new(
+            "ocp.runtime.live-voice-start",
+            "runtime",
+            serde_json::json!({
+                "schemaVersion": 1,
+                "sessionId": session_id,
+                "systemInstruction": instruction,
+                "providerId": provider_id,
+            }),
+        ) else {
+            return false;
+        };
+        self.outbox
+            .as_ref()
+            .is_some_and(|sender| sender.send(env).is_ok())
+    }
+
+    /// Start Live Voice with a BCP-47 input transcription hint. It is a hint,
+    /// never a hard language lock; older runtimes retain the existing method.
+    #[func]
+    fn request_live_voice_start_with_provider_and_language(
+        &mut self,
+        session_id: GString,
+        system_instruction: GString,
+        provider_id: GString,
+        input_language_code: GString,
+    ) -> bool {
+        let session_id = session_id.to_string();
+        let provider_id = provider_id.to_string().trim().to_ascii_lowercase();
+        let locale = input_language_code.to_string().trim().to_owned();
+        if session_id.trim().is_empty()
+            || session_id.len() > 128
+            || !matches!(provider_id.as_str(), "gemini-live" | "openai-realtime")
+            || !matches!(locale.as_str(), "" | "th-TH" | "en-US")
+        {
+            return false;
+        }
+        let (instruction, _) = sanitize_display_text(&system_instruction.to_string());
+        let instruction: String = instruction.chars().take(2400).collect();
+        let Ok(env) = Envelope::new(
+            "ocp.runtime.live-voice-start",
+            "runtime",
+            serde_json::json!({
+                "schemaVersion": 1,
+                "sessionId": session_id.trim(),
+                "systemInstruction": instruction,
+                "providerId": provider_id,
+                "inputLanguageCode": if provider_id == "gemini-live" { locale.as_str() } else { "" },
+            }),
+        ) else {
+            return false;
+        };
+        self.outbox
+            .as_ref()
+            .is_some_and(|sender| sender.send(env).is_ok())
+    }
+
     #[func]
     fn request_live_voice_activity_start(&mut self, session_id: GString) -> bool {
         self.request_live_voice_control_event("ocp.runtime.live-voice-activity-start", session_id)
@@ -1440,7 +2071,7 @@ impl OcpRuntimeBridge {
             || sample_rate != 16_000
             || bytes.is_empty()
             || bytes.len() > 64 * 1024
-            || bytes.len() % 2 != 0
+            || !bytes.len().is_multiple_of(2)
         {
             return false;
         }
@@ -1508,6 +2139,7 @@ impl OcpRuntimeBridge {
         base_url: GString,
         model: GString,
         timeout_seconds: i64,
+        semantic_emotion_enabled: bool,
     ) -> bool {
         let (clean_prompt, _) = sanitize_display_text(&prompt.to_string());
         let (clean_system_prompt, _) = sanitize_display_text(&system_prompt.to_string());
@@ -1526,6 +2158,7 @@ impl OcpRuntimeBridge {
             "timeoutSeconds": timeout_seconds,
             "maxOutputTokens": 1024,
             "companionId": "default",
+            "semanticEmotionEnabled": semantic_emotion_enabled,
         });
         let Ok(env) = Envelope::new("ocp.runtime.ai-requested", "runtime", data) else {
             return false;
@@ -1535,8 +2168,161 @@ impl OcpRuntimeBridge {
             .is_some_and(|sender| sender.send(env).is_ok())
     }
 
+    /// Submit a ChatGPT-plan turn with bounded explicit conversation history.
+    /// OAuth credentials stay in Kernel/OS-keystore; Runtime carries only
+    /// renderer-safe text context and the fixed public Responses endpoint.
+    #[allow(clippy::too_many_arguments)]
     #[func]
-    fn request_memory_recent(&mut self, request_id: GString, companion_id: GString, limit: i64) -> bool {
+    fn request_chatgpt_plan_ai(
+        &mut self,
+        message_id: GString,
+        prompt: GString,
+        history_json: GString,
+        system_prompt: GString,
+        model: GString,
+        timeout_seconds: i64,
+        semantic_emotion_enabled: bool,
+    ) -> bool {
+        let (clean_prompt, _) = sanitize_display_text(&prompt.to_string());
+        let (clean_system_prompt, _) = sanitize_display_text(&system_prompt.to_string());
+        let clean_model = model.to_string().trim().to_owned();
+        if clean_prompt.trim().is_empty() || clean_model.is_empty() || clean_model.len() > 160 {
+            return false;
+        }
+        let parsed_history = serde_json::from_str::<serde_json::Value>(&history_json.to_string())
+            .ok()
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_default();
+        let mut history = Vec::with_capacity(parsed_history.len().min(24));
+        for entry in parsed_history
+            .into_iter()
+            .rev()
+            .take(24)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            let Some(object) = entry.as_object() else {
+                continue;
+            };
+            let role = object
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if !matches!(role, "user" | "assistant") {
+                continue;
+            }
+            let raw_text = object
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let (text, _) = sanitize_display_text(raw_text);
+            let text = text.trim();
+            if text.is_empty() || text.len() > 8_000 {
+                continue;
+            }
+            history.push(serde_json::json!({ "role": role, "text": text }));
+        }
+        let data = serde_json::json!({
+            "schemaVersion": 1,
+            "messageId": message_id.to_string(),
+            "prompt": clean_prompt,
+            "history": history,
+            "systemPrompt": clean_system_prompt,
+            "providerId": "chatgpt-plan",
+            "baseUrl": "https://api.openai.com/v1",
+            "model": clean_model,
+            "timeoutSeconds": timeout_seconds.clamp(5, 300),
+            "maxOutputTokens": 1024,
+            "companionId": "default",
+            "semanticEmotionEnabled": semantic_emotion_enabled,
+        });
+        let Ok(env) = Envelope::new("ocp.runtime.ai-requested", "runtime", data) else {
+            return false;
+        };
+        self.outbox
+            .as_ref()
+            .is_some_and(|sender| sender.send(env).is_ok())
+    }
+
+    /// Notify Kernel that the verified Store Skill projection changed. The
+    /// payload is identity-only and grants no authority; Kernel rediscovers
+    /// policy/tool metadata from its trusted Runtime roots before the next turn.
+    #[func]
+    fn notify_skill_catalog_changed(
+        &mut self,
+        package_id: GString,
+        version: GString,
+        action: GString,
+    ) -> bool {
+        let package_id = package_id.to_string();
+        let version = version.to_string();
+        let action = action.to_string();
+        if !package_id.starts_with("skill.")
+            || package_id.len() > 160
+            || package_id.contains('/')
+            || package_id.contains('\\')
+            || package_id.contains("..")
+            || version.trim().is_empty()
+            || version.len() > 64
+            || !matches!(
+                action.as_str(),
+                "installed" | "invalidating" | "uninstalled"
+            )
+        {
+            return false;
+        }
+        let Ok(env) = Envelope::new(
+            "ocp.runtime.skill-catalog-changed",
+            "runtime",
+            serde_json::json!({
+                "schemaVersion": 1,
+                "packageId": package_id,
+                "version": version,
+                "action": action,
+            }),
+        ) else {
+            return false;
+        };
+        self.outbox
+            .as_ref()
+            .is_some_and(|sender| sender.send(env).is_ok())
+    }
+
+    /// S7 history requests never carry account, owner, credential or vault key.
+    /// The Kernel must derive the owner from an authenticated session.
+    #[func]
+    fn request_chat_history(&mut self, op: GString, request_id: GString, conversation_id: GString, message_id: GString, role: GString, text: GString, limit: i64) -> bool {
+        let op = op.to_string();
+        let request_id = request_id.to_string();
+        let conversation_id = conversation_id.to_string();
+        let message_id = message_id.to_string();
+        let role = role.to_string();
+        let text = text.to_string();
+        let valid_id = |s: &str| !s.is_empty() && s.len() <= 128 && !s.bytes().any(|b| b.is_ascii_control());
+        if !valid_id(&request_id) || !valid_id(&conversation_id) { return false; }
+        let mut data = serde_json::json!({"schemaVersion":1,"op":op,"requestId":request_id,"conversationId":conversation_id});
+        match op.as_str() {
+            "list" if (1..=80).contains(&limit) => data["limit"] = serde_json::json!(limit),
+            "delete" => {},
+            "save" if valid_id(&message_id) && matches!(role.as_str(), "user" | "assistant") && !text.is_empty() && text.len() <= 131072 => {
+                data["messageId"] = serde_json::json!(message_id);
+                data["role"] = serde_json::json!(role);
+                data["text"] = serde_json::json!(text);
+            }
+            _ => return false,
+        }
+        let Ok(env) = Envelope::new("ocp.runtime.chat-history-requested", "runtime", data) else { return false; };
+        self.outbox.as_ref().is_some_and(|sender| sender.send(env).is_ok())
+    }
+
+    #[func]
+    fn request_memory_recent(
+        &mut self,
+        request_id: GString,
+        companion_id: GString,
+        limit: i64,
+    ) -> bool {
         let request_id = request_id.to_string();
         if request_id.trim().is_empty() {
             return false;
@@ -1575,7 +2361,8 @@ impl OcpRuntimeBridge {
             "query": clean_query,
             "maxExcerpts": max_excerpts.clamp(1, 8),
         });
-        let Ok(env) = Envelope::new("ocp.runtime.memory-relevant-requested", "runtime", data) else {
+        let Ok(env) = Envelope::new("ocp.runtime.memory-relevant-requested", "runtime", data)
+        else {
             return false;
         };
         self.outbox
@@ -1621,6 +2408,9 @@ impl OcpRuntimeBridge {
     // with `companion_id` so GDScript can address the right node. Single-
     // companion payloads default to DEFAULT_COMPANION_ID upstream in
     // ocp-runtime-api, so legacy senders keep working unchanged.
+
+    #[signal]
+    fn proactive_suggestion_received(suggestion_id: GString, skill_id: GString, action_id: GString);
 
     #[signal]
     fn bubble_requested(
@@ -1754,6 +2544,9 @@ impl OcpRuntimeBridge {
     fn speech_finished(speech_id: GString, companion_id: GString, outcome: GString);
 
     #[signal]
+    fn chat_history_response(request_id: GString, ok: bool, result_json: GString);
+
+    #[signal]
     fn memory_recent_received(request_id: GString, companion_id: GString, records_json: GString);
 
     #[signal]
@@ -1777,7 +2570,11 @@ impl OcpRuntimeBridge {
         text: GString,
         provider_id: GString,
         model: GString,
+        semantic_emotion_json: GString,
     );
+
+    #[signal]
+    fn ai_skill_tool_used(message_id: GString, tool_name: GString, provider_id: GString);
 
     #[signal]
     fn ai_response_failed(message_id: GString, error: GString, provider_id: GString);
@@ -2004,6 +2801,162 @@ impl OcpRuntimeBridge {
             }
         }
         result
+    }
+
+    /// Local Creator Studio Skill install boundary. The package bytes must
+    /// match the Desktop-computed SHA-256 and verify against the exact protected
+    /// Creator signing identity before the normal Skill runtime projection is
+    /// refreshed. Only public verification material crosses this boundary.
+    #[func]
+    fn install_local_creator_skill_package(
+        &mut self,
+        archive_path: GString,
+        packages_root: GString,
+        expected_sha256: GString,
+        publisher_id: GString,
+        key_id: GString,
+        public_key_hex: GString,
+    ) -> Dictionary<Variant, Variant> {
+        let mut result = Dictionary::new();
+        match cloud_package::install_local_creator_skill(
+            Path::new(&archive_path.to_string()),
+            Path::new(&packages_root.to_string()),
+            &expected_sha256.to_string(),
+            &publisher_id.to_string(),
+            &key_id.to_string(),
+            &public_key_hex.to_string(),
+        ) {
+            Ok(installed) => {
+                result.set("ok", true);
+                result.set("package_id", installed.id);
+                result.set("version", installed.version);
+                result.set("package_type", installed.package_type);
+                result.set("already_installed", installed.already_installed);
+            }
+            Err(message) => {
+                result.set("ok", false);
+                result.set("error", message);
+            }
+        }
+        result
+    }
+
+    /// Removes a Store-origin Skill only after the caller has identified the
+    /// exact active verified package/version. Browser code cannot call this
+    /// native method directly; Electron/Runtime system command routing owns it.
+    #[func]
+    fn uninstall_store_skill_package(
+        &mut self,
+        packages_root: GString,
+        package_id: GString,
+        version: GString,
+    ) -> Dictionary<Variant, Variant> {
+        let mut result = Dictionary::new();
+        match cloud_package::uninstall_store_skill(
+            Path::new(&packages_root.to_string()),
+            &package_id.to_string(),
+            &version.to_string(),
+        ) {
+            Ok(skill_id) => {
+                result.set("ok", true);
+                result.set("package_id", &package_id);
+                result.set("version", &version);
+                result.set("skill_id", skill_id);
+            }
+            Err(message) => {
+                result.set("ok", false);
+                result.set("error", message);
+            }
+        }
+        result
+    }
+
+    /// QA-only signed inventory readback. Restores disabled metadata after
+    /// restart and never returns executable handles or a consent receipt.
+    #[cfg(feature = "agent-pack-marketplace-preview")]
+    #[func]
+    fn inspect_cloud_agent_packs(
+        &mut self,
+        packages_root: GString,
+        marketplace_trust_bundle: GString,
+    ) -> Dictionary<Variant, Variant> {
+        let mut result = Dictionary::new();
+        match agent_pack_cloud::inspect(
+            Path::new(&packages_root.to_string()),
+            &marketplace_trust_bundle.to_string(),
+        ) {
+            Ok((ids, evidence)) => {
+                result.set("ok", true);
+                result.set(
+                    "pack_ids_json",
+                    serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string()),
+                );
+                result.set("routing_enabled", false);
+                result.set("execution_enabled", false);
+                result.set("trust_mode", evidence.mode);
+            }
+            Err(_) => {
+                result.set("ok", false);
+                result.set("error", "Agent Pack inventory cannot be verified");
+            }
+        }
+        result
+    }
+
+    /// QA-only Agent Pack boundary. A redeemed Store download is revalidated
+    /// against pinned native Marketplace trust and installed disabled.
+    /// There is no public renderer IPC, automatic grant, or execution here.
+    #[cfg(feature = "agent-pack-marketplace-preview")]
+    #[func]
+    fn install_cloud_agent_pack(
+        &mut self,
+        archive_path: GString,
+        packages_root: GString,
+        expected_sha256: GString,
+        expected_signature_key_id: GString,
+        expected_signature: GString,
+        marketplace_trust_bundle: GString,
+    ) -> Dictionary<Variant, Variant> {
+        let mut result = Dictionary::new();
+        match agent_pack_cloud::install(
+            Path::new(&archive_path.to_string()),
+            Path::new(&packages_root.to_string()),
+            &expected_sha256.to_string(),
+            &expected_signature_key_id.to_string(),
+            &expected_signature.to_string(),
+            &marketplace_trust_bundle.to_string(),
+        ) {
+            Ok((installed, trust)) => {
+                result.set("ok", true);
+                result.set("package_id", installed.id);
+                result.set("version", installed.version);
+                result.set("package_type", "plugin");
+                result.set("already_installed", installed.already_installed);
+                result.set("execution_enabled", false);
+                result.set("routing_enabled", false);
+                result.set("trust_mode", trust.mode);
+                result.set("revocation_stale", trust.revocation_stale);
+            }
+            Err(error) => {
+                result.set("ok", false);
+                result.set("error", error);
+            }
+        }
+        result
+    }
+
+    /// Select the isolated candidate download route only for a compiled Cloud pin.
+    #[func]
+    fn uses_cloud_managed_marketplace_trust(&self) -> bool {
+        if cfg!(any(feature = "local-beta-trust", feature = "staging-marketplace-trust")) {
+            return false;
+        }
+        let floor = option_env!("OCP_MARKETPLACE_TRUST_MIN_SEQUENCE")
+            .and_then(|s| s.parse::<u64>().ok());
+        let pin = option_env!("OCP_MARKETPLACE_TRUST_ROOT_JSON")
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        floor.is_some_and(|n| n >= 5)
+            && pin.as_ref().and_then(|p| p["custody"].as_str()) == Some("online-release")
     }
 
     /// Cloud-marketplace install boundary. The R2 object must match the immutable
@@ -2430,6 +3383,12 @@ impl OcpRuntimeBridge {
         }
 
         match env.event_type.as_str() {
+            "ocp.runtime.chat-history-response" => {
+                let request_id = env.data.get("requestId").and_then(serde_json::Value::as_str).unwrap_or_default();
+                let ok = env.data.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+                let result_json = serde_json::to_string(&env.data).unwrap_or_else(|_| "{}".into());
+                self.base_mut().emit_signal("chat_history_response", &[request_id.to_variant(), ok.to_variant(), result_json.to_variant()]);
+            }
             "ocp.runtime.memory-recent" => {
                 let request_id = env
                     .data
@@ -2442,12 +3401,12 @@ impl OcpRuntimeBridge {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("default");
                 if env.data.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
-                    let records_json = env
-                        .data
-                        .get("records")
-                        .map_or_else(|| "[]".to_owned(), |records| {
+                    let records_json = env.data.get("records").map_or_else(
+                        || "[]".to_owned(),
+                        |records| {
                             serde_json::to_string(records).unwrap_or_else(|_| "[]".to_owned())
-                        });
+                        },
+                    );
                     self.base_mut().emit_signal(
                         "memory_recent_received",
                         &[
@@ -2485,12 +3444,12 @@ impl OcpRuntimeBridge {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("default");
                 if env.data.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
-                    let excerpts_json = env
-                        .data
-                        .get("excerpts")
-                        .map_or_else(|| "[]".to_owned(), |excerpts| {
+                    let excerpts_json = env.data.get("excerpts").map_or_else(
+                        || "[]".to_owned(),
+                        |excerpts| {
                             serde_json::to_string(excerpts).unwrap_or_else(|_| "[]".to_owned())
-                        });
+                        },
+                    );
                     self.base_mut().emit_signal(
                         "memory_relevant_received",
                         &[
@@ -2581,6 +3540,33 @@ impl OcpRuntimeBridge {
                         .get("model")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or_default();
+                    let semantic_emotion_json = env
+                        .data
+                        .get("semanticEmotion")
+                        .filter(|value| !value.is_null())
+                        .map(serde_json::Value::to_string)
+                        .unwrap_or_default();
+                    if let Some(tool_name) = env
+                        .data
+                        .get("usedSkillTool")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        if tool_name.len() <= 100
+                            && !tool_name.is_empty()
+                            && tool_name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                        {
+                            self.base_mut().emit_signal(
+                                "ai_skill_tool_used",
+                                &[
+                                    message_id.to_variant(),
+                                    tool_name.to_variant(),
+                                    provider_id.to_variant(),
+                                ],
+                            );
+                        }
+                    }
                     self.base_mut().emit_signal(
                         "ai_response_received",
                         &[
@@ -2588,6 +3574,7 @@ impl OcpRuntimeBridge {
                             clean_text.to_variant(),
                             provider_id.to_variant(),
                             model.to_variant(),
+                            semantic_emotion_json.to_variant(),
                         ],
                     );
                 } else {
@@ -2784,7 +3771,7 @@ impl OcpRuntimeBridge {
                 let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
                     return;
                 };
-                if bytes.is_empty() || bytes.len() > 32 * 1024 || bytes.len() % 2 != 0 {
+                if bytes.is_empty() || bytes.len() > 32 * 1024 || !bytes.len().is_multiple_of(2) {
                     return;
                 }
                 self.base_mut().emit_signal(
@@ -2826,6 +3813,34 @@ impl OcpRuntimeBridge {
                 self.base_mut().emit_signal(
                     "live_voice_error",
                     &[session_id.to_variant(), reason.to_variant()],
+                );
+            }
+            "ocp.companion.proactive-suggested" => {
+                if env.source != "ocp-kernel-proactive" {
+                    return;
+                }
+                let Ok(req) = serde_json::from_value::<ProactiveSuggestionWire>(env.data.clone())
+                else {
+                    return;
+                };
+                if req.schema != "ocp.proactive-suggestion/1"
+                    || req.privacy_projection != "metadata-only"
+                    || !req.requires_user_choice
+                    || uuid::Uuid::parse_str(&req.suggestion_id).is_err()
+                    || uuid::Uuid::parse_str(&req.observed_event_id).is_err()
+                    || !valid_proactive_skill_id(&req.skill_id)
+                    || !valid_proactive_skill_id(&req.action_id)
+                    || req.observed_event_type.len() > 160
+                {
+                    return;
+                }
+                self.base_mut().emit_signal(
+                    "proactive_suggestion_received",
+                    &[
+                        req.suggestion_id.to_variant(),
+                        req.skill_id.to_variant(),
+                        req.action_id.to_variant(),
+                    ],
                 );
             }
             "ocp.behavior.bubble-requested" => {
@@ -3308,22 +4323,103 @@ fn read_loop(socket_name: String, token: String, in_tx: Sender<Inbound>, stop: A
 /// Write side: one persistent authenticated publish connection. Keeping all
 /// outbound facts on one stream preserves queue order at Kernel; opening one
 /// connection per fact lets independently spawned server readers race.
-fn write_loop(socket_name: String, token: String, out_rx: Receiver<Envelope>) {
+fn write_loop(
+    socket_name: String,
+    token: String,
+    out_rx: Receiver<Envelope>,
+    stop: Arc<AtomicBool>,
+) {
     let mut connection = None;
     while let Ok(env) = out_rx.recv() {
-        if connection.is_none() {
-            connection =
-                connect_authenticated_with_intent(&socket_name, &token, INTENT_PUBLISH).ok();
-        }
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            if connection.is_none() {
+                connection =
+                    connect_authenticated_with_intent(&socket_name, &token, INTENT_PUBLISH).ok();
+            }
+            if connection
+                .as_mut()
+                .is_some_and(|conn| send_envelope(conn, &env).is_ok())
+            {
+                break;
+            }
 
-        let send_failed = connection
-            .as_mut()
-            .is_none_or(|conn| send_envelope(conn, &env).is_err());
-        if send_failed {
             connection = None;
+            // EVENT_API and RUNTIME_API require at-least-once delivery within
+            // a session. Keep the current envelope (and therefore source
+            // ordering) across a late Kernel listener or a broken publish
+            // connection. Shutdown remains bounded through the shared stop
+            // flag, matching the read worker's interruptible backoff.
+            let mut slept = Duration::ZERO;
+            while slept < RECONNECT_BACKOFF && !stop.load(Ordering::Acquire) {
+                let slice = Duration::from_millis(100);
+                thread::sleep(slice);
+                slept += slice;
+            }
         }
-        // A send failure here is silently dropped for now — outcome facts
-        // The current fact is not retried; the next fact reconnects.
+    }
+}
+
+#[cfg(test)]
+mod proactive_preferences_tests {
+    use super::*;
+
+    fn valid_json() -> String {
+        serde_json::json!({
+            "schema":"ocp.proactive-preferences/1",
+            "enabled":true,
+            "allowedSkillIds":["meeting-notes"],
+            "quietHoursEnabled":true,
+            "quietStartMinute":1320,
+            "quietEndMinute":420,
+            "cooldownMinutes":30,
+            "suppressWhenDoNotDisturb":true,
+            "suppressWhenSessionLocked":true
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn proactive_preferences_are_bounded_and_projected_without_execution_fields() {
+        let envelope = proactive_preferences_envelope(&valid_json()).expect("valid preferences");
+        assert_eq!(
+            envelope.event_type,
+            "ocp.runtime.proactive-preferences-changed"
+        );
+        assert_eq!(envelope.source, "runtime");
+        assert_eq!(envelope.data["enabled"], true);
+        assert_eq!(envelope.data["allowedSkillIds"][0], "meeting-notes");
+        assert!(envelope.data.get("execute").is_none());
+        assert!(envelope.data.get("prompt").is_none());
+        assert!(envelope.data.get("arguments").is_none());
+    }
+
+    #[test]
+    fn proactive_preferences_reject_unknown_schema_duplicate_or_invalid_skill() {
+        let mut value: serde_json::Value = serde_json::from_str(&valid_json()).unwrap();
+        value["schema"] = "ocp.proactive-preferences/999".into();
+        assert!(proactive_preferences_envelope(&value.to_string()).is_none());
+
+        let mut value: serde_json::Value = serde_json::from_str(&valid_json()).unwrap();
+        value["allowedSkillIds"] = serde_json::json!(["meeting-notes", "meeting-notes"]);
+        assert!(proactive_preferences_envelope(&value.to_string()).is_none());
+
+        let mut value: serde_json::Value = serde_json::from_str(&valid_json()).unwrap();
+        value["allowedSkillIds"] = serde_json::json!(["../escape"]);
+        assert!(proactive_preferences_envelope(&value.to_string()).is_none());
+    }
+
+    #[test]
+    fn proactive_preferences_reject_invalid_quiet_or_cooldown_bounds() {
+        let mut value: serde_json::Value = serde_json::from_str(&valid_json()).unwrap();
+        value["quietEndMinute"] = value["quietStartMinute"].clone();
+        assert!(proactive_preferences_envelope(&value.to_string()).is_none());
+
+        let mut value: serde_json::Value = serde_json::from_str(&valid_json()).unwrap();
+        value["cooldownMinutes"] = 0.into();
+        assert!(proactive_preferences_envelope(&value.to_string()).is_none());
     }
 }
 
@@ -3377,9 +4473,11 @@ mod outbound_transport_tests {
         });
 
         let (out_tx, out_rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
         let writer_socket = socket_name.clone();
+        let writer_stop = Arc::clone(&stop);
         let writer = thread::spawn(move || {
-            write_loop(writer_socket, token.to_owned(), out_rx);
+            write_loop(writer_socket, token.to_owned(), out_rx, writer_stop);
         });
         for sequence in 1..=3 {
             out_tx
@@ -3389,7 +4487,78 @@ mod outbound_transport_tests {
         drop(out_tx);
 
         writer.join().expect("writer shutdown");
+        stop.store(true, Ordering::Release);
         assert_eq!(server.join().expect("server shutdown"), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn outbound_fact_waits_for_late_kernel_listener_instead_of_being_dropped() {
+        let socket_name = unique_socket_name();
+        let token = "runtime-outbound-late-listener-token";
+        let (out_tx, out_rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_socket = socket_name.clone();
+        let writer_stop = Arc::clone(&stop);
+        let writer = thread::spawn(move || {
+            write_loop(writer_socket, token.to_owned(), out_rx, writer_stop);
+        });
+
+        out_tx
+            .send(ordered_envelope(7))
+            .expect("queue fact before Kernel listener exists");
+        thread::sleep(Duration::from_millis(150));
+
+        let listener = Listener::bind(&socket_name).expect("bind late test socket");
+        let (received_tx, received_rx) = channel();
+        let server = thread::spawn(move || {
+            let (mut conn, hello) = listener
+                .accept_authenticated_hello(token)
+                .expect("accept retried publish connection");
+            assert_eq!(hello.intent.as_deref(), Some(INTENT_PUBLISH));
+            let env = recv_envelope(&mut conn).expect("receive retained fact");
+            received_tx
+                .send(env.data["sequence"].as_u64())
+                .expect("report retained fact");
+        });
+
+        assert_eq!(
+            received_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(Some(7)),
+            "Runtime must retain the current envelope until Kernel accepts it"
+        );
+        stop.store(true, Ordering::Release);
+        drop(out_tx);
+        writer.join().expect("writer shutdown");
+        server.join().expect("server shutdown");
+    }
+
+    #[test]
+    fn outbound_retry_stops_promptly_during_runtime_shutdown() {
+        let socket_name = unique_socket_name();
+        let (out_tx, out_rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_stop = Arc::clone(&stop);
+        let writer = thread::spawn(move || {
+            write_loop(
+                socket_name,
+                "runtime-outbound-shutdown-token".to_owned(),
+                out_rx,
+                writer_stop,
+            );
+        });
+        out_tx
+            .send(ordered_envelope(8))
+            .expect("queue fact without Kernel listener");
+        thread::sleep(Duration::from_millis(150));
+
+        let started = std::time::Instant::now();
+        stop.store(true, Ordering::Release);
+        drop(out_tx);
+        writer.join().expect("retrying writer shutdown");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "retry backoff must remain interruptible"
+        );
     }
 }
 

@@ -27,6 +27,7 @@ $requiredFiles = @(
     'starter\character.bible-1.0.0.ocp',
     'starter\effect.starter-neon-1.0.0.ocp',
     'bin\ocp-kernel.exe',
+    'bin\ocp-skill-worker.exe',
     'bin\ocp-native-companion-window.exe',
     'bin\ocp-release-check.exe',
     "bin\windows\$Arch\ocp_desktop_runtime_ext.dll"
@@ -76,7 +77,29 @@ if ($buildInfo.format -eq 'portable-desktop') {
         $pckMode = [string]$pckModeProperty.Value
         switch ($pckMode) {
             'editor-export' {
-                if ($buildInfo.PSObject.Properties['publishable'] -and $buildInfo.publishable -ne $true) {
+                if ($buildInfo.PSObject.Properties['qaOnly'] -and $buildInfo.qaOnly -eq $true) {
+                    if ([string]$buildInfo.pckEditorExportMethod -ceq 'qa-active-session-attested') {
+                        if ($buildInfo.publishable -ne $false -or $Version -notmatch '^0\.1\.0-s9rc\.[0-9]+$' -or
+                            [string]$buildInfo.storeOrigin -cne 'https://ocp-store-staging.pages.dev' -or
+                            [string]$buildInfo.pckEditorExportSourceCommit -notmatch '^[a-fA-F0-9]{40}$' -or
+                            [string]$buildInfo.pckEditorExportEvidenceSha256 -notmatch '^[a-fA-F0-9]{64}$') {
+                            throw 'Active-session QA editor PCK must have valid staging-only source/evidence provenance and publishable=false.'
+                        }
+                        if (-not (Test-Path -LiteralPath (Join-Path $bundle 'QA-DO-NOT-DEPLOY.txt') -PathType Leaf)) {
+                            throw 'Active-session QA bundle is missing its do-not-deploy marker.'
+                        }
+                    }
+                    else {
+                        if ($buildInfo.publishable -ne $false -or $Version -notmatch '(?i)-[0-9a-z.-]*qa[0-9a-z.-]*$') {
+                            throw 'Sprint 2 QA portable must use a QA version and publishable=false.'
+                        }
+                        $flags = @($buildInfo.qaFeatureSet)
+                        if ('kernel/agent-task-preview' -notin $flags -or 'launcher/agent-native-approval' -notin $flags -or
+                            $buildInfo.realEmailExecutor -ne 'disabled' -or $buildInfo.physicalConsentAccepted -ne $false) {
+                            throw 'QA bundle lacks locked Native Approval mock-only metadata.'
+                        }
+                    }
+                } elseif ($buildInfo.PSObject.Properties['publishable'] -and $buildInfo.publishable -ne $true) {
                     throw 'Editor-export bundle must not be marked publishable=false.'
                 }
                 if ($buildInfo.PSObject.Properties['pckContentVerified'] -and $buildInfo.pckContentVerified -ne $true) {
@@ -84,7 +107,9 @@ if ($buildInfo.format -eq 'portable-desktop') {
                 }
             }
             'source-fallback-local' {
-                if ($Version -notmatch '-local\.') {
+                if ($Version -notmatch '-local\.' -and
+                    -not ($buildInfo.PSObject.Properties['qaOnly'] -and $buildInfo.qaOnly -eq $true -and
+                        $Version -match '(?i)-[0-9a-z.-]*qa[0-9a-z.-]*$')) {
                     throw "Raw-source PCK fallback is forbidden for publishable version: $Version"
                 }
                 if (-not $buildInfo.PSObject.Properties['publishable'] -or $buildInfo.publishable -ne $false) {
@@ -103,6 +128,22 @@ if ($buildInfo.format -eq 'portable-desktop') {
     }
 
     if ($RequirePublishable) {
+        # Studio's extraResources silently omit tools whose source paths do
+        # not exist. Publishable releases must include all supported native
+        # signer/skill tools; otherwise the UI ships but install/test actions fail.
+        foreach ($tool in @(
+            'ocp-package-signer-x64.exe', 'ocp-package-signer-arm64.exe',
+            'ocp-skill-test-host-x64.exe', 'ocp-skill-test-host-arm64.exe',
+            'ocp-skill-worker-x64.exe', 'ocp-skill-worker-arm64.exe'
+        )) {
+            $nativeToolPath = Join-Path $bundle ("desktop-shell\resources\tools\" + $tool)
+            if (-not (Test-Path -LiteralPath $nativeToolPath -PathType Leaf)) {
+                throw "Publishable Desktop Shell missing Studio native tool: $tool"
+            }
+        }
+        if ($buildInfo.PSObject.Properties['qaOnly'] -and $buildInfo.qaOnly -eq $true) {
+            throw 'QA bundle is permanently excluded from publishable release validation.'
+        }
         if ($Version -match '-local\.') {
             throw "Publishable validation rejects local-only version: $Version"
         }

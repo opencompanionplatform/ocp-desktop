@@ -66,8 +66,51 @@ func _run() -> void:
 		and service._playback.is_empty() \
 		and _topic_count(&"tts.interrupted") == 1
 
-	var ok := queued_ok and chunk_ok and finish_queued_ok and finished_ok and cancel_ok
-	print("[VOICE-LIVE-TTS] queued=", queued_ok, " chunk=", chunk_ok, " finish_queued=", finish_queued_ok, " finished=", finished_ok, " cancel=", cancel_ok, " ok=", ok)
+	# Reproduce the RC3 failure: an already-completed Live reply is queued
+	# behind an older stream, so its ownership and PCM must remain intact
+	# until the queued slot actually becomes playable.
+	service._playback = {"speech_id": "blocking-non-live", "streaming": true}
+	var pending_id := "queued-live-session-turn-1"
+	service._on_live_audio_started({"session_id": "queued-live-session", "speech_id": pending_id, "turn_id": pending_id, "sample_rate": 24000})
+	service._on_live_audio_chunk({"speech_id": pending_id, "audio": pcm})
+	service._on_live_audio_finished({"speech_id": pending_id, "outcome": "finished"})
+	service._process(0.0)
+	var queued_finish_retained_ok := service._stream_pending_finish.has(pending_id) \
+		and service._live_speech_ids.has(pending_id) \
+		and service._ready.size() == 1 \
+		and str(service._ready[0].get("speech_id", "")) == pending_id
+	service._on_live_session_ended({"session_id": "queued-live-session"})
+	var session_closed_cleans_ready_ok := not service._live_speech_ids.has(pending_id) \
+		and not service._live_speech_sessions.has(pending_id) \
+		and service._ready.is_empty() \
+		and not service._stream_pending_finish.has(pending_id)
+	# A new provider session may start while a previous Live stream occupies
+	# _playback without ever receiving a terminal event. Clear the old slot.
+	service._playback = {"speech_id": "old-live-stream", "streaming": true}
+	service._live_speech_ids["old-live-stream"] = true
+	service._live_speech_sessions["old-live-stream"] = "expired-live-session"
+	service._cancel_live_sessions_except("replacement-session")
+	var stale_session_cleared_ok := service._playback.is_empty() \
+		and not service._live_speech_ids.has("old-live-stream") \
+		and not service._live_speech_sessions.has("old-live-stream")
+	# Arrival of the next provider session itself must cancel pending audio
+	# belonging to the prior provider, without touching ordinary Chat TTS.
+	service._playback = {"speech_id": "normal-tts-blocker", "streaming": true}
+	service._ready.append({"speech_id": "old-queued", "streaming": true})
+	service._live_speech_ids["old-queued"] = true
+	service._live_speech_sessions["old-queued"] = "previous-session"
+	service._on_live_audio_started({"session_id": "replacement-session", "speech_id": "new-queued", "turn_id": "new-queued", "sample_rate": 24000})
+	var session_replacement_ok: bool = service._ready.size() == 1 \
+		and str(service._ready[0].get("speech_id", "")) == "new-queued" \
+		and not service._live_speech_ids.has("old-queued") \
+		and service._live_speech_sessions.get("new-queued", "") == "replacement-session" \
+		and str(service._playback.get("speech_id", "")) == "normal-tts-blocker"
+	service._on_live_session_ended({"session_id": "replacement-session"})
+	service._playback.clear()
+	var ok: bool = queued_ok and chunk_ok and finish_queued_ok and finished_ok and cancel_ok \
+		and queued_finish_retained_ok and session_closed_cleans_ready_ok \
+		and stale_session_cleared_ok and session_replacement_ok
+	print("[VOICE-LIVE-TTS] queued=", queued_ok, " chunk=", chunk_ok, " finish_queued=", finish_queued_ok, " finished=", finished_ok, " cancel=", cancel_ok, " queued_finish_retained=", queued_finish_retained_ok, " session_closed_cleans_ready=", session_closed_cleans_ready_ok, " stale_session_cleared=", stale_session_cleared_ok, " session_replacement=", session_replacement_ok, " ok=", ok)
 
 	service.stop()
 	holder.free()

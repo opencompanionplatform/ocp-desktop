@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { completeOnboarding, DEFAULT_ONBOARDING_STATE, installHandoffShellView, sanitizeOnboardingState } from "./onboarding-state";
+import { completeOnboarding, DEFAULT_ONBOARDING_STATE, installHandoffShellView, sanitizeOnboardingState, shouldRevealOnboardingShell } from "./onboarding-state";
 
 describe("desktop onboarding state", () => {
   it("accepts the canonical incomplete state", () => {
@@ -20,6 +20,14 @@ describe("desktop onboarding state", () => {
   it("keeps install handoffs on Home until First Run is completed", () => {
     expect(installHandoffShellView(DEFAULT_ONBOARDING_STATE)).toBe("home");
     expect(installHandoffShellView(completeOnboarding("completed", "2026-09-06T12:00:00.000Z"))).toBe("characters");
+  });
+
+  it("reveals the First Run shell even when launched warm and hidden", () => {
+    expect(shouldRevealOnboardingShell(DEFAULT_ONBOARDING_STATE, false)).toBe(true);
+    expect(shouldRevealOnboardingShell(DEFAULT_ONBOARDING_STATE, true)).toBe(true);
+    const completed = completeOnboarding("completed", "2026-09-06T12:00:00.000Z");
+    expect(shouldRevealOnboardingShell(completed, false)).toBe(false);
+    expect(shouldRevealOnboardingShell(completed, true)).toBe(true);
   });
 
   it("rejects malformed, future-version and incomplete-with-metadata states", () => {

@@ -306,6 +306,8 @@ fn map_error(err: &ureq::Error) -> ProviderError {
         ureq::Error::HostNotFound | ureq::Error::ConnectionFailed | ureq::Error::Io(_) => {
             ProviderError::Unreachable
         }
+        ureq::Error::StatusCode(429) => ProviderError::RateLimited,
+        ureq::Error::StatusCode(401 | 403) => ProviderError::AuthFailed,
         ureq::Error::StatusCode(_) | ureq::Error::Json(_) => ProviderError::ElevatedErrorRate,
         _ => ProviderError::Unreachable,
     }
@@ -586,6 +588,26 @@ mod tests {
         let response =
             to_router_response(&sample_request(false), "openai-cloud", "gpt-5.6", parsed);
         assert_eq!(response.stop_reason, StopReason::ToolCall);
+    }
+
+    #[test]
+    fn provider_http_failures_preserve_rate_and_credential_remediation() {
+        assert_eq!(
+            map_error(&ureq::Error::StatusCode(429)),
+            ProviderError::RateLimited
+        );
+        assert_eq!(
+            map_error(&ureq::Error::StatusCode(401)),
+            ProviderError::AuthFailed
+        );
+        assert_eq!(
+            map_error(&ureq::Error::StatusCode(403)),
+            ProviderError::AuthFailed
+        );
+        assert_eq!(
+            map_error(&ureq::Error::StatusCode(400)),
+            ProviderError::ElevatedErrorRate
+        );
     }
 
     #[test]

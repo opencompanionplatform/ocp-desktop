@@ -18,44 +18,47 @@
     "build:renderer": "vite build",
     "build:electron": "tsc -p tsconfig.electron.json",
     "build:signers": "cargo build --release -p ocp-package-signer --manifest-path ../../Cargo.toml --target x86_64-pc-windows-msvc && cargo build --release -p ocp-package-signer --manifest-path ../../Cargo.toml --target aarch64-pc-windows-msvc",
+    "build:skill-test-tools": "cargo build --release -p ocp-skill-worker -p ocp-skill-test-host --manifest-path ../../Cargo.toml --target x86_64-pc-windows-msvc && cargo build --release -p ocp-skill-worker -p ocp-skill-test-host --manifest-path ../../Cargo.toml --target aarch64-pc-windows-msvc",
     "dev:with-studio": "concurrently -k \"npm:dev:renderer\" \"npm:dev:studio\" \"npm:dev:electron-with-studio\"",
     "dev:studio": "npm --prefix ../animation-studio/app run dev -- --host 127.0.0.1 --port 5174 --strictPort",
     "dev:electron-with-studio": "wait-on http://127.0.0.1:5173 http://127.0.0.1:5174 && cross-env OCP_SHELL_DEV_URL=http://127.0.0.1:5173 OCP_STUDIO_DEV_URL=http://127.0.0.1:5174 electron .",
     "typecheck": "tsc -p tsconfig.renderer.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
     "lint": "eslint .",
-    "test": "vitest run",
+    "test": "vitest run --exclude \"test/*.test.mjs\" --exclude \"electron/qa21-godot-wire-integration.test.ts\"",
+    "test:node": "node --experimental-strip-types --test test/preview-fit.test.mjs test/preview-focus-layout.test.mjs test/store-skill-inventory.test.mjs test/node-gyp-tar8.test.mjs test/packaging-security.test.mjs",
     "test:watch": "vitest",
     "start": "npm run build && electron .",
     "package:win": "npm run package:win:x64",
-    "package:win:x64": "npm run build && npm run build:signers && electron-builder --win --dir --x64",
-    "package:win:arm64": "npm run build && npm run build:signers && electron-builder --win --dir --arm64",
+    "package:win:x64": "npm run build && npm run build:signers && npm run build:skill-test-tools && electron-builder --win --dir --x64",
+    "package:win:arm64": "npm run build && npm run build:signers && npm run build:skill-test-tools && electron-builder --win --dir --arm64",
     "dist:win": "npm run dist:win:x64",
-    "dist:win:x64": "npm run build && npm run build:signers && electron-builder --win portable --x64",
-    "dist:win:arm64": "npm run build && npm run build:signers && electron-builder --win portable --arm64"
+    "dist:win:x64": "npm run build && npm run build:signers && npm run build:skill-test-tools && electron-builder --win portable --x64",
+    "dist:win:arm64": "npm run build && npm run build:signers && npm run build:skill-test-tools && electron-builder --win portable --arm64"
   },
-  "dependencies": {},
   "devDependencies": {
     "@assistant-ui/react": "^0.15.17",
-    "@ocp/design-system-core": "file:../../packages/design-system-core",
     "@eslint/js": "^9.34.0",
-    "lucide-react": "^1.37.0",
-    "motion": "^12.23.12",
-    "pixi.js": "^8.13.2",
-    "react": "^19.1.1",
-    "react-dom": "^19.1.1",
+    "@ocp/design-system-core": "file:../../packages/design-system-core",
     "@types/node": "^22.17.2",
     "@types/react": "^19.1.10",
     "@types/react-dom": "^19.1.7",
     "@vitejs/plugin-react": "^5.0.2",
-    "concurrently": "^9.2.1",
+    "concurrently": "9.2.5",
     "cross-env": "^10.0.0",
-    "electron": "^41.10.3",
+    "electron": "42.11.16",
     "electron-builder": "^26.0.12",
     "eslint": "^9.34.0",
+    "lucide-react": "^1.37.0",
+    "motion": "^12.23.12",
+    "node-gyp": "file:vendor/node-gyp-12.4.0-ocp.1.tgz",
+    "pixi.js": "^8.13.2",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "temp": "file:vendor/temp-0.9.4-ocp.1.tgz",
     "typescript": "^5.9.2",
     "typescript-eslint": "^8.41.0",
-    "vite": "^7.1.3",
-    "vitest": "^3.2.4",
+    "vite": "7.3.8",
+    "vitest": "5.1.1",
     "wait-on": "^8.0.4"
   },
   "build": {
@@ -98,6 +101,22 @@
       {
         "from": "../../target/aarch64-pc-windows-msvc/release/ocp-package-signer.exe",
         "to": "tools/ocp-package-signer-arm64.exe"
+      },
+      {
+        "from": "../../target/x86_64-pc-windows-msvc/release/ocp-skill-test-host.exe",
+        "to": "tools/ocp-skill-test-host-x64.exe"
+      },
+      {
+        "from": "../../target/aarch64-pc-windows-msvc/release/ocp-skill-test-host.exe",
+        "to": "tools/ocp-skill-test-host-arm64.exe"
+      },
+      {
+        "from": "../../target/x86_64-pc-windows-msvc/release/ocp-skill-worker.exe",
+        "to": "tools/ocp-skill-worker-x64.exe"
+      },
+      {
+        "from": "../../target/aarch64-pc-windows-msvc/release/ocp-skill-worker.exe",
+        "to": "tools/ocp-skill-worker-arm64.exe"
       }
     ],
     "win": {
@@ -106,5 +125,20 @@
       ],
       "icon": "../desktop-runtime/godot/assets/icons/ocp.ico"
     }
+  },
+  "dependencies": {
+    "jose": "^6.2.12"
+  },
+  "overrides": {
+    "minimatch@3.1.5": {
+      "brace-expansion": "1.1.22"
+    },
+    "node-gyp": "$node-gyp",
+    "tar": "8.1.3",
+    "@electron/asar": "4.3.4",
+    "@electron/universal": "3.0.6",
+    "glob@^14.0.2": "14.0.7",
+    "minimatch@^10.2.5": "11.0.10",
+    "temp": "$temp"
   }
 }

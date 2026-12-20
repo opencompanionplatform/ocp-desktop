@@ -34,6 +34,47 @@ pub const COMPANION_PHYSICS_UNBOUND: &str = "ocp.runtime.companion-physics-unbou
 pub const COMPANION_PHYSICS_SOURCE: &str = "ocp-kernel-companion-physics";
 const CLIMB_HINT_TTL: Duration = Duration::from_secs(30);
 const HANG_ROUTE_EDGE_MARGIN: f32 = 48.0;
+const AUTONOMOUS_WALK_EDGE_GUARD_PX: f32 = 8.0;
+
+// Keep short curated patrols on the authoritative current-monitor floor.
+// If a request points out of a known floor boundary, turn inward *before*
+// submitting it to Physics. Do not use OS screen/DPI coordinates here.
+fn inward_autonomous_floor_walk(
+    command: CompanionMovementCommand,
+    surface: &SurfaceDescriptor,
+    center_x: f32,
+    half_width: f32,
+) -> CompanionMovementCommand {
+    let SurfaceGeometry::Segment { start, end } = surface.geometry else {
+        return command;
+    };
+    if surface.surface_kind != SurfaceKind::DesktopFloor
+        || surface.orientation != Orientation::Horizontal
+        || !center_x.is_finite()
+        || !half_width.is_finite()
+        || half_width <= 0.0
+    {
+        return command;
+    }
+    let left_limit = start.x.min(end.x) + half_width;
+    let right_limit = start.x.max(end.x) - half_width;
+    if right_limit - left_limit < 2.0 * AUTONOMOUS_WALK_EDGE_GUARD_PX {
+        return command;
+    }
+    match command {
+        CompanionMovementCommand::WalkLeft { edge_behavior }
+            if center_x <= left_limit + AUTONOMOUS_WALK_EDGE_GUARD_PX =>
+        {
+            CompanionMovementCommand::WalkRight { edge_behavior }
+        }
+        CompanionMovementCommand::WalkRight { edge_behavior }
+            if center_x >= right_limit - AUTONOMOUS_WALK_EDGE_GUARD_PX =>
+        {
+            CompanionMovementCommand::WalkLeft { edge_behavior }
+        }
+        _ => command,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompanionPhysicsBodyConfig {
@@ -596,21 +637,37 @@ impl CompanionPhysicsBindings {
                         companion_id: companion_id.to_owned(),
                     }
                 })?;
-                let owns_current_monitor = physics.latest_world_snapshot().is_some_and(|world| {
-                    world.surfaces.iter().any(|surface| {
-                        surface.id == surface_id
-                            && surface.surface_kind == SurfaceKind::DesktopFloor
-                            && surface.owner_entity_id.is_some()
-                    })
+                let resolved_walk = physics.latest_world_snapshot().and_then(|world| {
+                    world
+                        .surfaces
+                        .iter()
+                        .find(|surface| {
+                            surface.id == surface_id
+                                && surface.surface_kind == SurfaceKind::DesktopFloor
+                                && surface.owner_entity_id.is_some()
+                        })
+                        .map(|surface| {
+                            inward_autonomous_floor_walk(
+                                command,
+                                surface,
+                                body.position.x,
+                                body.collider.half_extents.width,
+                            )
+                        })
                 });
-                if !owns_current_monitor {
+                let Some(walk_command) = resolved_walk else {
                     return Err(
                         CompanionPhysicsBindingError::AutonomousActionRequiresCurrentMonitorSurface {
                             companion_id: companion_id.to_owned(),
                         },
                     );
+                };
+                if walk_command != command {
+                    println!(
+                        "[kernel] [physics] autonomous-floor-edge-inward original={command:?} applied={walk_command:?}"
+                    );
                 }
-                self.enqueue_autonomous_floor_walk(companion_id, command, physics)
+                self.enqueue_autonomous_floor_walk(companion_id, walk_command, physics)
             }
             CompanionMovementCommand::ClimbUp => {
                 let binding = self.binding(companion_id).ok_or_else(|| {
@@ -2595,4 +2652,85 @@ fn env_f32(name: &str, default: f32) -> f32 {
         .and_then(|value| value.trim().parse().ok())
         .filter(|value: &f32| value.is_finite() && *value > 0.0)
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod autonomous_edge_patrol_tests {
+    use super::*;
+
+    fn monitor_floor(left: f32, right: f32) -> SurfaceDescriptor {
+        SurfaceDescriptor {
+            id: SurfaceId::new(),
+            provider_id: "test.autonomous-edge-patrol".to_owned(),
+            owner_entity_id: Some(WorldEntityId::new()),
+            surface_kind: SurfaceKind::DesktopFloor,
+            geometry: SurfaceGeometry::Segment {
+                start: Point2::new(left, 700.0),
+                end: Point2::new(right, 700.0),
+            },
+            orientation: Orientation::Horizontal,
+            normal: Vector2::new(0.0, -1.0),
+            capabilities: SurfaceCapabilities::LANDABLE.union(SurfaceCapabilities::WALKABLE),
+            stability: ocp_shared_types::SurfaceStability::Static,
+            motion_binding: None,
+            attachment_points: Vec::new(),
+            tags: Vec::new(),
+            revision: 1,
+        }
+    }
+
+    #[test]
+    fn reverses_outward_patrol_before_physics_without_changing_walk_policy() {
+        let floor = monitor_floor(0.0, 1_000.0);
+        let left = CompanionMovementCommand::WalkLeft {
+            edge_behavior: WalkEdgeBehavior::StopAtEdge,
+        };
+        let right = CompanionMovementCommand::WalkRight {
+            edge_behavior: WalkEdgeBehavior::StopAtEdge,
+        };
+        assert_eq!(
+            inward_autonomous_floor_walk(left, &floor, 65.0, 64.0),
+            right
+        );
+        assert_eq!(
+            inward_autonomous_floor_walk(right, &floor, 935.0, 64.0),
+            left
+        );
+        assert_eq!(
+            inward_autonomous_floor_walk(left, &floor, 500.0, 64.0),
+            left
+        );
+        assert_eq!(
+            inward_autonomous_floor_walk(right, &floor, 500.0, 64.0),
+            right
+        );
+        // The floor can live at negative monitor coordinates.
+        let left_monitor = monitor_floor(-1_920.0, 0.0);
+        assert_eq!(
+            inward_autonomous_floor_walk(left, &left_monitor, -1_854.0, 64.0),
+            right
+        );
+    }
+
+    #[test]
+    fn never_redirects_on_non_desktop_surfaces_or_without_safe_room() {
+        let left = CompanionMovementCommand::WalkLeft {
+            edge_behavior: WalkEdgeBehavior::StopAtEdge,
+        };
+        let mut app_window = monitor_floor(0.0, 1_000.0);
+        app_window.surface_kind = SurfaceKind::WindowTop;
+        assert_eq!(
+            inward_autonomous_floor_walk(left, &app_window, 65.0, 64.0),
+            left
+        );
+        let narrow_floor = monitor_floor(0.0, 132.0);
+        assert_eq!(
+            inward_autonomous_floor_walk(left, &narrow_floor, 64.0, 64.0),
+            left
+        );
+        assert_eq!(
+            inward_autonomous_floor_walk(left, &monitor_floor(0.0, 1_000.0), f32::NAN, 64.0),
+            left
+        );
+    }
 }

@@ -6,10 +6,23 @@ use ocp_llm_router::OsKeystoreCredentialStore;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-const MAX_REQUEST_BYTES: u64 = 8_192;
+const MAX_REQUEST_BYTES: u64 = if cfg!(feature = "agent-task-preview") {
+    16_384
+} else {
+    8_192
+};
 const MAX_CREDENTIAL_LENGTH: usize = 4_096;
 const MAX_REPLAY_IDS: usize = 256;
-const PROVIDER_IDS: [&str; 2] = ["openai-compatible", "gemini-cloud"];
+const PROVIDER_IDS: [&str; 4] = [
+    "openai-compatible",
+    "gemini-cloud",
+    "chatgpt-plan",
+    "openai-realtime",
+];
+
+fn default_operation() -> String {
+    "store".to_owned()
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,9 +31,14 @@ struct BrokerRequest {
     #[serde(rename = "requestId")]
     request_id: String,
     capability: String,
+    #[serde(default = "default_operation")]
+    operation: String,
     #[serde(rename = "providerId")]
     provider_id: String,
-    credential: String,
+    #[serde(default)]
+    credential: Option<String>,
+    #[serde(rename = "accountBinding", default)]
+    account_binding: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -84,14 +102,16 @@ impl ReplayWindow {
     }
 }
 
-fn process_request<F>(
+fn process_request<S, D>(
     bytes: &mut Vec<u8>,
     session_capability: &str,
     replay: &mut ReplayWindow,
-    mut store: F,
+    mut store: S,
+    mut delete: D,
 ) -> Vec<u8>
 where
-    F: FnMut(&str, &str) -> Result<(), ()>,
+    S: FnMut(&str, &str) -> Result<(), ()>,
+    D: FnMut(&str) -> Result<(), ()>,
 {
     let parsed = serde_json::from_slice::<BrokerRequest>(bytes);
     bytes.zeroize();
@@ -106,10 +126,11 @@ where
     };
 
     let request_id = request.request_id.clone();
-    let response = if request.version != 1
-        || !valid_capability(&request.capability)
-        || !constant_time_equal(&request.capability, session_capability)
-    {
+    let authenticated = request.version == 1
+        && valid_capability(&request.capability)
+        && constant_time_equal(&request.capability, session_capability);
+    let valid_provider = PROVIDER_IDS.contains(&request.provider_id.as_str());
+    let response = if !authenticated {
         BrokerResponse {
             version: 1,
             request_id: &request_id,
@@ -130,8 +151,52 @@ where
             ok: false,
             code: "replayed-request",
         }
-    } else if !PROVIDER_IDS.contains(&request.provider_id.as_str())
-        || !safe_credential(&request.credential)
+    } else if cfg!(all(windows, feature = "agent-task-preview"))
+        && request.operation == "seal-agent-notes"
+    {
+        #[cfg(all(windows, feature = "agent-task-preview"))]
+        {
+            let sealed = if request.provider_id == "agent-meeting-notes" {
+                request.account_binding.as_deref().and_then(|account| {
+                    request
+                        .credential
+                        .as_deref()
+                        .filter(|notes| {
+                            notes.len() <= 6000 && !notes.is_empty() && !notes.contains('\0')
+                        })
+                        .and_then(|notes| crate::agent_dpapi::protect_notes(notes, account).ok())
+                })
+            } else {
+                None
+            };
+            let reply = match sealed {
+                Some(value) => serde_json::json!({
+                    "version":1,"requestId":request_id,
+                    "ok":true,"code":"sealed","protectedNotes":value
+                }),
+                None => serde_json::json!({
+                    "version":1,"requestId":request_id,
+                    "ok":false,"code":"invalid-request"
+                }),
+            };
+            request.capability.zeroize();
+            if let Some(credential) = request.credential.as_mut() {
+                credential.zeroize();
+            }
+            return serde_json::to_vec(&reply).unwrap_or_default();
+        }
+        #[cfg(not(all(windows, feature = "agent-task-preview")))]
+        {
+            BrokerResponse {
+                version: 1,
+                request_id: &request_id,
+                ok: false,
+                code: "invalid-request",
+            }
+        }
+    } else if request.account_binding.is_some()
+        || !valid_provider
+        || !matches!(request.operation.as_str(), "store" | "delete")
     {
         BrokerResponse {
             version: 1,
@@ -139,23 +204,62 @@ where
             ok: false,
             code: "invalid-request",
         }
-    } else if store(&request.provider_id, &request.credential).is_ok() {
-        BrokerResponse {
-            version: 1,
-            request_id: &request_id,
-            ok: true,
-            code: "stored",
+    } else if request.operation == "delete" {
+        if request.credential.is_some() {
+            BrokerResponse {
+                version: 1,
+                request_id: &request_id,
+                ok: false,
+                code: "invalid-request",
+            }
+        } else if delete(&request.provider_id).is_ok() {
+            BrokerResponse {
+                version: 1,
+                request_id: &request_id,
+                ok: true,
+                code: "deleted",
+            }
+        } else {
+            BrokerResponse {
+                version: 1,
+                request_id: &request_id,
+                ok: false,
+                code: "keystore-unavailable",
+            }
+        }
+    } else if request.credential.as_deref().is_some_and(safe_credential) {
+        if store(
+            &request.provider_id,
+            request.credential.as_deref().unwrap_or_default(),
+        )
+        .is_ok()
+        {
+            BrokerResponse {
+                version: 1,
+                request_id: &request_id,
+                ok: true,
+                code: "stored",
+            }
+        } else {
+            BrokerResponse {
+                version: 1,
+                request_id: &request_id,
+                ok: false,
+                code: "keystore-unavailable",
+            }
         }
     } else {
         BrokerResponse {
             version: 1,
             request_id: &request_id,
             ok: false,
-            code: "keystore-unavailable",
+            code: "invalid-request",
         }
     };
     request.capability.zeroize();
-    request.credential.zeroize();
+    if let Some(credential) = request.credential.as_mut() {
+        credential.zeroize();
+    }
     serde_json::to_vec(&response).unwrap_or_default()
 }
 
@@ -194,13 +298,42 @@ mod platform {
                     let Ok(mut connection) = connection else {
                         continue;
                     };
+                    // Framed request ends with LF (never inside JSON strings,
+                    // which escape newlines). Do not wait for a Windows pipe
+                    // half-close: closing one direction can disconnect BOTH
+                    // directions before the broker writes its DPAPI reply.
+                    // Legacy EOF-delimited client input is also tolerated.
                     let mut bytes = Vec::new();
-                    if (&mut connection)
-                        .take(MAX_REQUEST_BYTES + 1)
-                        .read_to_end(&mut bytes)
-                        .is_err()
-                        || bytes.len() as u64 > MAX_REQUEST_BYTES
-                    {
+                    let mut buffer = [0_u8; 4096];
+                    let mut valid_frame = false;
+                    loop {
+                        match connection.read(&mut buffer) {
+                            Ok(0) => {
+                                valid_frame = !bytes.is_empty();
+                                break;
+                            }
+                            Ok(n) => {
+                                bytes.extend_from_slice(&buffer[..n]);
+                                if bytes.len() as u64 > MAX_REQUEST_BYTES {
+                                    break;
+                                }
+                                if bytes.last() == Some(&b'\n') {
+                                    bytes.pop();
+                                    valid_frame = true;
+                                    break;
+                                }
+                            }
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::BrokenPipe
+                                    && !bytes.is_empty() =>
+                            {
+                                valid_frame = true;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if !valid_frame || bytes.len() as u64 > MAX_REQUEST_BYTES {
                         bytes.zeroize();
                         continue;
                     }
@@ -211,6 +344,11 @@ mod platform {
                         |provider_id, credential| {
                             OsKeystoreCredentialStore::new("ocp-ai-provider")
                                 .set(provider_id, credential)
+                                .map_err(|_| ())
+                        },
+                        |provider_id| {
+                            OsKeystoreCredentialStore::new("ocp-ai-provider")
+                                .delete(provider_id)
                                 .map_err(|_| ())
                         },
                     );
@@ -285,6 +423,125 @@ mod tests {
         .into_bytes()
     }
 
+    fn delete_request(capability: &str, request_id: &str, provider_id: &str) -> Vec<u8> {
+        serde_json::json!({
+            "version": 1,
+            "requestId": request_id,
+            "capability": capability,
+            "operation": "delete",
+            "providerId": provider_id,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[cfg(all(windows, feature = "agent-task-preview"))]
+    #[test]
+    fn real_node_to_native_broker_pipe_dpapi_interoperability() {
+        use std::process::Command;
+        let cap = "a".repeat(64);
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let pipe = format!("ocp-credential-{suffix}");
+        let _broker = CredentialBroker::start(pipe.clone(), cap.clone())
+            .expect("Trusted Native credential broker must bind");
+        let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../release/Test-OcpAgentNotesNativeBrokerClient.js");
+        let run = Command::new("node")
+            .arg(script)
+            .env("OCP_TEST_BROKER_PIPE", &pipe)
+            .env("OCP_TEST_BROKER_CAPABILITY", &cap)
+            .output()
+            .expect("Node test client unavailable");
+        assert!(
+            run.status.success(),
+            "Authenticating to owner-only private pipe failed; code={:?}; stderr={}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let protected = std::str::from_utf8(&run.stdout).unwrap();
+        assert!(!protected.contains("disposable Thai meeting"));
+        assert_eq!(
+            crate::agent_dpapi::decrypt_notes(protected, &"a".repeat(64))
+                .unwrap()
+                .as_str(),
+            "Summary: disposable Thai meeting / ตรวจสอบการผลิต",
+        );
+    }
+
+    #[cfg(all(windows, feature = "agent-task-preview"))]
+    #[test]
+    fn agent_notes_sealed_only_through_authenticated_replay_checked_broker() {
+        let cap = "a".repeat(64);
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let raw = "Summary: disposable Thai meeting / ตรวจสอบการผลิต";
+        let payload = serde_json::json!({
+            "version":1,"requestId":request_id,
+            "capability":cap,"operation":"seal-agent-notes",
+            "providerId":"agent-meeting-notes","credential":raw,
+            "accountBinding":"a".repeat(64),
+        });
+        let mut replay = ReplayWindow::new();
+        let mut bytes = serde_json::to_vec(&payload).unwrap();
+        let response = process_request(&mut bytes, &cap, &mut replay, |_, _| Err(()), |_| Err(()));
+        assert!(
+            bytes.iter().all(|byte| *byte == 0),
+            "inbound buffer must be zeroized"
+        );
+        let result: serde_json::Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(result["code"], "sealed");
+        assert_eq!(result["ok"], true);
+        assert!(!String::from_utf8_lossy(&response).contains(raw));
+        let ciphertext = result["protectedNotes"].as_str().unwrap();
+        assert_eq!(
+            crate::agent_dpapi::decrypt_notes(ciphertext, &"a".repeat(64))
+                .unwrap()
+                .as_str(),
+            raw
+        );
+        let mut replay_bytes = serde_json::to_vec(&payload).unwrap();
+        let rejected = process_request(
+            &mut replay_bytes,
+            &cap,
+            &mut replay,
+            |_, _| Err(()),
+            |_| Err(()),
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&rejected).unwrap()["code"],
+            "replayed-request"
+        );
+        let mut forged = payload.clone();
+        forged["requestId"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+        forged["capability"] = serde_json::json!("b".repeat(64));
+        let mut forged_bytes = serde_json::to_vec(&forged).unwrap();
+        let denied = process_request(
+            &mut forged_bytes,
+            &cap,
+            &mut replay,
+            |_, _| Err(()),
+            |_| Err(()),
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&denied).unwrap()["code"],
+            "authentication-failed"
+        );
+        let mut invalid = payload.clone();
+        invalid["requestId"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+        invalid["providerId"] = serde_json::json!("openai-realtime");
+        let mut invalid_bytes = serde_json::to_vec(&invalid).unwrap();
+        let denied = process_request(
+            &mut invalid_bytes,
+            &cap,
+            &mut replay,
+            |_, _| Err(()),
+            |_| Err(()),
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&denied).unwrap()["code"],
+            "invalid-request"
+        );
+    }
+
     #[test]
     fn stores_allowlisted_credentials_and_never_echoes_secret_or_capability() {
         let capability = "a".repeat(64);
@@ -300,6 +557,7 @@ mod tests {
                 assert_eq!(credential, "test-secret");
                 Ok(())
             },
+            |_| Ok(()),
         );
         let text = String::from_utf8(response).expect("response is utf8");
         assert!(text.contains("\"code\":\"stored\""));
@@ -352,10 +610,16 @@ mod tests {
             ),
         ] {
             let mut input = request(&presented, &request_id, provider, &credential);
-            let response = process_request(&mut input, &capability, &mut replay, |_, _| {
-                stored += 1;
-                Ok(())
-            });
+            let response = process_request(
+                &mut input,
+                &capability,
+                &mut replay,
+                |_, _| {
+                    stored += 1;
+                    Ok(())
+                },
+                |_| Ok(()),
+            );
             assert!(String::from_utf8(response).unwrap().contains(expected));
         }
         assert_eq!(stored, 1);
@@ -373,8 +637,13 @@ mod tests {
         })
         .to_string()
         .into_bytes();
-        let missing_response =
-            process_request(&mut missing, &capability, &mut replay, |_, _| Ok(()));
+        let missing_response = process_request(
+            &mut missing,
+            &capability,
+            &mut replay,
+            |_, _| Ok(()),
+            |_| Ok(()),
+        );
         assert!(String::from_utf8(missing_response)
             .unwrap()
             .contains("invalid-request"));
@@ -385,11 +654,43 @@ mod tests {
             "openai-compatible",
             "test-key",
         );
-        let failure_response =
-            process_request(&mut failing, &capability, &mut replay, |_, _| Err(()));
+        let failure_response = process_request(
+            &mut failing,
+            &capability,
+            &mut replay,
+            |_, _| Err(()),
+            |_| Ok(()),
+        );
         assert!(String::from_utf8(failure_response)
             .unwrap()
             .contains("keystore-unavailable"));
+    }
+
+    #[test]
+    fn chatgpt_plan_access_token_can_be_deleted_without_echoing_secret_state() {
+        let capability = "e".repeat(64);
+        let mut replay = ReplayWindow::new();
+        let mut deleted_provider = String::new();
+        let mut input = delete_request(
+            &capability,
+            &uuid::Uuid::now_v7().to_string(),
+            "chatgpt-plan",
+        );
+        let response = process_request(
+            &mut input,
+            &capability,
+            &mut replay,
+            |_, _| panic!("delete request must not invoke store"),
+            |provider| {
+                deleted_provider = provider.to_owned();
+                Ok(())
+            },
+        );
+        let text = String::from_utf8(response).expect("response utf8");
+        assert_eq!(deleted_provider, "chatgpt-plan");
+        assert!(text.contains("\"code\":\"deleted\""));
+        assert!(!text.contains(&capability));
+        assert!(input.iter().all(|byte| *byte == 0));
     }
 
     #[cfg(windows)]

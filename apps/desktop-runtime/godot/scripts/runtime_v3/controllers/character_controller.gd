@@ -18,6 +18,9 @@ var presentation_canonical_seen: bool = false
 const DRAG_COMMIT_HOLD_TIMEOUT_MS: int = 2000
 const IDLE_RENDER_MAX_FPS: int = 30
 const ACTIVE_RENDER_MAX_FPS: int = 60
+# Keep the active cadence through normal patrol rest (up to 30s) plus
+# cooldown (up to 8s). Only a genuinely quiet period releases to 30 FPS.
+const ACTIVE_RENDER_RELEASE_HOLD_MS: int = 45000
 const DRAG_EDGE_PREFETCH_DISTANCE: float = 176.0
 
 var presentation_drag_commit_pending: bool = false
@@ -76,6 +79,7 @@ var teleport_visual_tween: Tween
 var presentation_size_scale: float = 1.0
 var pending_presentation_size_scale: float = -1.0
 var runtime_frame_budget: int = 0
+var frame_budget_last_activity_ms: int = -1
 
 
 func bind_character(character_host: Control, character_sprite: AnimatedSprite2D) -> void:
@@ -101,9 +105,11 @@ func start() -> void:
 	_render_log("controller-start", _render_snapshot())
 	event_bus.subscribe(&"character.loaded", Callable(self, "_on_character_loaded"))
 	event_bus.subscribe(&"character.position_restore_requested", Callable(self, "_on_restore_requested"))
-	event_bus.subscribe(&"character.presentation_state", Callable(self, "_on_presentation_state"))
+	# Native Host is registered during service startup. Apply the canonical
+	# visual pose before its movement dispatch, regardless of registration order.
+	event_bus.subscribe_first(&"character.presentation_state", Callable(self, "_on_presentation_state"))
 	event_bus.subscribe(&"character.native_surface_ready", Callable(self, "_on_native_surface_ready"))
-	event_bus.subscribe(&"character.physics_moved", Callable(self, "_on_physics_moved"))
+	event_bus.subscribe_first(&"character.physics_moved", Callable(self, "_on_physics_moved"))
 	event_bus.subscribe(&"animation.finished", Callable(self, "_on_animation_finished"))
 	event_bus.subscribe(&"animation.started", Callable(self, "_on_animation_started"))
 	event_bus.subscribe(&"character.appear_requested", Callable(self, "_on_appear_requested"))
@@ -143,12 +149,42 @@ func stop() -> void:
 	set_process(false)
 
 
-func _sync_runtime_frame_budget() -> void:
-	var active_render := dragging \
+static func resolve_runtime_frame_budget(active_render: bool, last_active_ms: int, now_ms: int) -> int:
+	if active_render:
+		return ACTIVE_RENDER_MAX_FPS
+	# Keep 60 FPS through short stationary physics snaps and animation gaps,
+	# then release to the idle cap when genuinely quiet.
+	if last_active_ms >= 0 and now_ms >= last_active_ms and 	now_ms - last_active_ms < ACTIVE_RENDER_RELEASE_HOLD_MS:
+		return ACTIVE_RENDER_MAX_FPS
+	return IDLE_RENDER_MAX_FPS
+
+
+func _runtime_render_active() -> bool:
+	# Native mouse ownership is independent from Godot's local dragging bit.
+	# Maintain full cadence throughout native drag, release and commit.
+	return dragging \
+		or native_drag_visual_active \
+		or drag_finish_in_progress \
+		or presentation_drag_commit_pending \
 		or physics_target_active \
+		or teleport_visual_pending \
+		or (is_instance_valid(sprite) and sprite.is_playing() and physics_last_animation in [&"land", &"climb_top"]) \
 		or lifecycle_animation != &"" \
 		or physics_last_movement_state != "stationary"
-	var desired := ACTIVE_RENDER_MAX_FPS if active_render else IDLE_RENDER_MAX_FPS
+
+
+func _sync_runtime_frame_budget() -> void:
+	var active_render := _runtime_render_active()
+	var now_ms := Time.get_ticks_msec()
+	if active_render:
+		frame_budget_last_activity_ms = now_ms
+	var desired := resolve_runtime_frame_budget(active_render, frame_budget_last_activity_ms, now_ms)
+	# QA A/B only: distinguish idle 30/60 switching from sprite/IPC hitches.
+	# Keep native production frame-budget hysteresis unchanged.
+	if OS.get_environment("OCP_QA_FORCE_60_FPS") == "1" \
+	and context != null \
+	and bool(context.runtime_config.get("native_presentation_enabled", false)):
+		desired = ACTIVE_RENDER_MAX_FPS
 	if runtime_frame_budget == desired:
 		return
 	runtime_frame_budget = desired
@@ -190,14 +226,30 @@ func _process(delta: float) -> void:
 	if not physics_target_active or dragging or not is_instance_valid(host):
 		return
 
-	var weight: float = 1.0 - exp(-physics_interpolation_rate * delta)
-	host.position = host.position.lerp(physics_target_position, weight)
-	if host.position.distance_to(physics_target_position) <= PHYSICS_ARRIVAL_EPSILON:
-		host.position = physics_target_position
-		physics_target_active = false
+	_advance_physics_target(delta)
 
-	_update_position_context()
-	event_bus.publish(&"click_through.refresh_requested", {})
+
+func _advance_physics_target(delta: float) -> void:
+	var trace := OS.get_environment("OCP_QA_BRIDGE_TRACE") == "1"
+	var started := Time.get_ticks_usec() if trace else 0
+	var previous_position := host.position
+	var weight: float = 1.0 - exp(-physics_interpolation_rate * delta)
+	var next_position := previous_position.lerp(physics_target_position, weight)
+	if next_position.distance_to(physics_target_position) <= PHYSICS_ARRIVAL_EPSILON:
+		next_position = physics_target_position
+		physics_target_active = false
+	var local_changed := previous_position != next_position
+	if local_changed:
+		host.position = next_position
+	var native_enabled := bool(context.runtime_config.get("native_presentation_enabled", false))
+	# Native HWND owns desktop movement. Its Godot-local host often stays at
+	# (0,0), so update the actual canonical desktop position but do not rebuild
+	# an unchanged local click-through polygon for every solver packet.
+	_update_position_context(native_enabled and not local_changed)
+	if not native_enabled or local_changed:
+		event_bus.publish(&"click_through.refresh_requested", {})
+	if trace:
+		_qa_report_movement_stage("interpolation", started)
 
 
 func handle_input(event: InputEvent) -> void:
@@ -323,6 +375,7 @@ func _on_character_drag_started(payload: Dictionary) -> void:
 	if str(payload.get("source", "")) != "native-host":
 		return
 	native_drag_visual_active = true
+	_sync_runtime_frame_budget()
 	_play_drag_hold_visual()
 
 
@@ -489,6 +542,73 @@ func _schedule_canonical_animation_prefetch(
 	_schedule_animation_prefetch(candidate, "drag-release:%s" % movement_state)
 
 
+# Readiness is for voluntary patrol only, never drag/gravity/native placement.
+# Select exactly the canonical authored directional clip, without flipping the
+# visible idle sprite. Existing character-generation checks fence the worker.
+func prepare_autonomous_walk(direction: String) -> String:
+	if not is_instance_valid(sprite) or sprite.sprite_frames == null:
+		return "pending"
+	var previous_flip := sprite.flip_h
+	var candidates: Array[StringName] = []
+	# The Kernel may reverse an outward patrol at the floor edge. Prepare
+	# both authored directions in the existing temporary prefetch allowance.
+	# A generic walk is deduplicated; no synthetic mirroring of authored art.
+	for facing in [direction, "right" if direction == "left" else "left"]:
+		var velocity := Vector2(-1.0 if facing == "left" else 1.0, 0.0)
+		var candidate := _resolve_movement_animation("walking", velocity, facing)
+		sprite.flip_h = previous_flip
+		if candidate in [&"", &"idle", &"idle_neutral"]:
+			if facing == direction:
+				return "unavailable"
+			continue
+		if candidate not in candidates:
+			candidates.append(candidate)
+	var service: Variant = services.get("character_service") if is_instance_valid(services) else null
+	for candidate in candidates:
+		if sprite.sprite_frames.has_animation(candidate) and sprite.sprite_frames.get_frame_count(candidate) > 0:
+			continue
+		if service == null or not service.has_method("threaded_animation_decode_enabled") or not service.call("threaded_animation_decode_enabled"):
+			# Legacy renderer keeps its existing synchronous playback path.
+			return "legacy"
+		_schedule_animation_prefetch(candidate, "patrol:before-walk")
+		return "pending"
+	return "ready"
+
+
+# Prepare both possible wall-facing clips: the Kernel selects the wall.
+# Only voluntary climb intents wait; gravity, collision and drag never do.
+func prepare_autonomous_climb(action: String) -> String:
+	if not is_instance_valid(sprite) or sprite.sprite_frames == null:
+		return "pending"
+	var previous_flip := sprite.flip_h
+	var candidates: Array[StringName] = []
+	var velocity := Vector2(0.0, 1.0 if action == "climb-down" else -1.0)
+	for facing in ["left", "right"]:
+		var candidate := _resolve_movement_animation("climbing", velocity, facing)
+		sprite.flip_h = previous_flip
+		if candidate in [&"", &"idle", &"idle_neutral", &"walk"]:
+			return "unavailable"
+		if candidate not in candidates:
+			candidates.append(candidate)
+	# A generic climb has one candidate, leaving room for its neutral Hang
+	# successor within the existing two-pose cache plus temporary allowance.
+	# Short climbs can reach the top before asynchronous Hang decode completes.
+	# Do not add a third candidate for directional climb packages.
+	if action == "climb-up" and candidates.size() == 1:
+		var hang_candidate := _animation_for_role("hang.neutral", &"hang")
+		if hang_candidate not in candidates and hang_candidate not in [&"", &"idle", &"idle_neutral"] and _character_has_animation(hang_candidate):
+			candidates.append(hang_candidate)
+	var service: Variant = services.get("character_service") if is_instance_valid(services) else null
+	for candidate in candidates:
+		if sprite.sprite_frames.has_animation(candidate) and sprite.sprite_frames.get_frame_count(candidate) > 0:
+			continue
+		if service == null or not service.has_method("threaded_animation_decode_enabled") or not service.call("threaded_animation_decode_enabled"):
+			return "legacy"
+		_schedule_animation_prefetch(candidate, "patrol:before-%s" % action)
+		return "pending"
+	return "ready"
+
+
 func _schedule_animation_prefetch(animation_name: StringName, reason: String) -> void:
 	if animation_name == &"" or not is_instance_valid(sprite) or sprite.sprite_frames == null:
 		return
@@ -605,11 +725,13 @@ func _sync_host_to_sprite_visual_bounds(frames: SpriteFrames) -> void:
 		return
 
 	var reference_animation: StringName = sprite.animation
-	# Lifecycle disappear is visual-only. Its dissolve frames intentionally have
-	# changing alpha bounds, so using them as the sprite anchor makes the visual
-	# jump even though canonical desktop feet never moved. Keep the same stable
-	# idle bounds used by the normal character pose.
-	if lifecycle_animation == &"disappear" and frames.has_animation(&"idle"):
+	# The native host owns the HWND placement, so its sprite origin must not
+	# jump when an idle -> climb/hang/fall transition changes alpha bounds.
+	# Keep the same fixed idle reference for every native pose, not only for
+	# disappear. Pose-specific hitboxes/anchors remain separate projections.
+	var native_presentation := context != null \
+		and bool(context.runtime_config.get("native_presentation_enabled", false))
+	if (native_presentation or lifecycle_animation == &"disappear") and frames.has_animation(&"idle"):
 		reference_animation = &"idle"
 	if reference_animation == &"":
 		reference_animation = &"idle"
@@ -652,21 +774,25 @@ func _sync_host_to_sprite_visual_bounds(frames: SpriteFrames) -> void:
 		# the sprite occupies only half of the native surface and its visible feet
 		# appear above the taskbar although Native already landed at rcWork.bottom.
 		var native_size := _native_canvas_size()
-		host.size = native_size
+		if not host.size.is_equal_approx(native_size):
+			host.size = native_size
 		var alpha_rect := _animation_alpha_rect(frames, reference_animation)
 		var scale_abs := Vector2(absf(sprite.scale.x), absf(sprite.scale.y))
+		var target_position: Vector2
 		if alpha_rect.size != Vector2i.ZERO:
 			var alpha_center := Vector2(alpha_rect.position) + Vector2(alpha_rect.size) * 0.5
 			var alpha_bottom := float(alpha_rect.end.y)
-			sprite.position = Vector2(
+			target_position = Vector2(
 				native_size.x * 0.5 - (alpha_center.x - texture_size.x * 0.5) * scale_abs.x,
 				native_size.y - (alpha_bottom - texture_size.y * 0.5) * scale_abs.y
 			)
 		else:
-			sprite.position = Vector2(
+			target_position = Vector2(
 				native_size.x * 0.5,
 				native_size.y - rendered_size.y * 0.5
 			)
+		if not sprite.position.is_equal_approx(target_position):
+			sprite.position = target_position
 	else:
 		host.size = rendered_size
 		sprite.position = rendered_size * 0.5
@@ -687,12 +813,14 @@ func _on_animation_started(payload: Dictionary) -> void:
 		# Kernel-facing flip; explicit left/right artwork and all neutral/emotion
 		# clips preserve the package's original asymmetric costume layout.
 		var started := StringName(str(payload.get("name", "")))
+		var qa_started_us := Time.get_ticks_usec() if OS.get_environment("OCP_QA_PERF_LOG") == "1" else 0
 		_apply_started_animation_facing(started)
 		# AnimationController reapplies per-animation scale. Fit again before
 		# positioning so a larger profile can never clip the head or feet inside
 		# the fixed native render client.
 		_fit_native_render_scale(sprite.sprite_frames)
 		_sync_host_to_sprite_visual_bounds(sprite.sprite_frames)
+		var geometry_us := Time.get_ticks_usec() if qa_started_us > 0 else 0
 		# Lifecycle disappear frames are often intentionally partial/dissolving
 		# sprites. Publishing their alpha bounds as a new native anchor moves the
 		# HWND while the animation is playing, even though canonical desktop feet
@@ -702,6 +830,10 @@ func _on_animation_started(payload: Dictionary) -> void:
 			return
 		_publish_native_visual_hitbox(sprite.sprite_frames)
 		_publish_native_surface_anchor(sprite.sprite_frames)
+		if qa_started_us > 0 and Time.get_ticks_usec() - qa_started_us >= 2000:
+			print("[NativeAnimationTransitionQA] timestamp_ms=%d animation=%s geometry_ms=%.3f publish_ms=%.3f total_ms=%.3f" % [
+				Time.get_ticks_msec(), started, float(geometry_us - qa_started_us) / 1000.0,
+				float(Time.get_ticks_usec() - geometry_us) / 1000.0, float(Time.get_ticks_usec() - qa_started_us) / 1000.0])
 
 
 func _apply_started_animation_facing(started: StringName) -> void:
@@ -1152,7 +1284,22 @@ func _on_presentation_mode_applied(payload: Dictionary) -> void:
 	})
 
 
+func _qa_report_movement_stage(stage: String, started: int) -> void:
+	var elapsed_ms := float(Time.get_ticks_usec() - started) / 1000.0
+	var threshold := 8.0 if OS.get_environment("OCP_QA_DEEP_PROFILE") == "1" else 25.0
+	if elapsed_ms >= threshold:
+		print("[MovementStageQA] timestamp_ms=%d stage=%s state=%s sequence=%d duration_ms=%.3f" % [Time.get_ticks_msec(), stage, physics_last_movement_state, physics_last_sequence, elapsed_ms])
+
+
 func _apply_presentation_state(state: Dictionary, source: String) -> void:
+	var trace := OS.get_environment("OCP_QA_BRIDGE_TRACE") == "1"
+	var started := Time.get_ticks_usec() if trace else 0
+	_apply_presentation_state_inner(state, source)
+	if trace:
+		_qa_report_movement_stage("canonical-apply", started)
+
+
+func _apply_presentation_state_inner(state: Dictionary, source: String) -> void:
 	if not is_instance_valid(host):
 		return
 	if not bool(state.get("accepted", false)):
@@ -1164,6 +1311,8 @@ func _apply_presentation_state(state: Dictionary, source: String) -> void:
 		})
 		return
 
+	var deep_profile := OS.get_environment("OCP_QA_DEEP_PROFILE") == "1"
+	var profile_start := Time.get_ticks_usec() if deep_profile else 0
 	last_presentation_state = state.duplicate(true)
 	last_canonical_desktop_feet = state.get("desktopFeet", Vector2.ZERO)
 
@@ -1201,6 +1350,7 @@ func _apply_presentation_state(state: Dictionary, source: String) -> void:
 		)
 		physics_last_logged_state = movement_state
 
+	var profile_state_done := Time.get_ticks_usec() if deep_profile else 0
 	var overlay_enabled: bool = bool(
 		context.runtime_config.get("overlay_enabled", false)
 	)
@@ -1217,6 +1367,7 @@ func _apply_presentation_state(state: Dictionary, source: String) -> void:
 			if lifecycle_animation != &"disappear":
 				_publish_native_visual_hitbox(sprite.sprite_frames)
 				_publish_native_surface_anchor(sprite.sprite_frames)
+	var profile_geometry_done := Time.get_ticks_usec() if deep_profile else 0
 	if overlay_enabled:
 		_ensure_overlay_screen_for_desktop_point(feet_desktop)
 	var viewport_size: Vector2 = host.get_viewport_rect().size
@@ -1276,6 +1427,7 @@ func _apply_presentation_state(state: Dictionary, source: String) -> void:
 		"resolver_screen": presentation_coordinate_resolver.get("active_debug_screen"),
 	})
 
+	var profile_coordinate_done := Time.get_ticks_usec() if deep_profile else 0
 	presentation_first_state_applied = true
 	pending_restore_desktop_position = null
 	if bool(state.get("snap", false)):
@@ -1289,6 +1441,7 @@ func _apply_presentation_state(state: Dictionary, source: String) -> void:
 		physics_target_position = target
 		physics_target_active = not dragging
 
+	var profile_position_done := Time.get_ticks_usec() if deep_profile else 0
 	var facing: String = str(state.get("facing", "unchanged"))
 	if drag_release_visual_deadline_ms > Time.get_ticks_msec():
 		_schedule_canonical_animation_prefetch(
@@ -1299,8 +1452,10 @@ func _apply_presentation_state(state: Dictionary, source: String) -> void:
 	_apply_physics_animation(
 		movement_state,
 		state.get("velocity", Vector2.ZERO),
-		facing
+		facing,
+		update_kind == "correction" and str(state.get("surfaceKind", "")) == "desktop_floor"
 	)
+	var profile_animation_done := Time.get_ticks_usec() if deep_profile else 0
 	if update_kind == "teleport":
 		_finish_teleport_visual_after_canonical()
 	event_bus.publish(&"character.presentation_applied", {
@@ -1309,6 +1464,19 @@ func _apply_presentation_state(state: Dictionary, source: String) -> void:
 		"revision": state.get("revision", -1),
 		"updateKind": update_kind,
 	})
+	if deep_profile:
+		var profile_end := Time.get_ticks_usec()
+		var total_ms := (profile_end - profile_start) / 1000.0
+		if total_ms >= 8.0:
+			print("[CanonicalApplyBreakdownQA] sequence=%d state=%s update=%s total_ms=%.3f state_ms=%.3f geometry_ms=%.3f coordinate_ms=%.3f position_ms=%.3f animation_ms=%.3f publish_ms=%.3f" % [
+				sequence, movement_state, update_kind, total_ms,
+				(profile_state_done - profile_start) / 1000.0,
+				(profile_geometry_done - profile_state_done) / 1000.0,
+				(profile_coordinate_done - profile_geometry_done) / 1000.0,
+				(profile_position_done - profile_coordinate_done) / 1000.0,
+				(profile_animation_done - profile_position_done) / 1000.0,
+				(profile_end - profile_animation_done) / 1000.0,
+			])
 
 
 func _ensure_overlay_screen_for_desktop_point(desktop_point: Vector2) -> void:
@@ -1361,7 +1529,8 @@ func _prepare_virtual_overlay_drag() -> void:
 func _apply_physics_animation(
 	movement_state: String,
 	velocity: Vector2,
-	facing: String = "unchanged"
+	facing: String = "unchanged",
+	floor_correction: bool = false
 ) -> void:
 	if not is_instance_valid(sprite) or sprite.sprite_frames == null:
 		return
@@ -1383,6 +1552,15 @@ func _apply_physics_animation(
 		physics_last_animation = &""
 		drag_release_visual_deadline_ms = 0
 
+	# Keep an already playing one-shot visible across repeated stationary
+	# snapshots. A new moving state or a drag must still interrupt immediately.
+	if movement_state == "stationary" and physics_last_movement_state == "stationary" \
+	and physics_last_animation in [&"land", &"climb_top"] \
+	and sprite.animation == physics_last_animation and sprite.is_playing() \
+	and sprite.sprite_frames.has_animation(physics_last_animation) \
+	and not sprite.sprite_frames.get_animation_loop(physics_last_animation):
+		return
+
 	var previous_state: String = physics_last_movement_state
 	physics_last_movement_state = movement_state
 	physics_last_velocity = velocity
@@ -1402,6 +1580,10 @@ func _apply_physics_animation(
 	and movement_state != "airborne-falling" \
 	and _character_has_animation(&"land"):
 		transient = &"land"
+	elif previous_state == "hanging" and floor_correction and movement_state == "stationary":
+		# A coalesced landing can skip airborne samples. Never climb onto the floor.
+		if _character_has_animation(&"land"):
+			transient = &"land"
 	elif previous_state == "hanging" \
 	and movement_state != "hanging" \
 	and movement_state != "airborne-rising" \
@@ -1619,6 +1801,10 @@ func _on_animation_finished(payload: Dictionary) -> void:
 
 
 func _on_appear_requested(_payload: Dictionary) -> void:
+	# A restore may be requested by multiple native/tray events in one
+	# lifecycle. Do not restart an already pending or playing one-shot.
+	if lifecycle_animation == &"appear":
+		return
 	_cancel_teleport_visual_transition()
 	if not is_instance_valid(sprite) or sprite.sprite_frames == null:
 		return
@@ -1649,6 +1835,8 @@ func _set_character_surface_visible(visible: bool) -> void:
 
 
 func _on_disappear_requested(_payload: Dictionary) -> void:
+	if lifecycle_animation == &"disappear":
+		return
 	_cancel_teleport_visual_transition()
 	if not is_instance_valid(sprite) or sprite.sprite_frames == null:
 		return
@@ -1848,16 +2036,19 @@ func _get_service(property_name: StringName) -> Variant:
 	return null
 
 
-func _update_position_context() -> void:
+func _update_position_context(skip_unchanged: bool = false) -> void:
 	var desktop_feet: Vector2 = last_canonical_desktop_feet
 	if dragging or last_presentation_state.is_empty():
 		desktop_feet = _local_to_desktop(
 			host.position + Vector2(host.size.x * 0.5, host.size.y)
 		)
+	var mode: Variant = context.window.get("presentation_mode", "debug")
+	if skip_unchanged and context.character.get("position") == host.position and context.character.get("desktop_position") == desktop_feet and context.character.get("presentation_mode") == mode:
+		return
 	context.update_character({
 		"position": host.position,
 		"desktop_position": desktop_feet,
-		"presentation_mode": context.window.get("presentation_mode", "debug"),
+		"presentation_mode": mode,
 	})
 
 

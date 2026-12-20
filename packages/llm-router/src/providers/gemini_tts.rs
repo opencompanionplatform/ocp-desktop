@@ -35,11 +35,14 @@ use crate::adapter::{
 };
 
 const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
-/// Economy default; the 3.1 preview remains an explicit streaming option.
-pub const DEFAULT_MODEL: &str = "gemini-2.5-flash-preview-tts";
-pub const STREAMING_MODEL: &str = "gemini-3.1-flash-tts-preview";
-const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
-static RATE_LIMITED_UNTIL: LazyLock<Mutex<HashMap<String, Instant>>> =
+/// Stable quality-first TTS for new installations. Keep old models for rollback.
+pub const DEFAULT_MODEL: &str = "gemini-3.8-flash-tts";
+/// Stable low-latency variant, with 3.1 preview retained for compatibility.
+pub const STREAMING_MODEL: &str = "gemini-3.8-flash-lite-tts";
+pub const LEGACY_STREAMING_MODEL: &str = "gemini-3.1-flash-tts-preview";
+pub const LEGACY_ECONOMY_MODEL: &str = "gemini-2.5-flash-preview-tts";
+const PROVIDER_COOLDOWN: Duration = Duration::from_secs(60);
+static PROVIDER_COOLDOWNS: LazyLock<Mutex<HashMap<String, (Instant, ProviderError)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// A prebuilt voice persona (30 exist, all language-independent — the persona
 /// speaks whatever language the text is in).
@@ -47,29 +50,44 @@ pub const DEFAULT_VOICE: &str = "Kore";
 
 #[must_use]
 pub fn supported_model(value: &str) -> &'static str {
-    if value.trim() == STREAMING_MODEL {
-        STREAMING_MODEL
-    } else {
-        DEFAULT_MODEL
+    match value.trim() {
+        STREAMING_MODEL => STREAMING_MODEL,
+        LEGACY_STREAMING_MODEL => LEGACY_STREAMING_MODEL,
+        LEGACY_ECONOMY_MODEL => LEGACY_ECONOMY_MODEL,
+        _ => DEFAULT_MODEL,
     }
 }
 
 #[must_use]
 pub fn is_streaming_model(value: &str) -> bool {
-    supported_model(value) == STREAMING_MODEL
+    matches!(
+        supported_model(value),
+        STREAMING_MODEL | LEGACY_STREAMING_MODEL
+    )
 }
 
-fn rate_limit_active(model: &str) -> bool {
-    RATE_LIMITED_UNTIL
+fn active_cooldown_error(model: &str) -> Option<ProviderError> {
+    PROVIDER_COOLDOWNS
         .lock()
         .ok()
         .and_then(|deadlines| deadlines.get(model).copied())
-        .is_some_and(|deadline| Instant::now() < deadline)
+        .and_then(|(deadline, error)| (Instant::now() < deadline).then_some(error))
 }
 
-fn mark_rate_limited(model: &str) {
-    if let Ok(mut deadlines) = RATE_LIMITED_UNTIL.lock() {
-        deadlines.insert(model.to_owned(), Instant::now() + RATE_LIMIT_COOLDOWN);
+fn mark_provider_cooldown(model: &str, error: ProviderError) {
+    if !matches!(
+        error,
+        ProviderError::RateLimited
+            | ProviderError::QuotaExceeded
+            | ProviderError::ElevatedErrorRate
+    ) {
+        return;
+    }
+    if let Ok(mut deadlines) = PROVIDER_COOLDOWNS.lock() {
+        deadlines.insert(
+            model.to_owned(),
+            (Instant::now() + PROVIDER_COOLDOWN, error),
+        );
     }
 }
 
@@ -287,14 +305,24 @@ impl GeminiSynthesizer {
         let Some(key) = credential else {
             return Err(ProviderError::Unreachable);
         };
-        if rate_limit_active(&self.model) {
-            eprintln!("[gemini-tts] provider cooldown active after short-term rate limit");
-            return Err(ProviderError::RateLimited);
+        if let Some(error) = active_cooldown_error(&self.model) {
+            eprintln!("[gemini-tts] provider cooldown active: {error:?}");
+            return Err(error);
         }
         let url = format!("{}/interactions", self.base_url.trim_end_matches('/'));
         let mut body = request_body(&self.model, text, &self.voice);
         if let Value::Object(ref mut object) = body {
             object.insert("stream".to_owned(), Value::Bool(true));
+            // Stable 3.8 streaming returns headerless L16. Explicitly pin the
+            // format so Windows and Godot never interpret a WAV header as PCM.
+            if is_stable_model(&self.model) {
+                object.insert(
+                    "response_format".to_owned(),
+                    serde_json::json!({
+                        "type": "audio", "mime_type": "audio/l16", "sample_rate": FALLBACK_RATE_HZ
+                    }),
+                );
+            }
         }
         let mut response = self
             .agent
@@ -313,9 +341,7 @@ impl GeminiSynthesizer {
             let body = response.body_mut().read_to_string().unwrap_or_default();
             let json = serde_json::from_str::<Value>(&body).ok();
             let provider_error = classify_provider_error(status.as_u16(), json.as_ref());
-            if provider_error == ProviderError::RateLimited {
-                mark_rate_limited(&self.model);
-            }
+            mark_provider_cooldown(&self.model, provider_error);
             let message = json
                 .as_ref()
                 .and_then(|json| find_error_message(json).map(str::to_owned))
@@ -358,12 +384,14 @@ impl GeminiSynthesizer {
                     .is_some_and(|kind| kind == "error")
                 {
                     let provider_error = classify_provider_error(429, Some(&event));
-                    if provider_error == ProviderError::RateLimited {
-                        mark_rate_limited(&self.model);
-                    }
+                    mark_provider_cooldown(&self.model, provider_error);
                     return Err(provider_error);
                 }
-                if let Some(audio) = decode_interaction_stream_audio(&event)? {
+                if let Some(audio) =
+                    decode_interaction_stream_audio(&event).inspect_err(|error| {
+                        mark_provider_cooldown(&self.model, *error);
+                    })?
+                {
                     saw_audio = true;
                     on_audio(&audio)?;
                 }
@@ -383,12 +411,14 @@ impl GeminiSynthesizer {
                     .is_some_and(|kind| kind == "error")
                 {
                     let provider_error = classify_provider_error(429, Some(&event));
-                    if provider_error == ProviderError::RateLimited {
-                        mark_rate_limited(&self.model);
-                    }
+                    mark_provider_cooldown(&self.model, provider_error);
                     return Err(provider_error);
                 }
-                if let Some(audio) = decode_interaction_stream_audio(&event)? {
+                if let Some(audio) =
+                    decode_interaction_stream_audio(&event).inspect_err(|error| {
+                        mark_provider_cooldown(&self.model, *error);
+                    })?
+                {
                     saw_audio = true;
                     on_audio(&audio)?;
                 }
@@ -397,6 +427,7 @@ impl GeminiSynthesizer {
         if saw_audio {
             Ok(())
         } else {
+            mark_provider_cooldown(&self.model, ProviderError::ElevatedErrorRate);
             Err(ProviderError::ElevatedErrorRate)
         }
     }
@@ -433,9 +464,9 @@ impl Synthesizer for GeminiSynthesizer {
         let Some(key) = credential else {
             return Err(ProviderError::Unreachable);
         };
-        if rate_limit_active(&self.model) {
-            eprintln!("[gemini-tts] provider cooldown active after short-term rate limit");
-            return Err(ProviderError::RateLimited);
+        if let Some(error) = active_cooldown_error(&self.model) {
+            eprintln!("[gemini-tts] provider cooldown active: {error:?}");
+            return Err(error);
         }
 
         let url = format!("{}/interactions", self.base_url.trim_end_matches('/'));
@@ -463,9 +494,7 @@ impl Synthesizer for GeminiSynthesizer {
         if !status.is_success() {
             let json = serde_json::from_str::<Value>(&body).ok();
             let provider_error = classify_provider_error(status.as_u16(), json.as_ref());
-            if provider_error == ProviderError::RateLimited {
-                mark_rate_limited(&self.model);
-            }
+            mark_provider_cooldown(&self.model, provider_error);
             let message = json
                 .as_ref()
                 .and_then(|json| find_error_message(json).map(str::to_owned))
@@ -483,11 +512,15 @@ impl Synthesizer for GeminiSynthesizer {
         }
         let json: Value = serde_json::from_str(&body).map_err(|_| {
             eprintln!("[gemini-tts] response was not valid JSON");
+            mark_provider_cooldown(&self.model, ProviderError::ElevatedErrorRate);
             ProviderError::ElevatedErrorRate
         })?;
-        let (audio, rate, is_wav) = extract_audio(&json)?;
+        let (audio, rate, is_wav) = extract_audio(&json).inspect_err(|error| {
+            mark_provider_cooldown(&self.model, *error);
+        })?;
         if audio.is_empty() {
             eprintln!("[gemini-tts] provider returned an empty audio payload");
+            mark_provider_cooldown(&self.model, ProviderError::ElevatedErrorRate);
             return Err(ProviderError::ElevatedErrorRate);
         }
 
@@ -495,6 +528,7 @@ impl Synthesizer for GeminiSynthesizer {
             let duration_ms = ocp_os_tts::wav_duration_ms(&audio).unwrap_or(0);
             if duration_ms == 0 {
                 eprintln!("[gemini-tts] provider returned a zero-duration WAV payload");
+                mark_provider_cooldown(&self.model, ProviderError::ElevatedErrorRate);
                 return Err(ProviderError::ElevatedErrorRate);
             }
             return Ok(Synthesized {
@@ -513,14 +547,24 @@ impl Synthesizer for GeminiSynthesizer {
     }
 }
 
-/// Current single-speaker Interactions API body. Follow Google's documented
-/// TTS request shape exactly: select audio output and let the model choose its
-/// native PCM representation. The returned audio bytes are already suitable
-/// for writing directly as 24 kHz / 16-bit / mono PCM.
+fn is_stable_model(model: &str) -> bool {
+    matches!(model, DEFAULT_MODEL | STREAMING_MODEL)
+}
+
+/// Gemini 3.8 expects structured text input and returns a complete RIFF WAV
+/// for unary requests. Legacy preview models still use the flat input string.
 fn request_body(model: &str, text: &str, voice: &str) -> Value {
+    let input = if is_stable_model(model) {
+        serde_json::json!([{
+            "type": "user_input",
+            "content": [{ "type": "text", "text": text }]
+        }])
+    } else {
+        serde_json::json!(text)
+    };
     serde_json::json!({
         "model": model,
-        "input": text,
+        "input": input,
         "response_format": { "type": "audio" },
         "generation_config": { "speech_config": [{ "voice": voice }] }
     })
@@ -592,6 +636,7 @@ fn classify_provider_error(status: u16, value: Option<&Value>) -> ProviderError 
         }
         _ => match status {
             401 | 403 => ProviderError::AuthFailed,
+            400 | 404 | 422 => ProviderError::InvalidRequest,
             429 => ProviderError::RateLimited,
             _ => ProviderError::ElevatedErrorRate,
         },
@@ -771,22 +816,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn economy_is_default_and_only_the_allowlisted_quality_model_streams() {
-        assert_eq!(DEFAULT_MODEL, "gemini-2.5-flash-preview-tts");
+    fn stable_38_is_default_with_explicit_low_latency_and_legacy_rollback() {
+        assert_eq!(DEFAULT_MODEL, "gemini-3.8-flash-tts");
         assert_eq!(supported_model("unknown"), DEFAULT_MODEL);
         assert!(!is_streaming_model(DEFAULT_MODEL));
         assert!(is_streaming_model(STREAMING_MODEL));
+        assert!(is_streaming_model(LEGACY_STREAMING_MODEL));
+        assert_eq!(supported_model(LEGACY_ECONOMY_MODEL), LEGACY_ECONOMY_MODEL);
     }
 
     #[test]
-    fn rate_limit_cooldown_is_scoped_per_model() {
-        mark_rate_limited(STREAMING_MODEL);
-        assert!(rate_limit_active(STREAMING_MODEL));
-        assert!(!rate_limit_active(DEFAULT_MODEL));
-        if let Ok(mut deadlines) = RATE_LIMITED_UNTIL.lock() {
+    fn http_429_rate_limit_and_400_invalid_request_are_distinguished() {
+        assert_eq!(
+            classify_provider_error(429, None),
+            ProviderError::RateLimited
+        );
+        // The newer main classifier keeps invalid requests separate from
+        // transient provider outages; do not regress this behavior.
+        assert_eq!(
+            classify_provider_error(400, None),
+            ProviderError::InvalidRequest
+        );
+        let quota = serde_json::json!({"error": {"code": "quota_exceeded"}});
+        assert_eq!(
+            classify_provider_error(429, Some(&quota)),
+            ProviderError::QuotaExceeded
+        );
+    }
+
+    #[test]
+    fn provider_cooldown_is_scoped_per_model_and_preserves_reason() {
+        mark_provider_cooldown(STREAMING_MODEL, ProviderError::RateLimited);
+        assert_eq!(
+            active_cooldown_error(STREAMING_MODEL),
+            Some(ProviderError::RateLimited)
+        );
+        assert_eq!(active_cooldown_error(DEFAULT_MODEL), None);
+
+        mark_provider_cooldown(DEFAULT_MODEL, ProviderError::ElevatedErrorRate);
+        assert_eq!(
+            active_cooldown_error(DEFAULT_MODEL),
+            Some(ProviderError::ElevatedErrorRate)
+        );
+
+        if let Ok(mut deadlines) = PROVIDER_COOLDOWNS.lock() {
             deadlines.clear();
         }
-        assert!(!rate_limit_active(STREAMING_MODEL));
+        assert_eq!(active_cooldown_error(STREAMING_MODEL), None);
+        assert_eq!(active_cooldown_error(DEFAULT_MODEL), None);
     }
 
     #[test]
@@ -853,21 +930,40 @@ mod tests {
     }
 
     #[test]
-    fn interactions_request_uses_documented_audio_schema_for_both_tts_models() {
+    fn interactions_request_uses_stable_38_schema_and_keeps_legacy_rollback() {
         for model in [STREAMING_MODEL, DEFAULT_MODEL] {
             let body = request_body(model, "สวัสดี", "Kore");
             assert_eq!(body["model"], model);
-            assert_eq!(body["input"], "สวัสดี");
+            assert_eq!(body["input"][0]["type"], "user_input");
+            assert_eq!(body["input"][0]["content"][0]["text"], "สวัสดี");
             assert_eq!(body["response_format"]["type"], "audio");
-            assert!(
-                body["response_format"].get("mime_type").is_none(),
-                "Gemini TTS docs use response_format.type=audio without forcing a MIME"
-            );
+            assert!(body["response_format"].get("mime_type").is_none());
             assert_eq!(
                 body["generation_config"]["speech_config"][0]["voice"],
                 "Kore"
             );
         }
+        let rollback = request_body(LEGACY_ECONOMY_MODEL, "สวัสดี", "Kore");
+        assert_eq!(rollback["input"], "สวัสดี");
+    }
+
+    #[test]
+    fn stable_38_unary_wav_is_not_wrapped_twice() {
+        let wav = pcm_to_wav(&vec![0u8; 48_000], 24_000, 1, 16);
+        let json = serde_json::json!({
+            "steps": [{
+                "type": "model_output",
+                "content": [{
+                    "type": "audio",
+                    "data": base64::engine::general_purpose::STANDARD.encode(&wav),
+                    "mime_type": "audio/wav"
+                }]
+            }]
+        });
+        let (audio, _, is_wav) = extract_audio(&json).expect("stable WAV");
+        assert!(is_wav);
+        assert_eq!(audio, wav);
+        assert_eq!(ocp_os_tts::wav_duration_ms(&audio), Some(1000));
     }
 
     #[test]
@@ -943,6 +1039,34 @@ mod tests {
         let json =
             serde_json::json!({ "candidates": [{ "content": { "parts": [{ "text": "oops" }] } }] });
         assert_eq!(extract_audio(&json), Err(ProviderError::ElevatedErrorRate));
+    }
+
+    #[test]
+    fn tts_rejects_invalid_model_or_request_separately_from_outage() {
+        assert_eq!(
+            classify_provider_error(400, None),
+            ProviderError::InvalidRequest
+        );
+        assert_eq!(
+            classify_provider_error(404, None),
+            ProviderError::InvalidRequest
+        );
+        assert_eq!(
+            classify_provider_error(422, None),
+            ProviderError::InvalidRequest
+        );
+        assert_eq!(
+            classify_provider_error(401, None),
+            ProviderError::AuthFailed
+        );
+        assert_eq!(
+            classify_provider_error(429, None),
+            ProviderError::RateLimited
+        );
+        assert_eq!(
+            classify_provider_error(500, None),
+            ProviderError::ElevatedErrorRate
+        );
     }
 
     #[test]

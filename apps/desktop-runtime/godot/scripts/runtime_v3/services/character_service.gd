@@ -3,10 +3,25 @@ class_name RuntimeV3CharacterService
 ## Character-domain service. Controllers never read package files.
 
 const LAZY_ANIMATION_CACHE_LIMIT := 2
+# Opt-in x64 QA retains a few more recently used atlases for patrol/climb/fall.
+# Source baseline and production retain 2. Bound by both clip count and
+# estimated unique atlas memory; never keep decoded CPU Images here.
+const QA_ANIMATION_CACHE_LIMIT_MAX := 4
+const QA_ANIMATION_ATLAS_BUDGET_BYTES := 256 * 1024 * 1024
+# Cache verified GPU sheets across logical clip evictions, not just clip names.
+# Six typical 48MB movement atlases plus idle fit below the bounded 320MB cap.
+# CPU Images are never retained; the cache contains ImageTexture + alpha bounds.
+const SHEET_ATLAS_CACHE_BUDGET_BYTES := 320 * 1024 * 1024
+const SHEET_ATLAS_CACHE_LIMIT := 8
+# Keep only small per-frame alpha rectangles, never decoded Image/GPU atlases.
+# This removes repeated expensive get_region/get_used_rect scans after LRU evictions.
+const MAX_SHEET_ALPHA_CACHE_ENTRIES := 32
+const SpriteDecodeWorker = preload("res://scripts/runtime_v3/services/sprite_sheet_decode_worker.gd")
 const PackageVerification = preload("res://scripts/runtime/packages/installed_package_verification.gd")
 const MAX_ANIMATION_THUMBNAIL_DIMENSION := 256
 const MAX_ANIMATION_THUMBNAIL_PNG_BYTES := 49_152
-const PREVIEW_PAYLOAD_CACHE_VERSION := 2
+const PreviewDecodeBudget = preload("res://scripts/runtime_v3/services/preview_decode_budget.gd")
+const PREVIEW_PAYLOAD_CACHE_VERSION := 4
 const PREVIEW_PAYLOAD_CACHE_DIR := "user://cache/preview-payload-v2"
 const PREVIEW_PAYLOAD_DISK_CACHE_BYTES := 128 * 1024 * 1024
 const MAX_PREVIEW_CACHE_FILE_BYTES := 12 * 1024 * 1024
@@ -18,6 +33,18 @@ var lazy_entry: Dictionary = {}
 var lazy_asset_hashes: Dictionary = {}
 var lazy_managed := false
 var lazy_animation_order: Array[StringName] = []
+var sheet_alpha_cache: Dictionary = {}
+var sheet_alpha_cache_order: Array[String] = []
+var sheet_atlas_cache: Dictionary = {}
+var sheet_atlas_cache_order: Array[String] = []
+var sheet_atlas_cache_bytes := 0
+var _async_thread: Thread = null
+var _async_worker: RefCounted = null
+var _async_request: Dictionary = {}
+var _async_ready_sheet: Dictionary = {}
+var _async_generation := 0
+var _stopping := false
+var _initial_decode_thread: Thread = null
 # Runtime-internal trust snapshot for the currently active package. Managed Store
 # packages are immutable after installation, so preview/library code may reuse
 # this snapshot during the same Runtime session instead of repeating native
@@ -25,9 +52,25 @@ var lazy_animation_order: Array[StringName] = []
 var active_verified_package_info: Dictionary = {}
 
 func load_active_character(package_info: Dictionary) -> Dictionary:
+	var prepared := _prepare_active_character(package_info)
+	if not bool(prepared.get("ok", false)):
+		return prepared
+	var frames_started := Time.get_ticks_msec()
+	var frames := _build_sprite_frames_after_verification(prepared.root, prepared.entry, prepared.names, prepared.managed, prepared.hashes)
+	return _finish_active_character(prepared, frames, Time.get_ticks_msec() - frames_started)
+
+
+func _prepare_active_character(package_info: Dictionary) -> Dictionary:
 	# A new activation/load attempt invalidates the prior in-memory trust snapshot
 	# until the candidate passes native verification successfully.
 	active_verified_package_info.clear()
+	sheet_alpha_cache.clear()
+	sheet_alpha_cache_order.clear()
+	# Never reuse graphics from a previous character or verification generation.
+	sheet_atlas_cache.clear()
+	sheet_atlas_cache_order.clear()
+	sheet_atlas_cache_bytes = 0
+	_async_generation += 1
 	var load_started := Time.get_ticks_msec()
 	var package_root: String = str(package_info.get("path", ""))
 	var verify_started := Time.get_ticks_msec()
@@ -71,17 +114,25 @@ func load_active_character(package_info: Dictionary) -> Dictionary:
 			initial_names.append(preferred)
 	if initial_names.is_empty() and not animation_names.is_empty():
 		initial_names.append(animation_names[0])
-	var frames_started := Time.get_ticks_msec()
-	var frames: SpriteFrames = _build_sprite_frames_after_verification(
-		package_root,
-		entry,
-		initial_names,
-		managed,
-		asset_hashes
-	)
-	var frames_ms := Time.get_ticks_msec() - frames_started
-	if frames == null:
+	return {"ok": true, "root": package_root, "entry": entry, "manifest": manifest, "managed": managed, "hashes": asset_hashes, "names": initial_names, "animation_names": animation_names, "info": package_info, "verification": verification, "verify_ms": verify_ms, "started": load_started, "generation": _async_generation}
+
+
+func _finish_active_character(prepared: Dictionary, frames: SpriteFrames, frames_ms: int) -> Dictionary:
+	if _stopping or int(prepared.generation) != _async_generation:
+		return {"ok": false, "canceled": true, "error": "stale-character-generation"}
+	if frames == null or frames.get_animation_names().is_empty():
 		return _failure("could not build initial lazy SpriteFrames")
+	var package_root: String = prepared.root
+	var entry: Dictionary = prepared.entry
+	var manifest: Dictionary = prepared.manifest
+	var managed: bool = prepared.managed
+	var asset_hashes: Dictionary = prepared.hashes
+	var initial_names: Array = prepared.names
+	var animation_names: PackedStringArray = prepared.animation_names
+	var package_info: Dictionary = prepared.info
+	var verification: Dictionary = prepared.verification
+	var verify_ms: int = prepared.verify_ms
+	var load_started: int = prepared.started
 
 	lazy_package_root = package_root
 	lazy_entry = entry.duplicate(true)
@@ -147,6 +198,95 @@ func load_active_character(package_info: Dictionary) -> Dictionary:
 	])
 	event_bus.publish(&"character.loaded", result)
 	return result
+
+
+# Native cold-start uses one CPU decoder at a time and commits each distinct
+# initial sheet on a separate frame. Synchronous activation remains compatible.
+func load_initial_character_async(package_info: Dictionary) -> Dictionary:
+	if _stopping:
+		return {"ok": false, "canceled": true, "error": "stopping"}
+	if _initial_decode_thread != null or _async_thread != null:
+		return load_active_character(package_info)
+	var prepared := _prepare_active_character(package_info)
+	if not bool(prepared.get("ok", false)):
+		return prepared
+	var started := Time.get_ticks_msec()
+	var generation: int = prepared.generation
+	var entry: Dictionary = prepared.entry
+	var sprites: Array = entry.get("sprites", [])
+	var animations: Dictionary = entry.get("animations", {})
+	var groups: Dictionary = {}
+	var default_id := ""
+	for sheet_value in sprites:
+		if sheet_value is Dictionary and not str(sheet_value.get("id", "")).is_empty():
+			default_id = str(sheet_value.get("id"))
+			break
+	for logical_name in prepared.names:
+		var source := _resolve_animation_source(entry, str(logical_name))
+		var clip: Variant = animations.get(source, {})
+		if source.is_empty() or not clip is Dictionary:
+			continue
+		var sprite_id := str(clip.get("sprite", default_id))
+		if sprite_id.is_empty():
+			sprite_id = default_id
+		if not groups.has(sprite_id):
+			groups[sprite_id] = []
+		groups[sprite_id].append(logical_name)
+	# Preserve legacy import compatibility for unsupported/unusual layouts.
+	if groups.is_empty():
+		var legacy := _build_sprite_frames_after_verification(prepared.root, entry, prepared.names, prepared.managed, prepared.hashes)
+		return _finish_active_character(prepared, legacy, Time.get_ticks_msec() - started)
+	var combined := SpriteFrames.new()
+	combined.remove_animation(&"default")
+	var decoded_sheets := 0
+	for sprite_id in groups:
+		if _stopping or generation != _async_generation:
+			return {"ok": false, "canceled": true, "error": "stale-character-generation"}
+		var sheet: Dictionary = {}
+		for sheet_value in sprites:
+			if sheet_value is Dictionary and str(sheet_value.get("id", "")) == sprite_id:
+				sheet = sheet_value
+				break
+		var relative := str(sheet.get("path", "")).replace("\\", "/")
+		var extension := relative.get_extension().to_lower()
+		if relative.is_empty() or extension not in ["png", "webp", "jpg", "jpeg"]:
+			var legacy := _build_sprite_frames_after_verification(prepared.root, entry, prepared.names, prepared.managed, prepared.hashes)
+			return _finish_active_character(prepared, legacy, Time.get_ticks_msec() - started)
+		var frame_size := _vector2i_from(sheet.get("frameSize", [0, 0]), Vector2i.ZERO)
+		var digest := str(prepared.hashes.get(relative, "")).to_lower()
+		var job := {"path": str(prepared.root).path_join(relative), "relative_path": relative, "managed": prepared.managed, "sha256": digest, "frame_size": frame_size}
+		var worker := SpriteDecodeWorker.new()
+		var thread := Thread.new()
+		if thread.start(worker.decode.bind(job), Thread.PRIORITY_LOW) != OK:
+			return _failure("initial sprite worker could not start")
+		_initial_decode_thread = thread
+		while _initial_decode_thread == thread and thread.is_alive():
+			await get_tree().process_frame
+		if _initial_decode_thread != thread:
+			return {"ok": false, "canceled": true, "error": "initial-worker-stopped"}
+		var result: Variant = thread.wait_to_finish()
+		_initial_decode_thread = null
+		if _stopping or generation != _async_generation:
+			return {"ok": false, "canceled": true, "error": "stale-character-generation"}
+		if not result is Dictionary or not bool(result.get("ok", false)):
+			return _failure("initial sprite decode failed: %s" % relative)
+		_async_ready_sheet = result
+		_async_ready_sheet["package_root"] = prepared.root
+		_async_ready_sheet["managed"] = prepared.managed
+		_async_ready_sheet["sha256"] = digest
+		var commit_started := Time.get_ticks_usec()
+		var part := _build_sprite_frames_after_verification(prepared.root, entry, groups[sprite_id], prepared.managed, prepared.hashes)
+		_async_ready_sheet = {}
+		result = null
+		if part == null:
+			return _failure("initial sprite commit failed: %s" % relative)
+		for clip_name in part.get_animation_names():
+			_copy_animation_between(part, combined, StringName(clip_name))
+		decoded_sheets += 1
+		print("[InitialCharacterAsyncQA] sheet=%s commit_ms=%.3f timestamp_ms=%d" % [sprite_id, (Time.get_ticks_usec() - commit_started) / 1000.0, Time.get_ticks_msec()])
+		await get_tree().process_frame
+	print("[InitialCharacterAsyncQA] sheets=%d total_ms=%d" % [decoded_sheets, Time.get_ticks_msec() - started])
+	return _finish_active_character(prepared, combined, Time.get_ticks_msec() - started)
 
 
 func get_active_verified_package_info(package_id: String = "", version: String = "") -> Dictionary:
@@ -250,24 +390,22 @@ func build_preview_thumbnail(package_info: Dictionary) -> Dictionary:
 ## legacy packages without presentation.animationThumbnails explicitly return
 ## no preview rather than doing expensive sprite-sheet work.
 func load_animation_thumbnail_png_bytes(package_info: Dictionary, requested_names: Array) -> Dictionary:
-	var verification := PackageVerification.verify(str(package_info.get("path", "")))
-	if not bool(verification.get("ok", false)):
-		return verification
-	var package_root: String = str(package_info.get("path", ""))
-	var manifest: Dictionary = package_info.get("manifest", {})
-	var entry_rel: String = str(manifest.get("entry", ""))
-	if entry_rel.is_empty() and not package_root.is_empty() \
-	and FileAccess.file_exists(package_root.path_join("character.json")):
-		entry_rel = "character.json"
-	if package_root.is_empty() or entry_rel.is_empty():
-		return {"ok": false, "error": "character package has no thumbnail entry", "thumbnails": {}}
-	var entry_path := package_root.path_join(entry_rel)
-	if not FileAccess.file_exists(entry_path):
-		return {"ok": false, "error": "character thumbnail entry not found", "thumbnails": {}}
-	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(entry_path))
-	if not parsed is Dictionary:
-		return {"ok": false, "error": "invalid character thumbnail entry JSON", "thumbnails": {}}
+	var prepared := _load_preview_entry(package_info)
+	return load_prepared_animation_thumbnail_png_bytes(package_info, requested_names, prepared)
 
+
+# The preview session already owns a verified entry. Do not repeat native
+# verification and parse its metadata for every thumbnail page. Managed
+# thumbnail bytes still have to match the digest in the signed manifest.
+func load_prepared_animation_thumbnail_png_bytes(package_info: Dictionary, requested_names: Array, prepared: Dictionary) -> Dictionary:
+	var package_root: String = str(package_info.get("path", ""))
+	if not bool(prepared.get("ok", false)) or package_root.is_empty() or str(prepared.get("package_root", "")) != package_root:
+		return {"ok": false, "error": "thumbnail snapshot unavailable", "thumbnails": {}}
+	var parsed: Variant = prepared.get("entry", {})
+	if not parsed is Dictionary:
+		return {"ok": false, "error": "invalid thumbnail snapshot", "thumbnails": {}}
+	var managed := bool(prepared.get("managed", false))
+	var hashes: Dictionary = prepared.get("asset_hashes", {})
 	var presentation_value: Variant = parsed.get("presentation", {})
 	var presentation: Dictionary = presentation_value if presentation_value is Dictionary else {}
 	var thumbnail_map_value: Variant = presentation.get("animationThumbnails", {})
@@ -292,12 +430,24 @@ func load_animation_thumbnail_png_bytes(package_info: Dictionary, requested_name
 		var asset_path := package_root.path_join(asset_rel)
 		if not FileAccess.file_exists(asset_path):
 			continue
+		var expected_hash := str(hashes.get(asset_rel, "")).to_lower() if managed else ""
+		if managed and expected_hash.length() != 64:
+			continue
 		if lower.ends_with(".png"):
-			var source_png_bytes := _validated_png_thumbnail_bytes(asset_path)
+			var source_png_bytes := _validated_png_thumbnail_bytes(asset_path, expected_hash)
 			if not source_png_bytes.is_empty():
 				thumbnails[animation_name] = source_png_bytes
 			continue
-		var image := Image.load_from_file(asset_path)
+		var image: Image
+		if managed:
+			var data := FileAccess.get_file_as_bytes(asset_path)
+			if not _thumbnail_digest_matches(data, expected_hash):
+				continue
+			image = Image.new()
+			if image.load_webp_from_buffer(data) != OK:
+				continue
+		else:
+			image = Image.load_from_file(asset_path)
 		if image == null or image.is_empty() \
 		or image.get_width() <= 0 or image.get_height() <= 0 \
 		or image.get_width() > MAX_ANIMATION_THUMBNAIL_DIMENSION \
@@ -309,7 +459,15 @@ func load_animation_thumbnail_png_bytes(package_info: Dictionary, requested_name
 	return {"ok": true, "source": "presentation.animationThumbnails", "thumbnails": thumbnails}
 
 
-func _validated_png_thumbnail_bytes(asset_path: String) -> PackedByteArray:
+func _thumbnail_digest_matches(data: PackedByteArray, expected: String) -> bool:
+	var hasher := HashingContext.new()
+	if hasher.start(HashingContext.HASH_SHA256) != OK:
+		return false
+	hasher.update(data)
+	return hasher.finish().hex_encode() == expected
+
+
+func _validated_png_thumbnail_bytes(asset_path: String, expected_hash: String = "") -> PackedByteArray:
 	var file := FileAccess.open(asset_path, FileAccess.READ)
 	if file == null:
 		return PackedByteArray()
@@ -319,6 +477,8 @@ func _validated_png_thumbnail_bytes(asset_path: String) -> PackedByteArray:
 		return PackedByteArray()
 	var bytes := file.get_buffer(byte_count)
 	file.close()
+	if not expected_hash.is_empty() and not _thumbnail_digest_matches(bytes, expected_hash):
+		return PackedByteArray()
 	var signature := PackedByteArray([137, 80, 78, 71, 13, 10, 26, 10])
 	if bytes.slice(0, 8) != signature or _png_u32_be(bytes, 8) != 13 \
 	or bytes.slice(12, 16).get_string_from_ascii() != "IHDR":
@@ -416,7 +576,9 @@ func prepare_preview_entry(package_info: Dictionary) -> Dictionary:
 	return _load_preview_entry(package_info)
 
 
-func build_preview_animation_payload(package_info: Dictionary, animation_name: String, prepared_entry: Dictionary = {}) -> Dictionary:
+func build_preview_animation_payload(package_info: Dictionary, animation_name: String, prepared_entry: Dictionary = {}, canceled: Callable = Callable()) -> Dictionary:
+	if canceled.is_valid() and bool(canceled.call()):
+		return {"ok": false, "canceled": true}
 	# 384 keeps real high-detail character PNGs under the existing 192 KiB
 	# transport bound while remaining larger than the current preview viewport.
 	const MAX_FRAME_WIDTH := 384
@@ -470,38 +632,52 @@ func build_preview_animation_payload(package_info: Dictionary, animation_name: S
 	var path_parts := relative_path.split("/", false)
 	if relative_path.is_empty() or relative_path.is_absolute_path() or relative_path.contains(":") or path_parts.has(".."):
 		return {"ok": false, "error": "invalid preview sprite path"}
-	var payload_cache_key := _preview_payload_cache_key(package_info, normalized, package_root, relative_path, clip, sprite, loaded)
+	var image_path := package_root.path_join(relative_path)
+	var file := FileAccess.open(image_path, FileAccess.READ)
+	if file == null:
+		return {"ok": false, "error": "preview sprite could not be opened"}
+	var image_length := file.get_length()
+	if image_length <= 0 or image_length > PreviewDecodeBudget.MAX_FILE_BYTES:
+		file.close()
+		return {"ok": false, "error": "preview compressed image exceeds byte budget"}
+	var image_bytes := file.get_buffer(image_length)
+	file.close()
+	if image_bytes.size() != image_length:
+		return {"ok": false, "error": "preview sprite read incomplete"}
+	var extension := relative_path.get_extension().to_lower()
+	var budget := PreviewDecodeBudget.check(image_bytes, extension, sprite.get("frameSize", []))
+	if not bool(budget.get("ok", false)):
+		return budget
+	if canceled.is_valid() and bool(canceled.call()):
+		return {"ok": false, "canceled": true}
+	# Hash and decode the same bounded byte snapshot, including local packages.
+	var hasher := HashingContext.new()
+	hasher.start(HashingContext.HASH_SHA256)
+	hasher.update(image_bytes)
+	var digest := hasher.finish().hex_encode()
+	if bool(loaded.get("managed", false)) and digest != str(loaded.get("asset_hashes", {}).get(relative_path, "")):
+		return {"ok": false, "error": "Preview sprite digest mismatch"}
+	var payload_cache_key := _preview_payload_cache_key(package_info, normalized, relative_path, clip, sprite, digest)
 	if not payload_cache_key.is_empty():
 		var cached_payload := _load_preview_payload_cache(payload_cache_key, normalized)
+		if canceled.is_valid() and bool(canceled.call()):
+			return {"ok": false, "canceled": true}
 		if not cached_payload.is_empty():
 			cached_payload["worker_ms"] = Time.get_ticks_msec() - started_at_msec
 			cached_payload["cache_hit"] = true
 			return cached_payload
-	var image_path := package_root.path_join(relative_path)
-	var atlas: Image
-	if bool(loaded.get("managed", false)):
-		# Decode the same bytes whose hash was checked against the signed snapshot.
-		var image_bytes := FileAccess.get_file_as_bytes(image_path)
-		var hasher := HashingContext.new()
-		hasher.start(HashingContext.HASH_SHA256)
-		hasher.update(image_bytes)
-		if hasher.finish().hex_encode() != str(loaded.get("asset_hashes", {}).get(relative_path, "")):
-			return {"ok": false, "error": "Preview sprite digest mismatch"}
-		atlas = Image.new()
-		var decode_error: Error = ERR_FILE_UNRECOGNIZED
-		match relative_path.get_extension().to_lower():
-			"png": decode_error = atlas.load_png_from_buffer(image_bytes)
-			"webp": decode_error = atlas.load_webp_from_buffer(image_bytes)
-			"jpg", "jpeg": decode_error = atlas.load_jpg_from_buffer(image_bytes)
-			"bmp": decode_error = atlas.load_bmp_from_buffer(image_bytes)
-			"tga": decode_error = atlas.load_tga_from_buffer(image_bytes)
-			"svg": decode_error = atlas.load_svg_from_buffer(image_bytes)
-		if decode_error != OK:
-			return {"ok": false, "error": "Verified preview image could not be decoded"}
-	else:
-		atlas = Image.load_from_file(image_path)
-	if atlas == null or atlas.is_empty():
-		return {"ok": false, "error": "preview sprite could not be decoded"}
+	var atlas := Image.new()
+	var decode_error: Error = ERR_FILE_UNRECOGNIZED
+	match extension:
+		"png": decode_error = atlas.load_png_from_buffer(image_bytes)
+		"webp": decode_error = atlas.load_webp_from_buffer(image_bytes)
+		"jpg", "jpeg": decode_error = atlas.load_jpg_from_buffer(image_bytes)
+		"bmp": decode_error = atlas.load_bmp_from_buffer(image_bytes)
+		"tga": decode_error = atlas.load_tga_from_buffer(image_bytes)
+		"svg": decode_error = atlas.load_svg_from_buffer(budget["svg_bytes"])
+	image_bytes = PackedByteArray()
+	if decode_error != OK or atlas.is_empty() or atlas.get_size() != budget["atlas"]:
+		return {"ok": false, "error": "preview sprite could not be decoded within declared bounds"}
 
 	var frame_width := atlas.get_width()
 	var frame_height := atlas.get_height()
@@ -517,11 +693,17 @@ func build_preview_animation_payload(package_info: Dictionary, animation_name: S
 	if indices.is_empty() or indices.size() > MAX_ANIMATION_FRAMES:
 		return {"ok": false, "error": "preview frame count is outside bounds"}
 
-	var source_frames: Array[Image] = []
+	if canceled.is_valid() and bool(canceled.call()):
+		return {"ok": false, "canceled": true}
+	# Pass 1: retain only rectangles, never one Image per frame.
+	var source_regions: Array[Rect2i] = []
+	var used_by_index: Dictionary = {}
 	var source_used_rects: Array[Rect2i] = []
 	var stable_used_rect := Rect2i()
 	var found_used_pixels := false
 	for raw_index in indices:
+		if canceled.is_valid() and bool(canceled.call()):
+			return {"ok": false, "canceled": true}
 		var frame_index := clampi(int(raw_index), 0, maxi(0, max_frame - 1))
 		var region := Rect2i(
 			(frame_index % columns) * frame_width,
@@ -529,9 +711,14 @@ func build_preview_animation_payload(package_info: Dictionary, animation_name: S
 			frame_width,
 			frame_height
 		)
-		var frame := atlas.get_region(region)
-		source_frames.append(frame)
-		var used := frame.get_used_rect()
+		source_regions.append(region)
+		var used: Rect2i
+		if used_by_index.has(frame_index):
+			used = used_by_index[frame_index]
+		else:
+			var frame := atlas.get_region(region)
+			used = frame.get_used_rect()
+			used_by_index[frame_index] = used
 		source_used_rects.append(used)
 		if used.size.x <= 0 or used.size.y <= 0:
 			continue
@@ -581,8 +768,11 @@ func build_preview_animation_payload(package_info: Dictionary, animation_name: S
 	var output_width := 0
 	var output_height := 0
 	var encoded_bytes := 0
-	for source_frame in source_frames:
-		var output := source_frame.get_region(stable_used_rect)
+	# Pass 2: crop directly from the atlas; only one output Image is live.
+	for region in source_regions:
+		if canceled.is_valid() and bool(canceled.call()):
+			return {"ok": false, "canceled": true}
+		var output := atlas.get_region(Rect2i(region.position + stable_used_rect.position, stable_used_rect.size))
 		if output.get_width() > MAX_FRAME_WIDTH or output.get_height() > MAX_FRAME_HEIGHT:
 			var factor := minf(
 				float(MAX_FRAME_WIDTH) / float(output.get_width()),
@@ -638,30 +828,23 @@ func build_preview_animation_payload(package_info: Dictionary, animation_name: S
 		"runtime_alpha_rects": runtime_alpha_rects,
 		"idle_profile_scale": clampf(float(idle_profile.get("scale", 1.0)), 0.25, 2.0),
 		"encoded_bytes": encoded_bytes,
+		"decoded_working_estimate_bytes": int(budget["estimated_working_bytes"]),
 		"worker_ms": Time.get_ticks_msec() - started_at_msec,
 		"cache_hit": false,
 	}
-	if not payload_cache_key.is_empty():
+	if canceled.is_valid() and bool(canceled.call()):
+		return {"ok": false, "canceled": true}
+	# Cancellable preview workers never publish disk cache entries: a close
+	# can race the last cancellation check and a filesystem write. Disk cache
+	# remains opt-in for non-cancellable explicit callers.
+	if not canceled.is_valid() and not payload_cache_key.is_empty():
 		_store_preview_payload_cache(payload_cache_key, payload)
 	return payload
 
 
-func _preview_payload_cache_key(package_info: Dictionary, animation: String, package_root: String, relative_path: String, clip: Dictionary, sprite: Dictionary, loaded: Dictionary) -> String:
-	var hashes_value: Variant = loaded.get("asset_hashes", {})
-	var hashes: Dictionary = hashes_value if hashes_value is Dictionary else {}
-	var asset_hash := str(hashes.get(relative_path, ""))
-	# Managed Store packages reuse the signed manifest digest. Local/starter
-	# packages do not carry that immutable projection, so derive the same cache
-	# invalidation property from the actual source bytes. Hashing a ~0.5-1 MB
-	# WebP is far cheaper than decoding, cropping and PNG-encoding 32-48 frames.
+func _preview_payload_cache_key(package_info: Dictionary, animation: String, relative_path: String, clip: Dictionary, sprite: Dictionary, asset_hash: String) -> String:
 	if asset_hash.is_empty():
-		var source_bytes := FileAccess.get_file_as_bytes(package_root.path_join(relative_path))
-		if source_bytes.is_empty():
-			return ""
-		var source_hasher := HashingContext.new()
-		source_hasher.start(HashingContext.HASH_SHA256)
-		source_hasher.update(source_bytes)
-		asset_hash = source_hasher.finish().hex_encode()
+		return ""
 	var descriptor := JSON.stringify({
 		"cacheVersion": PREVIEW_PAYLOAD_CACHE_VERSION,
 		"packageId": str(package_info.get("packageId", package_info.get("id", ""))),
@@ -684,6 +867,11 @@ func _preview_payload_cache_path(cache_key: String) -> String:
 
 
 func _load_preview_payload_cache(cache_key: String, animation: String) -> Dictionary:
+	# Large binary Variant payloads require additional peak allocations during
+	# FileAccess.get_var(). Do not deserialize them on production startup: an
+	# exhausted Windows commit limit can terminate the entire OCP process.
+	if OS.get_environment("OCP_PREVIEW_PAYLOAD_DISK_CACHE") != "1":
+		return {}
 	var cache_path := _preview_payload_cache_path(cache_key)
 	if not FileAccess.file_exists(cache_path):
 		return {}
@@ -730,6 +918,10 @@ func _preview_payload_cache_valid(payload: Dictionary, animation: String) -> boo
 
 
 func _store_preview_payload_cache(cache_key: String, payload: Dictionary) -> void:
+	# Keep disk persistence opt-in until cache decoding is redesigned to avoid
+	# large unbounded Variant allocations on low-commit Windows hosts.
+	if OS.get_environment("OCP_PREVIEW_PAYLOAD_DISK_CACHE") != "1":
+		return
 	if cache_key.is_empty() or not _preview_payload_cache_valid(payload, str(payload.get("animation", ""))):
 		return
 	var cache_root := ProjectSettings.globalize_path(PREVIEW_PAYLOAD_CACHE_DIR)
@@ -916,12 +1108,69 @@ func _load_sprite_image_after_verification(
 	return image
 
 
+func _sheet_atlas_cache_key(
+	package_root: String,
+	relative_path: String,
+	sprite_data: Dictionary,
+	managed: bool,
+	asset_hashes: Dictionary
+) -> String:
+	var normalized := relative_path.replace("\\", "/")
+	var absolute_path := package_root.path_join(normalized)
+	if not FileAccess.file_exists(absolute_path):
+		return ""
+	var stamp := str(asset_hashes.get(normalized, "")) if managed \
+		else str(FileAccess.get_modified_time(absolute_path))
+	if stamp.is_empty():
+		return ""
+	# Unmanaged developer fixtures may change without being reinstalled.
+	# Pair their mtime with file length to avoid reusing a previous revision.
+	if not managed:
+		var file := FileAccess.open(absolute_path, FileAccess.READ)
+		if file == null:
+			return ""
+		stamp += ":%d" % file.get_length()
+		file.close()
+	var frame_size: Variant = sprite_data.get("frameSize", [])
+	return "%s|%s|%s|%s|%s" % [
+		package_root, normalized, str(managed), stamp, JSON.stringify(frame_size),
+	]
+
+
+func _get_cached_sheet_atlas(cache_key: String) -> Dictionary:
+	if cache_key.is_empty() or not sheet_atlas_cache.has(cache_key):
+		return {}
+	sheet_atlas_cache_order.erase(cache_key)
+	sheet_atlas_cache_order.append(cache_key)
+	return sheet_atlas_cache[cache_key]
+
+
+func _cache_sheet_atlas(cache_key: String, sheet: Dictionary) -> void:
+	if cache_key.is_empty() or sheet_atlas_cache.has(cache_key):
+		return
+	var size_bytes := int(sheet.get("size_bytes", 0))
+	if size_bytes <= 0 or size_bytes > SHEET_ATLAS_CACHE_BUDGET_BYTES:
+		return
+	sheet_atlas_cache[cache_key] = sheet
+	sheet_atlas_cache_order.append(cache_key)
+	sheet_atlas_cache_bytes += size_bytes
+	# Evict cached references, never force-free a texture still visible in
+	# SpriteFrames. The active renderer owns those refs until clip trim.
+	while sheet_atlas_cache_order.size() > SHEET_ATLAS_CACHE_LIMIT \
+	or sheet_atlas_cache_bytes > SHEET_ATLAS_CACHE_BUDGET_BYTES:
+		var oldest: String = sheet_atlas_cache_order.pop_front()
+		var evicted: Dictionary = sheet_atlas_cache.get(oldest, {})
+		sheet_atlas_cache_bytes = maxi(0, sheet_atlas_cache_bytes - int(evicted.get("size_bytes", 0)))
+		sheet_atlas_cache.erase(oldest)
+
+
 func _build_sprite_frames_after_verification(
 	package_root: String,
 	entry: Dictionary,
 	requested_names: Array,
 	managed: bool,
-	asset_hashes: Dictionary
+	asset_hashes: Dictionary,
+	target_frames: SpriteFrames = null
 ) -> SpriteFrames:
 	var sprite_list: Array = entry.get("sprites", [])
 	if sprite_list.is_empty():
@@ -994,6 +1243,7 @@ func _build_sprite_frames_after_verification(
 				logical_names.append(candidate_name)
 
 	var sheets: Dictionary = {}
+	var qa_sheet_stages := OS.get_environment("OCP_QA_CHARACTER_LOAD_TRACE") == "1"
 	for raw_sprite in sprite_list:
 		if not raw_sprite is Dictionary:
 			continue
@@ -1003,14 +1253,35 @@ func _build_sprite_frames_after_verification(
 		if sprite_id.is_empty() or relative_path.is_empty() or not needed_sprite_ids.has(sprite_id):
 			continue
 
-		var image: Image = _load_sprite_image_after_verification(
-			package_root,
-			relative_path,
-			managed,
-			asset_hashes
-		)
+		# Keep the verified GPU atlas across logical-animation LRU evictions.
+		# This avoids repeating 130-250ms decode and 10-70ms GPU uploads when
+		# patrol cycles through walk -> climb -> hang -> fall -> land.
+		# Previewing a different package must not evict the active companion's
+		# movement sheets. Cache only sheets belonging to the active character.
+		var atlas_key := ""
+		if not lazy_package_root.is_empty() and package_root == lazy_package_root:
+			atlas_key = _sheet_atlas_cache_key(package_root, relative_path, sprite_data, managed, asset_hashes)
+		var atlas_cached := _get_cached_sheet_atlas(atlas_key)
+		if not atlas_cached.is_empty():
+			sheets[sprite_id] = atlas_cached
+			if qa_sheet_stages:
+				print("[CharacterSheetReuse] sprite=%s cache_bytes=%d" % [sprite_id, sheet_atlas_cache_bytes])
+			continue
+
+		var qa_decode_started := Time.get_ticks_usec() if qa_sheet_stages else 0
+		var async_sheet_match := not _async_ready_sheet.is_empty() \
+			and str(_async_ready_sheet.get("package_root", "")) == package_root \
+			and str(_async_ready_sheet.get("relative_path", "")) == relative_path.replace("\\", "/") \
+			and bool(_async_ready_sheet.get("managed", false)) == managed \
+			and (not managed or str(_async_ready_sheet.get("sha256", "")) == str(asset_hashes.get(relative_path.replace("\\", "/"), "")))
+		var image: Image = _async_ready_sheet.get("image", null) if async_sheet_match else null
+		if image == null:
+			image = _load_sprite_image_after_verification(
+				package_root, relative_path, managed, asset_hashes
+			)
 		if image == null or image.is_empty():
 			continue
+		var qa_decode_ms := float(Time.get_ticks_usec() - qa_decode_started) / 1000.0 if qa_sheet_stages else 0.0
 
 		var frame_size_value: Variant = sprite_data.get("frameSize", [])
 		var frame_width: int = image.get_width()
@@ -1025,36 +1296,73 @@ func _build_sprite_frames_after_verification(
 		# resident. CharacterController used to call Texture2D.get_image() for every
 		# frame when an animation started; with a large local LLM loaded this GPU
 		# readback could fail allocations and destabilize the Runtime.
+		var qa_alpha_started := Time.get_ticks_usec() if qa_sheet_stages else 0
+		# Alpha metadata is bound to the file revision and frame geometry. Managed
+		# packages use the verified asset hash; unmanaged packages use mtime and
+		# dimensions. The image is still read/verified on every load.
+		var image_path := package_root.path_join(relative_path.replace("\\", "/"))
+		var cache_stamp := str(asset_hashes.get(relative_path.replace("\\", "/"), "")) if managed \
+			else str(FileAccess.get_modified_time(image_path))
+		var cache_key := "%s|%s|%s|%d|%d|%d|%d" % [
+			package_root, relative_path, cache_stamp,
+			image.get_width(), image.get_height(), frame_width, frame_height
+		]
+		var cached_alpha: Variant = _async_ready_sheet.get("alpha", null) if async_sheet_match \
+			else sheet_alpha_cache.get(cache_key, null)
+		var alpha_cache_hit := cached_alpha is Array and (cached_alpha as Array).size() == columns * rows
 		var frame_alpha_rects: Array[Rect2i] = []
-		for sheet_frame_index in range(columns * rows):
-			var frame_region := Rect2i(
-				(sheet_frame_index % columns) * frame_width,
-				(sheet_frame_index / columns) * frame_height,
-				frame_width,
-				frame_height
-			)
-			var frame_image := image.get_region(frame_region)
-			var used_rect := frame_image.get_used_rect()
-			if used_rect.size != Vector2i.ZERO:
-				used_rect = used_rect.grow(6).intersection(Rect2i(Vector2i.ZERO, Vector2i(frame_width, frame_height)))
-			frame_alpha_rects.append(used_rect)
-		sheets[sprite_id] = {
-			"texture": ImageTexture.create_from_image(image),
+		if alpha_cache_hit:
+			frame_alpha_rects.assign(cached_alpha)
+		else:
+			for sheet_frame_index in range(columns * rows):
+				var frame_region := Rect2i(
+					(sheet_frame_index % columns) * frame_width,
+					(sheet_frame_index / columns) * frame_height,
+					frame_width,
+					frame_height
+				)
+				var frame_image := image.get_region(frame_region)
+				var used_rect := frame_image.get_used_rect()
+				if used_rect.size != Vector2i.ZERO:
+					used_rect = used_rect.grow(6).intersection(Rect2i(Vector2i.ZERO, Vector2i(frame_width, frame_height)))
+				frame_alpha_rects.append(used_rect)
+			sheet_alpha_cache[cache_key] = frame_alpha_rects.duplicate()
+			sheet_alpha_cache_order.append(cache_key)
+			while sheet_alpha_cache_order.size() > MAX_SHEET_ALPHA_CACHE_ENTRIES:
+				sheet_alpha_cache.erase(sheet_alpha_cache_order.pop_front())
+		var qa_alpha_ms := float(Time.get_ticks_usec() - qa_alpha_started) / 1000.0 if qa_sheet_stages else 0.0
+		var qa_upload_started := Time.get_ticks_usec() if qa_sheet_stages else 0
+		var texture := ImageTexture.create_from_image(image)
+		if qa_sheet_stages:
+			print("[CharacterSheetStages] sprite=%s decode_ms=%.2f alpha_ms=%.2f alpha_cached=%s upload_ms=%.2f frames=%d pixel_megabytes=%.2f timestamp_ms=%d" % [
+				sprite_id, qa_decode_ms, qa_alpha_ms, str(alpha_cache_hit),
+				float(Time.get_ticks_usec() - qa_upload_started) / 1000.0,
+				frame_alpha_rects.size(), float(image.get_width()) * float(image.get_height()) * 4.0 / 1048576.0,
+				Time.get_ticks_msec(),
+			])
+		var sheet := {
+			"texture": texture,
 			"frame_width": frame_width,
 			"frame_height": frame_height,
 			"columns": columns,
 			"rows": rows,
 			"frame_alpha_rects": frame_alpha_rects,
+			"size_bytes": image.get_width() * image.get_height() * 4,
 		}
+		sheets[sprite_id] = sheet
+		_cache_sheet_atlas(atlas_key, sheet)
 
 	if sheets.is_empty():
 		return null
 
-	var result := SpriteFrames.new()
-	if result.has_animation("default"):
+	var result := target_frames if target_frames != null else SpriteFrames.new()
+	if target_frames == null and result.has_animation("default"):
 		result.remove_animation("default")
 
 	for logical_name in logical_names:
+		# A resident sibling may currently be playing. Do not remove/re-add it.
+		if result.has_animation(logical_name):
+			continue
 		var source_name := _resolve_animation_source(entry, str(logical_name))
 		if source_name.is_empty():
 			continue
@@ -1076,22 +1384,31 @@ func _build_sprite_frames_after_verification(
 		var frame_indices_value: Variant = clip.get("frames", [0])
 		var frame_indices: Array = frame_indices_value if frame_indices_value is Array else [0]
 		var max_frame: int = int(sheet["columns"]) * int(sheet["rows"])
+		# Views belong to the bounded GPU sheet cache, not a second atlas cache.
+		# They are immutable after construction and shared across logical clips.
+		var views: Dictionary = sheet.get("frame_views", {})
 		for raw_index in frame_indices:
 			var frame_index: int = clampi(int(raw_index), 0, maxi(0, max_frame - 1))
-			var atlas := AtlasTexture.new()
-			atlas.atlas = sheet["texture"]
-			atlas.region = Rect2(
-				(frame_index % int(sheet["columns"])) * int(sheet["frame_width"]),
-				(frame_index / int(sheet["columns"])) * int(sheet["frame_height"]),
-				int(sheet["frame_width"]),
-				int(sheet["frame_height"])
-			)
-			var alpha_rects_value: Variant = sheet.get("frame_alpha_rects", [])
-			if alpha_rects_value is Array and frame_index < (alpha_rects_value as Array).size():
-				var alpha_rect_value: Variant = (alpha_rects_value as Array)[frame_index]
-				if alpha_rect_value is Rect2i:
-					atlas.set_meta(&"ocp_alpha_rect", alpha_rect_value)
+			var atlas: AtlasTexture = views.get(frame_index, null)
+			if atlas == null:
+				atlas = AtlasTexture.new()
+				atlas.atlas = sheet["texture"]
+				atlas.region = Rect2(
+					(frame_index % int(sheet["columns"])) * int(sheet["frame_width"]),
+					(frame_index / int(sheet["columns"])) * int(sheet["frame_height"]),
+					int(sheet["frame_width"]),
+					int(sheet["frame_height"])
+				)
+				var alpha_rects_value: Variant = sheet.get("frame_alpha_rects", [])
+				if alpha_rects_value is Array and frame_index < (alpha_rects_value as Array).size():
+					var alpha_rect_value: Variant = (alpha_rects_value as Array)[frame_index]
+					if alpha_rect_value is Rect2i:
+						atlas.set_meta(&"ocp_alpha_rect", alpha_rect_value)
+				# Bound metadata even for unusual sheets with many tiny frames.
+				if views.size() < 512:
+					views[frame_index] = atlas
 			result.add_frame(logical_name, atlas)
+		sheet["frame_views"] = views
 
 	return result if not result.get_animation_names().is_empty() else null
 
@@ -1118,12 +1435,14 @@ func ensure_animation_loaded(animation_name: StringName, target_frames: SpriteFr
 	# Re-hash only the sprite sheet requested by this animation against the
 	# signed manifest instead of rescanning the entire 60+ file projection.
 	var lazy_started_us := Time.get_ticks_usec()
+	var before := target_frames.get_animation_names()
 	var loaded := _build_sprite_frames_after_verification(
 		lazy_package_root,
 		lazy_entry,
 		[animation_name],
 		lazy_managed,
-		lazy_asset_hashes
+		lazy_asset_hashes,
+		target_frames
 	)
 	var lazy_ms := float(Time.get_ticks_usec() - lazy_started_us) / 1000.0
 	if loaded == null or not loaded.has_animation(animation_name):
@@ -1135,7 +1454,8 @@ func ensure_animation_loaded(animation_name: StringName, target_frames: SpriteFr
 	for loaded_name in loaded.get_animation_names():
 		if loaded_name != animation_name and _animation_sprite_id(loaded_name) != requested_sprite_id:
 			continue
-		_copy_animation_between(loaded, target_frames, loaded_name)
+		if before.has(str(loaded_name)):
+			continue
 		_touch_lazy_animation(loaded_name)
 		shared_loaded += 1
 	print("[CharacterLazyLoad] animation=%s sprite=%s frames=%d shared=%d ms=%.2f" % [
@@ -1170,14 +1490,205 @@ func _publish_animation_load_measurement(
 	})
 
 
+
+# Native presentation uses the already-tested background decoder by default.
+# Explicit QA opt-out keeps a synchronous baseline for diagnostics; overlay and
+# headless paths remain unchanged. GPU texture creation stays on the owner thread.
+func threaded_animation_decode_enabled() -> bool:
+	return OS.get_environment("OCP_QA_ASYNC_SPRITE") != "0" \
+		and context != null \
+		and bool(context.runtime_config.get("native_presentation_enabled", false))
+
+
+func request_animation_async(
+	animation_name: StringName,
+	target_frames: SpriteFrames,
+	active_animation: StringName = &""
+) -> bool:
+	if _stopping:
+		return false
+	if target_frames == null or animation_name == &"":
+		return false
+	if target_frames.has_animation(animation_name):
+		return true
+	# Exactly one CPU worker: do not keep multiple 32-48MB images alive while
+	# the compositor, LLM and voice stack are already resident.
+	if _async_thread != null or _initial_decode_thread != null:
+		return false
+	if lazy_package_root.is_empty() or lazy_entry.is_empty():
+		call_deferred("_notify_async_animation", animation_name, false, "unavailable")
+		return false
+	var sprite_id := _animation_sprite_id(animation_name)
+	var entry_sprites: Array = lazy_entry.get("sprites", [])
+	if sprite_id.is_empty() and not entry_sprites.is_empty() and entry_sprites[0] is Dictionary:
+		sprite_id = str((entry_sprites[0] as Dictionary).get("id", ""))
+	var sheet: Dictionary = {}
+	for sprite_value in entry_sprites:
+		if sprite_value is Dictionary and str(sprite_value.get("id", "")) == sprite_id:
+			sheet = sprite_value
+			break
+	if sheet.is_empty():
+		call_deferred("_notify_async_animation", animation_name, false, "sprite-not-found")
+		return false
+	var relative_path := str(sheet.get("path", "")).replace("\\", "/")
+	# A previous pose can be evicted from SpriteFrames while its verified GPU
+	# sheet remains cached. Rebuild only lightweight AtlasTexture frame views;
+	# do not start another CPU decoder or upload the same 48MB sheet again.
+	var atlas_key := _sheet_atlas_cache_key(lazy_package_root, relative_path, sheet, lazy_managed, lazy_asset_hashes)
+	if not _get_cached_sheet_atlas(atlas_key).is_empty():
+		var cached_ok := ensure_animation_loaded(animation_name, target_frames)
+		call_deferred("_notify_async_animation", animation_name, cached_ok, "resident-sheet-atlas")
+		return false
+	var expected_hash := str(lazy_asset_hashes.get(relative_path, "")).to_lower()
+	var frame_size_value: Variant = sheet.get("frameSize", [])
+	var frame_size := Vector2i.ZERO
+	if frame_size_value is Array and frame_size_value.size() >= 2:
+		frame_size = Vector2i(int(frame_size_value[0]), int(frame_size_value[1]))
+	var job := {
+		"path": lazy_package_root.path_join(relative_path),
+		"relative_path": relative_path,
+		"managed": lazy_managed,
+		"sha256": expected_hash,
+		"frame_size": frame_size,
+	}
+	var worker := SpriteDecodeWorker.new()
+	var thread := Thread.new()
+	var start_error := thread.start(worker.decode.bind(job), Thread.PRIORITY_LOW)
+	if start_error != OK:
+		call_deferred("_notify_async_animation", animation_name, false, "thread-start-failed")
+		return false
+	_async_worker = worker
+	_async_thread = thread
+	_async_request = {
+		"name": animation_name,
+		"frames": target_frames,
+		"active": active_animation,
+		"generation": _async_generation,
+		"root": lazy_package_root,
+		"managed": lazy_managed,
+		"sha256": expected_hash,
+	}
+	set_process(true)
+	return false
+
+
+func _notify_async_animation(name: StringName, ok: bool, reason: String) -> void:
+	if not _stopping and is_instance_valid(event_bus):
+		event_bus.publish(&"character.animation_async_ready", {
+			"name": name, "ok": ok, "reason": reason,
+		})
+
+
+func _process(_delta: float) -> void:
+	if _async_thread == null:
+		set_process(false)
+		return
+	if _async_thread.is_alive():
+		return
+	var result_value: Variant = _async_thread.wait_to_finish()
+	var request := _async_request
+	_async_thread = null
+	_async_worker = null
+	_async_request = {}
+	set_process(false)
+	var name := StringName(request.get("name", ""))
+	var frames_value: Variant = request.get("frames", null)
+	if int(request.get("generation", -1)) != _async_generation \
+	or str(request.get("root", "")) != lazy_package_root:
+		# Active character was swapped; never install old character assets.
+		_notify_async_animation(name, false, "stale-character-generation")
+		return
+	if not frames_value is SpriteFrames or not result_value is Dictionary \
+	or not bool((result_value as Dictionary).get("ok", false)):
+		_notify_async_animation(name, false, "decode-failed")
+		return
+	var target_frames := frames_value as SpriteFrames
+	var result := result_value as Dictionary
+	_async_ready_sheet = result
+	_async_ready_sheet["package_root"] = lazy_package_root
+	_async_ready_sheet["managed"] = lazy_managed
+	_async_ready_sheet["sha256"] = str(request.get("sha256", ""))
+	var started := Time.get_ticks_usec()
+	# Texture/AtlasTexture creation is main-thread only. The expensive file
+	# hashing, image decode and per-frame alpha scanning already finished
+	# entirely on the CPU worker.
+	var ok := ensure_animation_loaded(name, target_frames)
+	_async_ready_sheet = {}
+	if ok:
+		_trim_async_prefetch_memory(target_frames, StringName(request.get("active", "")), name)
+	var commit_ms := float(Time.get_ticks_usec() - started) / 1000.0
+	if OS.get_environment("OCP_QA_CHARACTER_LOAD_TRACE") == "1":
+		print("[CharacterAsyncSheet] name=%s decode_alpha_ms=%.2f main_commit_ms=%.2f ok=%s timestamp_ms=%d" % [
+			name, float(result.get("decode_alpha_ms", 0.0)), commit_ms, str(ok), Time.get_ticks_msec()
+		])
+	_notify_async_animation(name, ok, "background-decoder")
+
+
+func _trim_async_prefetch_memory(frames: SpriteFrames, active: StringName, newest: StringName) -> void:
+	# Leave one temporary extra clip while a predictive pose is waiting for
+	# Physics. The normal playback trim restores the two-animation LRU; here
+	# keep a strict bound without dropping the active/current or newly decoded.
+	var qa_limit := _animation_cache_limit()
+	var tries := lazy_animation_order.size()
+	while (lazy_animation_order.size() > qa_limit + 1 \
+		or (qa_limit > LAZY_ANIMATION_CACHE_LIMIT and _resident_atlas_bytes(frames) > QA_ANIMATION_ATLAS_BUDGET_BYTES)) \
+		and tries > 0:
+		tries -= 1
+		var oldest: StringName = lazy_animation_order.pop_front()
+		if oldest == active or oldest == newest or oldest in [&"idle", &"idle_neutral"]:
+			lazy_animation_order.append(oldest)
+			continue
+		if frames.has_animation(oldest):
+			frames.remove_animation(oldest)
+
+
+func start() -> void:
+	_stopping = false
+
+
+func stop() -> void:
+	if _stopping:
+		return
+	_stopping = true
+	set_process(false)
+	_async_generation += 1
+	# Join while RuntimeApp still owns its service graph, not after engine
+	# teardown starts. Drop any pending SpriteFrames references on the owner.
+	if _initial_decode_thread != null:
+		_initial_decode_thread.wait_to_finish()
+		_initial_decode_thread = null
+	if _async_thread != null:
+		_async_thread.wait_to_finish()
+		_async_thread = null
+	_async_worker = null
+	_async_request.clear()
+	_async_ready_sheet.clear()
+	sheet_atlas_cache.clear()
+	sheet_atlas_cache_order.clear()
+	sheet_atlas_cache_bytes = 0
+	sheet_alpha_cache.clear()
+	sheet_alpha_cache_order.clear()
+	print("[CharacterService] shutdown worker joined")
+
+
+func _exit_tree() -> void:
+	stop()
+
+
 func prefetch_animation(
 	animation_name: StringName,
 	target_frames: SpriteFrames,
 	active_animation: StringName = &"",
 	reason: String = "predictive"
 ) -> bool:
+	if _stopping:
+		return false
 	if target_frames == null or animation_name == &"":
 		return false
+	if threaded_animation_decode_enabled() and not target_frames.has_animation(animation_name):
+		# Predictive prefetch must never do synchronous verification/decode on
+		# the native movement/render loop. It warms CPU assets in background.
+		return request_animation_async(animation_name, target_frames, active_animation)
 	var started_us := Time.get_ticks_usec()
 	var already_resident := target_frames.has_animation(animation_name)
 	var ok := ensure_animation_loaded(animation_name, target_frames)
@@ -1199,6 +1710,38 @@ func prefetch_animation(
 			"loadedAnimations": target_frames.get_animation_names().size(),
 		})
 	return ok
+
+
+static func resolve_qa_animation_cache_limit(raw_value: String) -> int:
+	# Deliberately accept only two QA values, never arbitrary user input.
+	if raw_value == "3":
+		return 3
+	if raw_value == "4":
+		return QA_ANIMATION_CACHE_LIMIT_MAX
+	return LAZY_ANIMATION_CACHE_LIMIT
+
+
+func _animation_cache_limit() -> int:
+	if not threaded_animation_decode_enabled():
+		return LAZY_ANIMATION_CACHE_LIMIT
+	return resolve_qa_animation_cache_limit(OS.get_environment("OCP_QA_ANIMATION_CACHE_LIMIT"))
+
+
+func _resident_atlas_bytes(target_frames: SpriteFrames) -> int:
+	if target_frames == null:
+		return 0
+	var seen: Dictionary = {}
+	var total := 0
+	for clip in target_frames.get_animation_names():
+		if target_frames.get_frame_count(clip) < 1:
+			continue
+		var frame_texture := target_frames.get_frame_texture(clip, 0)
+		var atlas: Texture2D = (frame_texture as AtlasTexture).atlas if frame_texture is AtlasTexture else frame_texture
+		if atlas == null or seen.has(atlas.get_instance_id()):
+			continue
+		seen[atlas.get_instance_id()] = true
+		total += maxi(atlas.get_width(), 1) * maxi(atlas.get_height(), 1) * 4
+	return total
 
 
 func trim_animation_cache(target_frames: SpriteFrames, active_animation: StringName) -> void:
@@ -1226,8 +1769,11 @@ func trim_animation_cache(target_frames: SpriteFrames, active_animation: StringN
 				"name": candidate,
 				"reason": "shared-sprite-superseded",
 			})
+	var qa_limit := _animation_cache_limit()
 	var attempts := lazy_animation_order.size() + 2
-	while lazy_animation_order.size() > LAZY_ANIMATION_CACHE_LIMIT and attempts > 0:
+	while (lazy_animation_order.size() > qa_limit \
+		or (qa_limit > LAZY_ANIMATION_CACHE_LIMIT and _resident_atlas_bytes(target_frames) > QA_ANIMATION_ATLAS_BUDGET_BYTES)) \
+		and attempts > 0:
 		attempts -= 1
 		var candidate: StringName = lazy_animation_order.pop_front()
 		if candidate == active_animation or candidate in [&"idle", &"idle_neutral"]:
@@ -1397,6 +1943,7 @@ func _legacy_soul_profile_from_entry(entry: Dictionary) -> Dictionary:
 		"mode": "legacy-description",
 		"source": "character-presentation",
 		"identity": {"name": str(entry.get("name", "OCP Companion")), "descriptions": descriptions},
+		"relationshipArchetype": "companion",
 		"traits": {
 			"warmth": 0.65,
 			"humor": 0.45,
@@ -1451,11 +1998,15 @@ func _soul_profile_from_package(package_root: String, entry: Dictionary) -> Dict
 	var speaking_raw: Dictionary = speaking_value if speaking_value is Dictionary else {}
 	var behavior_value: Variant = raw.get("behavior", {})
 	var behavior_raw: Dictionary = behavior_value if behavior_value is Dictionary else {}
+	var relationship_archetype := str(raw.get("relationshipArchetype", "companion")).strip_edges().to_lower()
+	if not relationship_archetype in ["desktop-pet", "friend", "assistant", "companion", "mentor", "mascot"]:
+		relationship_archetype = "companion"
 	return {
 		"schema": "soul/1",
 		"mode": str(raw.get("mode", "auto")),
 		"source": str(raw.get("source", "package")),
 		"customText": str(raw.get("customText", "")).strip_edges().left(2400),
+		"relationshipArchetype": relationship_archetype,
 		"identity": {
 			"name": str(identity_raw.get("name", entry.get("name", "OCP Companion"))).strip_edges().left(160),
 			"descriptions": descriptions,

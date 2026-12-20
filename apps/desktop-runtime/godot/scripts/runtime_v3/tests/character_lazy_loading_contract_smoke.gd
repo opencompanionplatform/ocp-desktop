@@ -9,6 +9,10 @@ func _initialize() -> void:
 
 
 func _run() -> void:
+	# Disk preview cache is deliberately off by default in production.
+	# Explicitly opt in for this bounded serialization contract regression.
+	var prior_cache_setting := OS.get_environment("OCP_PREVIEW_PAYLOAD_DISK_CACHE")
+	OS.set_environment("OCP_PREVIEW_PAYLOAD_DISK_CACHE", "1")
 	var holder := Node.new()
 	get_root().add_child(holder)
 	var bus := EventBusScript.new()
@@ -104,6 +108,18 @@ func _run() -> void:
 		and isolated_preview_frames != null \
 		and isolated_preview_frames.has_animation(&"wave") \
 		and isolated_preview_frames.get_animation_names().size() == 1
+	# Deterministic cancellation before work, and during a cold frame loop.
+	var cancel_immediate := service.build_preview_animation_payload(package_info, "wave", prepared_preview, func() -> bool: return true)
+	var checks := [0]
+	var cache_before_cancel := OS.get_environment("OCP_PREVIEW_PAYLOAD_DISK_CACHE")
+	OS.set_environment("OCP_PREVIEW_PAYLOAD_DISK_CACHE", "0")
+	var cancel_mid := service.build_preview_animation_payload(package_info, "wave", prepared_preview, func() -> bool:
+		checks[0] += 1
+		return checks[0] >= 4
+	)
+	OS.set_environment("OCP_PREVIEW_PAYLOAD_DISK_CACHE", cache_before_cancel)
+	var preview_cancel_ok: bool = bool(cancel_immediate.get("canceled", false)) and bool(cancel_mid.get("canceled", false)) and not bool(cancel_mid.get("ok", true)) and checks[0] >= 4
+	print("[PreviewCancellation] immediate=", cancel_immediate, " mid=", cancel_mid, " checks=", checks[0], " ok=", preview_cancel_ok)
 	var encoded_preview_thread := Thread.new()
 	var encoded_preview_start := encoded_preview_thread.start(
 		Callable(service, "build_preview_animation_payload").bind(
@@ -138,6 +154,8 @@ func _run() -> void:
 		and str(legacy_static_preview.get("source", "")) == "idle-fallback"
 
 	var initial := service.build_sprite_frames(root, entry, [&"idle", &"appear"])
+	if initial == null:
+		print("[CharacterLazyLoading] initial-build-failed verification=", CharacterServiceScript.PackageVerification.verify(root))
 	var initial_ok := initial != null \
 		and initial.has_animation(&"idle") \
 		and initial.has_animation(&"appear") \
@@ -220,6 +238,17 @@ func _run() -> void:
 		var up_texture := shared_frames.get_frame_texture(&"climb_up", 0)
 		shared_atlas_reused = ready_texture is AtlasTexture and up_texture is AtlasTexture \
 			and (ready_texture as AtlasTexture).atlas == (up_texture as AtlasTexture).atlas
+	# Logical clip eviction must not release a verified GPU sheet. Re-requesting
+	# the same sheet must reuse the exact ImageTexture (no decode/upload).
+	var climb_atlas_before: Texture2D = (shared_frames.get_frame_texture(&"climb_ready", 0) as AtlasTexture).atlas if shared_atlas_reused else null
+	if shared_atlas_reused:
+		shared_frames.remove_animation(&"climb_ready")
+		shared_frames.remove_animation(&"climb_up")
+	service.lazy_entry = shared_entry.duplicate(true)
+	var sheet_reuse_ok := shared_atlas_reused \
+		and service.ensure_animation_loaded(&"climb_ready", shared_frames) \
+		and shared_frames.has_animation(&"climb_up") \
+		and (shared_frames.get_frame_texture(&"climb_ready", 0) as AtlasTexture).atlas == climb_atlas_before
 	service.lazy_entry = entry.duplicate(true)
 
 	# Only managed immutable Store projections may reuse an in-memory trust snapshot.
@@ -255,12 +284,29 @@ func _run() -> void:
 		and is_equal_approx(float(bible_hang_anchor[0]), 0.5) \
 		and is_equal_approx(float(bible_hang_anchor[1]), 0.26)
 
-	var ok := initial_ok and walk_loaded and cache_bounded and active_kept and idle_kept \
+	# Force a real CPU decode request, then stop before owner-side commit.
+	service.sheet_atlas_cache.clear()
+	service.sheet_atlas_cache_order.clear()
+	service.sheet_atlas_cache_bytes = 0
+	service.lazy_package_root = root
+	service.lazy_entry = entry.duplicate(true)
+	service.lazy_managed = false
+	var pending_frames := SpriteFrames.new()
+	service.request_animation_async(&"walk_left", pending_frames)
+	var worker_started := service._async_thread != null
+	service.stop()
+	var shutdown_joined := worker_started and service._async_thread == null \
+		and service._async_worker == null and service._async_request.is_empty() \
+		and not service.is_processing() and not pending_frames.has_animation(&"walk_left")
+	var rejects_after_stop := not service.request_animation_async(&"walk_left", pending_frames) and service._async_thread == null
+	service.stop()
+	print("[CharacterWorkerShutdown] started=", worker_started, " joined=", shutdown_joined, " rejects_after_stop=", rejects_after_stop)
+	var ok := preview_cancel_ok and shutdown_joined and rejects_after_stop and initial_ok and walk_loaded and cache_bounded and active_kept and idle_kept \
 		and fallback_declared and fallback_loaded and predictive_prefetch_ok \
 		and bounded_transition_chain_ok and embedded_thumbnails_ok and legacy_thumbnails_ok \
 		and preview_metadata_ok and isolated_preview_ok and encoded_preview_ok and encoded_preview_cache_hit and legacy_static_preview_ok \
 		and unmanaged_snapshot_rejected and persistent_preview_cache_ok and bible_hang_anchor_ok \
-		and shared_atlas_reused
+		and shared_atlas_reused and sheet_reuse_ok
 	print(
 		"[CharacterLazyLoading] initial=", initial_ok,
 		" walk=", walk_loaded,
@@ -278,8 +324,10 @@ func _run() -> void:
 		" unmanaged_snapshot_rejected=", unmanaged_snapshot_rejected,
 		" persistent_preview_cache=", persistent_preview_cache_ok,
 		" bible_hang_anchor=", bible_hang_anchor_ok,
-		" shared_atlas=", shared_atlas_reused
+		" shared_atlas=", shared_atlas_reused,
+		" sheet_reuse_after_eviction=", sheet_reuse_ok
 	)
 	holder.free()
+	OS.set_environment("OCP_PREVIEW_PAYLOAD_DISK_CACHE", prior_cache_setting)
 	await process_frame
 	quit(0 if ok else 1)

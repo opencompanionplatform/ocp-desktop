@@ -5,7 +5,7 @@ const ProviderScript = preload("res://scripts/runtime_v3/services/openai_compati
 
 class FakeBridge:
 	extends Node
-	signal ai_response_received(message_id: String, text: String, provider_id: String, model: String)
+	signal ai_response_received(message_id: String, text: String, provider_id: String, model: String, semantic_emotion_json: String)
 	signal ai_response_failed(message_id: String, error: String, provider_id: String)
 	var request_args: Dictionary = {}
 	var credential_present := true
@@ -13,7 +13,7 @@ class FakeBridge:
 	func provider_credential_present(provider_id: String) -> bool:
 		return credential_present and provider_id == "openai-compatible"
 
-	func request_cloud_ai(message_id: String, prompt: String, system_prompt: String, provider_id: String, base_url: String, model: String, timeout_seconds: int) -> bool:
+	func request_cloud_ai(message_id: String, prompt: String, system_prompt: String, provider_id: String, base_url: String, model: String, timeout_seconds: int, semantic_emotion_enabled: bool) -> bool:
 		request_args = {
 			"message_id": message_id,
 			"prompt": prompt,
@@ -22,12 +22,14 @@ class FakeBridge:
 			"base_url": base_url,
 			"model": model,
 			"timeout_seconds": timeout_seconds,
+			"semantic_emotion_enabled": semantic_emotion_enabled,
 		}
-		call_deferred("_complete", message_id, provider_id, model)
+		call_deferred("_complete", message_id, provider_id, model, semantic_emotion_enabled)
 		return true
 
-	func _complete(message_id: String, provider_id: String, model: String) -> void:
-		ai_response_received.emit(message_id, "cloud reply", provider_id, model)
+	func _complete(message_id: String, provider_id: String, model: String, semantic_emotion_enabled: bool) -> void:
+		var semantic := JSON.stringify({"schema": "semantic-emotion/1", "emotion": "happy", "intensity": 0.7, "gesture": "wave"}) if semantic_emotion_enabled else ""
+		ai_response_received.emit(message_id, "cloud reply", provider_id, model, semantic)
 
 
 func _initialize() -> void:
@@ -74,10 +76,12 @@ func _run() -> void:
 		and bridge.request_args.get("base_url", "") == "https://example.test/v1" \
 		and bridge.request_args.get("model", "") == "cloud-model" \
 		and bridge.request_args.get("system_prompt", "") == "trusted companion style" \
+		and bool(bridge.request_args.get("semantic_emotion_enabled", false)) \
 		and secure_bridge_ok \
 		and deltas == ["cloud reply"] \
 		and completed.size() == 1 \
-		and completed[0].get("text", "") == "cloud reply"
+		and completed[0].get("text", "") == "cloud reply" \
+		and str((completed[0].get("semantic_emotion", {}) as Dictionary).get("emotion", "")) == "happy"
 
 	bridge.request_args.clear()
 	provider.test_connection()
@@ -87,6 +91,7 @@ func _run() -> void:
 		and bool(connection_results[0].get("ok", false)) \
 		and bridge.request_args.get("prompt", "") == "Reply with OK." \
 		and bridge.request_args.get("system_prompt", "invalid") == "" \
+		and not bool(bridge.request_args.get("semantic_emotion_enabled", true)) \
 		and not bridge.request_args.has("credential") \
 		and bool(provider.status().get("reachable", false))
 

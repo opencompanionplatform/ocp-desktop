@@ -169,6 +169,61 @@ struct RuntimeBody {
     climb_speed: f32,
     hang_speed: f32,
     stop_requested: bool,
+    hang_drop_floor: Option<SurfaceId>,
+}
+
+// The kernel confines monitor hang exits to the owning desktop floor.
+// Catching an intervening window first would trigger an instant floor correction.
+fn monitor_drop_floor(
+    body: &PhysicsBody,
+    top: SurfaceId,
+    world: &impl PhysicsWorldQuery,
+) -> Option<SurfaceId> {
+    use ocp_shared_types::{Orientation, SurfaceCapabilities, SurfaceKind};
+    let surface = world.surface(top)?;
+    if surface.kind != SurfaceKind::MonitorEdge || surface.orientation != Orientation::Horizontal {
+        return None;
+    }
+    let owner = world.surface_owner(top)?;
+    let feet = Point2::new(body.position.x, body.collider.feet_y(body.position));
+    world
+        .candidate_surfaces(feet, Point2::new(feet.x, f32::MAX))
+        .into_iter()
+        .filter(|s| {
+            s.kind == SurfaceKind::DesktopFloor
+                && s.orientation == Orientation::Horizontal
+                && s.capabilities.contains(SurfaceCapabilities::LANDABLE)
+                && s.normal.y < 0.0
+                && s.start.y >= feet.y
+                && feet.x >= s.start.x.min(s.end.x)
+                && feet.x <= s.start.x.max(s.end.x)
+                && world.surface_owner(s.id) == Some(owner)
+        })
+        .min_by(|a, b| a.start.y.total_cmp(&b.start.y))
+        .map(|s| s.id)
+}
+
+struct HangDropWorld<'a, W> {
+    world: &'a W,
+    floor: Option<SurfaceId>,
+}
+
+impl<W: PhysicsWorldQuery> PhysicsWorldQuery for HangDropWorld<'_, W> {
+    fn surface(&self, id: SurfaceId) -> Option<PhysicsSurface> {
+        self.world.surface(id)
+    }
+
+    fn surface_owner(&self, id: SurfaceId) -> Option<ocp_shared_types::WorldEntityId> {
+        self.world.surface_owner(id)
+    }
+
+    fn candidate_surfaces(&self, from: Point2, to: Point2) -> Vec<PhysicsSurface> {
+        let mut surfaces = self.world.candidate_surfaces(from, to);
+        if let Some(id) = self.floor {
+            surfaces.retain(|s| s.id == id);
+        }
+        surfaces
+    }
 }
 
 pub struct DesktopPhysicsRuntime {
@@ -220,6 +275,7 @@ impl DesktopPhysicsRuntime {
                 climb_speed: 0.0,
                 hang_speed: 0.0,
                 stop_requested: false,
+                hang_drop_floor: None,
             },
         );
 
@@ -345,6 +401,7 @@ impl DesktopPhysicsRuntime {
 
         body.id = body_id;
         runtime_body.body = body;
+        runtime_body.hang_drop_floor = None;
         runtime_body.state = state_from_body(&runtime_body.body);
         runtime_body.queued_commands.clear();
         runtime_body.active_walk = None;
@@ -686,13 +743,20 @@ impl DesktopPhysicsRuntime {
                 runtime_body.climb_speed = 0.0;
                 runtime_body.hang_speed = 0.0;
                 runtime_body.stop_requested = false;
+                let drop_world = HangDropWorld {
+                    world,
+                    floor: runtime_body
+                        .hang_drop_floor
+                        .filter(|id| world.surface(*id).is_some()),
+                };
                 let result = self.airborne.step(
                     &mut runtime_body.body,
                     self.fixed_step.step,
-                    world,
+                    &drop_world,
                     &self.physics,
                 );
                 if result.landed {
+                    runtime_body.hang_drop_floor = None;
                     if let Some(surface_id) = result.landed_surface_id {
                         transitions.push(RuntimeTransition::Landed {
                             body_id: runtime_body.body.id,
@@ -799,7 +863,13 @@ fn apply_command(
                 | Err(LedgeTransferError::NoLandableLedge { .. }) => return false,
             }
         }
-        PhysicsCommand::Detach => Some(climb.detach(&mut runtime_body.body)),
+        PhysicsCommand::Detach => {
+            if let AttachmentState::Hanging { attachment } = runtime_body.body.attachment {
+                runtime_body.hang_drop_floor =
+                    monitor_drop_floor(&runtime_body.body, attachment.surface_id, world);
+            }
+            Some(climb.detach(&mut runtime_body.body))
+        }
         PhysicsCommand::Stop => {
             runtime_body.body.velocity = ocp_shared_types::Vector2::ZERO;
             None
@@ -951,6 +1021,9 @@ fn prepare_top_hang_for_climb_down(body: &mut PhysicsBody, world: &impl PhysicsW
     let half_width = body.collider.half_extents.width;
     let epsilon = 1.0_f32;
     let top_y = top_surface.start.y;
+    // Preserve the surface family and owning entity across the corner.
+    // An overlapping application wall is not the continuation of a monitor top.
+    let top_owner = world.surface_owner(top_surface.id);
     let search_from = Point2::new(body.position.x - half_width - epsilon, top_y - epsilon);
     let search_to = Point2::new(body.position.x + half_width + epsilon, top_y + epsilon);
     let candidate = world
@@ -961,6 +1034,18 @@ fn prepare_top_hang_for_climb_down(body: &mut PhysicsBody, world: &impl PhysicsW
                 && surface
                     .capabilities
                     .contains(ocp_shared_types::SurfaceCapabilities::CLIMBABLE)
+                && match top_surface.kind {
+                    ocp_shared_types::SurfaceKind::MonitorEdge => {
+                        surface.kind == ocp_shared_types::SurfaceKind::MonitorEdge
+                    }
+                    ocp_shared_types::SurfaceKind::WindowTop => matches!(
+                        surface.kind,
+                        ocp_shared_types::SurfaceKind::WindowLeft
+                            | ocp_shared_types::SurfaceKind::WindowRight
+                    ),
+                    _ => true,
+                }
+                && top_owner.is_none_or(|owner| world.surface_owner(surface.id) == Some(owner))
                 && (surface.start.y.min(surface.end.y) - top_y).abs() <= epsilon
         })
         .filter_map(|surface| {

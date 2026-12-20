@@ -43,6 +43,7 @@ const OPTIONAL_BEHAVIOR_OWNER := {
 	"climb_ready_right": "physics-directional-derived",
 	"hang_left": "physics-directional-optional",
 	"hang_right": "physics-directional-optional",
+	"hang_traverse": "physics-directional-optional",
 	"drag_hold": "interaction-optional",
 	"drag_release": "interaction-optional",
 }

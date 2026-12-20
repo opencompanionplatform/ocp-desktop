@@ -28,10 +28,23 @@ var _check_in_flight := false
 var _automatic_checks_enabled := false
 var _next_automatic_check_msec := 0
 var _install_on_restart := false
+const StatusProbe = preload("res://scripts/runtime_v3/services/update_status_probe.gd")
+const STATUS_PROBE_INTERVAL_MS := 1000
+const STATUS_PROBE_MAX_AGE_MS := 3000
+var _probe_thread: Thread = null
+var _probe_worker: RefCounted = null
+var _probe_generation := 0
+var _next_probe_ms := 0
+var _probe: Dictionary = {}
+var _presentation_version := ""
 
 
 func start() -> void:
 	_status_path = _configured_status_path()
+	_probe_generation += 1
+	_probe.clear()
+	_next_probe_ms = 0
+	_presentation_version = ""
 	refresh_policy()
 	if is_instance_valid(event_bus):
 		event_bus.subscribe(&"window.exit_requested", Callable(self, "_on_window_exit_requested"))
@@ -49,16 +62,62 @@ func stop() -> void:
 	set_process(false)
 	_check_in_flight = false
 	_next_automatic_check_msec = 0
+	_probe_generation += 1
+	if _probe_thread != null:
+		_probe_thread.wait_to_finish()
+		_probe_thread = null
+	_probe_worker = null
+	_probe.clear()
+
+
+func _exit_tree() -> void:
+	stop()
 
 
 func _process(_delta: float) -> void:
 	_maybe_run_automatic_check()
-	if _status_path.is_empty() or not FileAccess.file_exists(_status_path):
+	_poll_status_probe()
+
+
+func _poll_status_probe() -> void:
+	var now := Time.get_ticks_msec()
+	if _probe_thread != null:
+		if _probe_thread.is_alive():
+			return
+		var result: Variant = _probe_thread.wait_to_finish()
+		_probe_thread = null
+		_probe_worker = null
+		if result is Dictionary and int(result.get("generation", -1)) == _probe_generation:
+			_probe = result
+			var version := str(_probe.get("version", ""))
+			if not version.is_empty():
+				_presentation_version = version
+			_consume_update_status(_probe.get("status", null))
+			# A staged transition changes the artifact path; sample its existence
+			# immediately rather than projecting a result for the previous path.
+			if str(_probe.get("artifact", "")) != _staged_artifact_path:
+				_next_probe_ms = now
+	if now < _next_probe_ms:
 		return
-	var file := FileAccess.open(_status_path, FileAccess.READ)
-	if file == null:
-		return
-	var parsed = JSON.parse_string(file.get_as_text())
+	_next_probe_ms = now + STATUS_PROBE_INTERVAL_MS
+	var job := {
+		"generation": _probe_generation,
+		"started_ms": now,
+		"install_root": OS.get_environment("OCP_UPDATE_INSTALL_ROOT"),
+		"updater": OS.get_environment("OCP_UPDATER_EXE"),
+		"artifact": _staged_artifact_path,
+		"status_path": _status_path,
+		"build_info": OS.get_executable_path().get_base_dir().path_join("BUILD-INFO.json"),
+		"version": _presentation_version,
+	}
+	var worker := StatusProbe.new()
+	var thread := Thread.new()
+	if thread.start(worker.read.bind(job), Thread.PRIORITY_LOW) == OK:
+		_probe_worker = worker
+		_probe_thread = thread
+
+
+func _consume_update_status(parsed: Variant) -> void:
 	if not parsed is Dictionary:
 		return
 	var state := str(parsed.get("state", ""))
@@ -103,6 +162,8 @@ func request_check() -> Dictionary:
 
 
 func _request_check(source: String) -> Dictionary:
+	if _portable_update_requires_manual_install():
+		return _result(false, "Portable mode requires a manual update", -1)
 	if _check_in_flight or _last_state == "checking":
 		return _result(false, "Update check is already running", -1)
 	if can_apply():
@@ -132,6 +193,10 @@ func _request_check(source: String) -> Dictionary:
 	if staging_dir.begins_with("user://"):
 		staging_dir = ProjectSettings.globalize_path(staging_dir)
 	_status_path = _configured_status_path(staging_dir)
+	# Discard reads that were queued before this new updater request.
+	_probe_generation += 1
+	_probe.clear()
+	_next_probe_ms = 0
 	_last_status_signature = ""
 	_staged_artifact_path = ""
 	_staged_version = ""
@@ -167,7 +232,23 @@ func can_check() -> bool:
 	return check_availability_code() == "ready"
 
 
+func _portable_update_requires_manual_install() -> bool:
+	var install_root := OS.get_environment("OCP_UPDATE_INSTALL_ROOT")
+	if install_root.is_empty():
+		return false
+	var data_path := install_root.path_join("Data")
+	return FileAccess.file_exists(install_root.path_join("portable.mode")) \
+		or DirAccess.dir_exists_absolute(data_path) or FileAccess.file_exists(data_path)
+
+
 func check_availability_code() -> String:
+	var updater := OS.get_environment("OCP_UPDATER_EXE")
+	return _availability_for_layout(_portable_update_requires_manual_install(), not updater.is_empty() and FileAccess.file_exists(updater))
+
+
+func _availability_for_layout(portable: bool, updater_present: bool) -> String:
+	if portable:
+		return "portable-manual-update"
 	var channel := _selected_channel()
 	if channel == STABLE_CHANNEL and not _stable_trust_ready():
 		return "stable-trust-pending"
@@ -176,28 +257,54 @@ func check_availability_code() -> String:
 	var public_key := _public_key_for_channel(channel)
 	if manifest_url.is_empty() or key_id.is_empty() or public_key.is_empty() or not manifest_url.begins_with("https://"):
 		return "preview-config-incomplete" if channel == PREVIEW_CHANNEL else "config-incomplete"
-	var updater := OS.get_environment("OCP_UPDATER_EXE")
-	if updater.is_empty() or not FileAccess.file_exists(updater):
+	if not updater_present:
 		return "updater-missing"
 	return "ready"
 
 
 func safe_status() -> Dictionary:
+	# Live command/diagnostic query. Never substitute the presentation cache
+	# for real checks when applying or launching a signed updater.
+	var code := check_availability_code()
+	return _status_projection(_application_version(), code, can_apply())
+
+
+func presentation_status() -> Dictionary:
+	# Owner-thread projection is memory-only. Missing/expired samples disable
+	# actions; the actual commands always recheck the live filesystem and trust.
+	var age := Time.get_ticks_msec() - int(_probe.get("started_ms", -STATUS_PROBE_MAX_AGE_MS - 1))
+	var fresh := not _probe.is_empty() and age >= 0 and age <= STATUS_PROBE_MAX_AGE_MS \
+		and str(_probe.get("install_root", "")) == OS.get_environment("OCP_UPDATE_INSTALL_ROOT") \
+		and str(_probe.get("updater", "")) == OS.get_environment("OCP_UPDATER_EXE")
+	var portable := bool(_probe.get("portable", false))
+	var code := _availability_for_layout(portable, fresh and bool(_probe.get("updater_present", false)))
+	if not fresh and code == "ready":
+		code = "updater-missing"
+	var staged := fresh and not portable and not _staged_artifact_path.is_empty() \
+		and not _staged_version.is_empty() and str(_probe.get("artifact", "")) == _staged_artifact_path \
+		and bool(_probe.get("artifact_present", false))
+	var version := _presentation_version
+	if version.is_empty():
+		version = str(ProjectSettings.get_setting("application/config/version", "0.1.0"))
+	return _status_projection(version, code, staged)
+
+
+func _status_projection(version: String, code: String, apply_ready: bool) -> Dictionary:
 	var next_check_seconds := 0
 	if _automatic_checks_enabled and _next_automatic_check_msec > 0:
 		next_check_seconds = maxi(0, int(ceil(float(_next_automatic_check_msec - Time.get_ticks_msec()) / 1000.0)))
 	return {
-		"currentVersion": _application_version(),
+		"currentVersion": version,
 		"channel": _selected_channel(),
 		"state": _last_state,
 		"targetVersion": _last_version,
-		"canCheck": can_check(),
-		"canApply": can_apply(),
-		"checkAvailabilityCode": check_availability_code(),
+		"canCheck": code == "ready",
+		"canApply": apply_ready,
+		"checkAvailabilityCode": code,
 		"automaticChecksEnabled": _automatic_checks_enabled,
 		"nextAutomaticCheckSeconds": next_check_seconds,
 		"stableTrustReady": _stable_trust_ready(),
-		"installOnRestart": _install_on_restart and can_apply(),
+		"installOnRestart": _install_on_restart and apply_ready,
 	}
 
 
@@ -281,13 +388,16 @@ func _maybe_run_automatic_check() -> void:
 
 
 func can_apply() -> bool:
-	return not _staged_artifact_path.is_empty() \
+	return not _portable_update_requires_manual_install() \
+		and not _staged_artifact_path.is_empty() \
 		and not _staged_version.is_empty() \
 		and FileAccess.file_exists(_staged_artifact_path)
 
 
 func request_install_on_restart(enabled: bool) -> Dictionary:
 	if enabled:
+		if _portable_update_requires_manual_install():
+			return _result(false, "Portable mode requires a manual update", -1)
 		if not can_apply():
 			return _result(false, "No verified staged update is available", -1)
 		var marker_path := _install_on_restart_marker_path()
@@ -311,6 +421,8 @@ func request_install_on_restart(enabled: bool) -> Dictionary:
 
 
 func request_apply(source: String = "updates-page") -> Dictionary:
+	if _portable_update_requires_manual_install():
+		return _result(false, "Portable mode requires a manual update", -1)
 	if not can_apply():
 		return _result(false, "No verified staged update is available", -1)
 	var apply_script := OS.get_environment("OCP_UPDATE_APPLY_SCRIPT")
@@ -334,6 +446,9 @@ func request_apply(source: String = "updates-page") -> Dictionary:
 	if not peer_ids.is_empty():
 		process_ids += "," + peer_ids
 	_status_path = status_file
+	_probe_generation += 1
+	_probe.clear()
+	_next_probe_ms = 0
 	_last_status_signature = ""
 	var args := [
 		"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", apply_script,
@@ -343,6 +458,7 @@ func request_apply(source: String = "updates-page") -> Dictionary:
 		"-StartScript", start_script,
 		"-CurrentVersion", _application_version(),
 		"-TargetVersion", _staged_version,
+		"-UpdateChannel", _selected_channel(),
 		"-StatusFile", status_file,
 		"-HealthFile", health_file,
 		"-ProcessIds", process_ids,

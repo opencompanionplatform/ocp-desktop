@@ -1,0 +1,16 @@
+[package]
+name = "ocp-agent-scheduler"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ADR-0067 inert one-shot scheduler state and eligibility; no worker or effects."
+
+[dependencies]
+ocp-agent-runtime = { path = "../agent-runtime" }
+chrono.workspace = true
+serde.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

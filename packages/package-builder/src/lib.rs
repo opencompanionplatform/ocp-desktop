@@ -20,6 +20,7 @@ pub enum PackageType {
     Plugin,
     Voice,
     EffectPack,
+    Skill,
 }
 impl PackageType {
     fn value(&self) -> &'static str {
@@ -28,6 +29,7 @@ impl PackageType {
             Self::Plugin => "plugin",
             Self::Voice => "voice",
             Self::EffectPack => "effect-pack",
+            Self::Skill => "skill",
         }
     }
 }
@@ -270,6 +272,7 @@ mod tests {
             PackageType::Plugin,
             PackageType::Voice,
             PackageType::EffectPack,
+            PackageType::Skill,
         ] {
             assert!(load(&build(&request(kind), &key).unwrap(), &trust).is_ok());
         }

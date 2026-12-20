@@ -1,10 +1,7 @@
 name: OCP Desktop Public CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+  # Only explicit operator dispatch. Still mandatory to pass before public sync/release.
   workflow_dispatch:
 
 permissions:
@@ -75,7 +72,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '22.14.0'
+          node-version: '22.22.2'
           cache: npm
           cache-dependency-path: |
             apps/desktop-shell/package-lock.json

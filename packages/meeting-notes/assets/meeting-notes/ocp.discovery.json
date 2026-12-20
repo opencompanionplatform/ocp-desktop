@@ -1,0 +1,19 @@
+{
+  "schema": "ocp.discovery/1",
+  "skillId": "meeting-notes",
+  "actions": [
+    {
+      "name": "prepare",
+      "description": "Prepare structured meeting notes from explicit tagged facts without an LLM",
+      "keywords": ["meeting notes", "จดประชุม", "meeting-notes"],
+      "requiresReasoning": false
+    },
+    {
+      "name": "summarize",
+      "description": "Summarize unstructured meeting notes using an explicitly authorized model provider",
+      "keywords": ["summarize meeting", "สรุปการประชุม"],
+      "requiresReasoning": true
+    }
+  ],
+  "triggers": []
+}

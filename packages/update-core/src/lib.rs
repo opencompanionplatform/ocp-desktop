@@ -275,34 +275,52 @@ pub fn decode_signing_key(value: &str) -> Result<SigningKey, UpdateError> {
 }
 
 pub fn fetch_https(url: &str, maximum_bytes: u64) -> Result<Vec<u8>, UpdateError> {
-    fetch_https_with_timeout(url, maximum_bytes, Duration::from_secs(60))
+    fetch_https_resource(url, maximum_bytes, FetchDeadline::Manifest)
 }
 
-/// Fetch an HTTPS resource with an explicit end-to-end deadline.
-///
-/// Update manifests stay on the short default timeout, while large signed
-/// release artifacts may need a much longer deadline on inspected/corporate
-/// networks. The byte limit remains authoritative in both cases.
+/// Fetch a release artifact using an explicit end-to-end deadline.
 pub fn fetch_https_with_timeout(
     url: &str,
     maximum_bytes: u64,
     timeout: Duration,
 ) -> Result<Vec<u8>, UpdateError> {
-    if !is_https(url) || maximum_bytes == 0 || timeout.is_zero() {
-        return Err(UpdateError::InvalidUrl);
-    }
-    let config = ureq::Agent::config_builder()
+    fetch_https_resource(url, maximum_bytes, FetchDeadline::Artifact(timeout))
+}
+
+enum FetchDeadline {
+    Manifest,
+    Artifact(Duration),
+}
+
+fn fetch_config(deadline: FetchDeadline) -> ureq::config::Config {
+    let (total, receive_response) = match deadline {
+        FetchDeadline::Manifest => (Duration::from_secs(60), Some(Duration::from_secs(30))),
+        // ureq 3.3 carries the receive-response deadline into body reads.
+        FetchDeadline::Artifact(total) => (total, None),
+    };
+    ureq::Agent::config_builder()
         .https_only(true)
-        .timeout_global(Some(timeout))
+        .timeout_global(Some(total))
         .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_recv_response(receive_response)
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::NativeTls)
                 .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                 .build(),
         )
-        .build();
+        .build()
+}
+
+fn fetch_https_resource(
+    url: &str,
+    maximum_bytes: u64,
+    deadline: FetchDeadline,
+) -> Result<Vec<u8>, UpdateError> {
+    let config = fetch_config(deadline);
+    if !is_https(url) || maximum_bytes == 0 || config.timeouts().global == Some(Duration::ZERO) {
+        return Err(UpdateError::InvalidUrl);
+    }
     let mut response = config
         .new_agent()
         .get(url)
@@ -368,6 +386,23 @@ pub fn stage_verified_artifact(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_download_uses_the_full_transfer_deadline() {
+        let deadline = Duration::from_secs(60 * 60);
+        let artifact = fetch_config(FetchDeadline::Artifact(deadline));
+        assert!(artifact.https_only());
+        assert_eq!(artifact.timeouts().global, Some(deadline));
+        assert_eq!(artifact.timeouts().connect, Some(Duration::from_secs(30)));
+        assert_eq!(artifact.timeouts().recv_response, None);
+
+        let manifest = fetch_config(FetchDeadline::Manifest);
+        assert_eq!(manifest.timeouts().global, Some(Duration::from_secs(60)));
+        assert_eq!(
+            manifest.timeouts().recv_response,
+            Some(Duration::from_secs(30))
+        );
+    }
 
     fn key() -> SigningKey {
         SigningKey::from_bytes(&[42; 32])

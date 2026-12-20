@@ -1,0 +1,9 @@
+{
+  "schema": "ocp.preview-feed-configuration/1",
+  "channel": "preview",
+  "manifestUrl": "https://ocp-store-prd.pages.dev/updates/preview/update-manifest.json",
+  "upstreamManifestUrl": "https://github.com/opencompanionplatform/ocp-releases/releases/download/ocp-preview-feed/update-manifest.json",
+  "keyId": "ocp-preview-2026-11",
+  "publicKeyBase64": "8cq2pg02KjcQM9VMRF2GVPOX/FB+Aq2AvkAnj0aRexw=",
+  "automaticChecks": true
+}

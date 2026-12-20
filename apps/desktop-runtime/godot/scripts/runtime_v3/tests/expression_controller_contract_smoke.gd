@@ -9,6 +9,7 @@ class FakeContext:
 	var character: Dictionary = {
 		"expressions": {
 			"happy": {"sprite": "body", "frames": [1]},
+			"surprised": {"sprite": "body", "frames": [1], "presentation": "face-overlay", "offsetPx": [2, -3]},
 		},
 	}
 	var package: Dictionary = {
@@ -124,13 +125,45 @@ func _run() -> void:
 		and controller.active_expression.is_empty() \
 		and bool(fallback_event.get("fallback", false))
 
-	var ok := happy_ok and speech_body_authority and restored_ok and movement_body_authority and stationary_restore and fallback_ok
+	# Face-only presentation is the V2 compositing contract: body/Physics keep
+	# authority while the facial layer stays visible through speech + movement.
+	body.play(&"walk_left")
+	bus.publish(&"character.physics_moved", {
+		"companionId": "default",
+		"movementState": "walking",
+		"surfaceKind": "desktop_floor",
+	})
+	bus.publish(&"tts.started", {"companion_id": "default", "message_id": "m-face"})
+	bus.publish(&"emotion.changed", {"companionId": "default", "emotion": "surprised"})
+	await process_frame
+	controller._process(0.0)
+	var face_overlay_ok := controller.speech_active \
+		and controller.movement_state == "walking" \
+		and controller.expression_sprite.visible \
+		and body.visible \
+		and controller.active_expression == "surprised" \
+		and controller.expression_sprite.offset == body.offset + Vector2(2, -3)
+	# Same visible face layer must survive a burst of canonical and legacy
+	# movement samples without creating/replaying SpriteFrames or emitting
+	# redundant expression.changed events.
+	var existing_frames := controller.expression_sprite.sprite_frames
+	var before_events := expression_events.size()
+	for i in range(120):
+		bus.publish(&"character.presentation_state", {"companionId": "default", "movementState": "walking"})
+		bus.publish(&"character.physics_moved", {"companionId": "default", "movementState": "walking"})
+	await process_frame
+	var overlay_reuse := controller.expression_sprite.sprite_frames == existing_frames and expression_events.size() == before_events and controller.expression_sprite.visible and body.visible
+	print("[ExpressionMovementReuse] samples=240 same_frames_and_events=", overlay_reuse)
+	bus.publish(&"tts.finished", {"companion_id": "default", "message_id": "m-face"})
+
+	var ok := happy_ok and speech_body_authority and restored_ok and movement_body_authority and stationary_restore and fallback_ok and face_overlay_ok and overlay_reuse
 	print("[EMBODIMENT-EXPRESSION] happy=", happy_ok,
 		" speech_body=", speech_body_authority,
 		" restore=", restored_ok,
 		" movement_body=", movement_body_authority,
 		" stationary_restore=", stationary_restore,
 		" fallback=", fallback_ok,
+		" face_overlay=", face_overlay_ok,
 		" ok=", ok)
 	controller.stop()
 	holder.free()

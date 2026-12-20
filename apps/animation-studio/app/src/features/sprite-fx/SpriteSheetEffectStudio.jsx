@@ -1,6 +1,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import StudioLanguageSwitch from "../../components/StudioLanguageSwitch.jsx";
+import StudioModeNav from "../../components/StudioModeNav.jsx";
 import { getDesktopSigningIdentity, getDesktopStudioBridge, savePackageToDesktop, signPackageWithDesktop } from "../../desktop-bridge.js";
 import { checkCreatorCloudPackageIdentity, reserveCreatorCloudPackageIdentity, submitCreatorCloudForReview, uploadSignedArchiveToCreatorCloud } from "../../creator-cloud.js";
 import { EFFECT_BOND_RANKS, EFFECT_SLOT_META, EFFECT_SLOT_ORDER } from "./effect-pack-contract.js";
@@ -298,7 +299,7 @@ function SlotCard(props) {
   </article>;
 }
 
-export default function SpriteSheetEffectStudio({ onCharacter, access, creatorSession, creatorProfile, locale = "en", onLocaleChange }) {
+export default function SpriteSheetEffectStudio({ onCharacter, onSkill, skillStudio, access, creatorSession, creatorProfile, locale = "en", onLocaleChange }) {
   const [project, setProject] = useState(function () { return createDefaultSpriteFxPackProject(); });
   const [sources, setSources] = useState(function () { return createSources(); });
   const [busySlot, setBusySlot] = useState("");
@@ -600,11 +601,15 @@ export default function SpriteSheetEffectStudio({ onCharacter, access, creatorSe
 
   return <div className="studio-shell sprite-pack-shell">
     <header className="studio-topbar">
-      <div className="studio-brand"><span className="studio-orb sprite-fx-orb" />OCP Animation Studio</div>
-      <div className="effect-studio-switch">
-        <button type="button" onClick={onCharacter}>Character Animation</button>
-        <button type="button" className="is-active">Sprite Sheet FX · Beta</button>
-      </div>
+      <div className="studio-brand"><span className="studio-orb sprite-fx-orb" />OCP Creator Studio</div>
+      <StudioModeNav
+        activeMode="sprite-fx"
+        spriteFx={access}
+        skillStudio={skillStudio}
+        onCharacter={onCharacter}
+        onSpriteFx={() => {}}
+        onSkill={onSkill}
+      />
       <div className="studio-topbar-right"><StudioLanguageSwitch locale={locale} onChange={onLocaleChange} /><div className="studio-meta">3-slot Effect Pack Composer · {access?.cloudPublishEnabled ? "Admin Cloud beta" : "Admin local beta"}</div></div>
     </header>
 

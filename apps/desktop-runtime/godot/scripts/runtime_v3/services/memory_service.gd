@@ -79,10 +79,21 @@ func prompt_fragment() -> String:
 	if not relationship_state.is_empty():
 		var completed_turns := maxi(0, int(relationship_state.get("completedTurnCount", 0)))
 		var last_interaction := str(relationship_state.get("lastInteractionAt", "")).strip_edges().left(80)
-		lines.append("Interaction continuity: %d completed conversation turns%s" % [
+		var familiarity_value: Variant = relationship_state.get("familiarity", {})
+		var familiarity: Dictionary = familiarity_value if familiarity_value is Dictionary else {}
+		var familiarity_score := clampf(float(familiarity.get("score", 0.0)), 0.0, 1.0)
+		lines.append("Interaction continuity: %d completed conversation turns; familiarity %.2f (derived only from completed-turn count)%s" % [
 			completed_turns,
+			familiarity_score,
 			"; last interaction %s" % last_interaction if not last_interaction.is_empty() else "",
 		])
+		var preferences_value: Variant = relationship_state.get("learnedPreferences", [])
+		if preferences_value is Array:
+			for preference_value in (preferences_value as Array).slice(maxi(0, (preferences_value as Array).size() - 6)):
+				if preference_value is Dictionary:
+					var preference := str((preference_value as Dictionary).get("text", "")).strip_edges().left(600)
+					if not preference.is_empty():
+						lines.append("Explicit learned preference: %s" % preference)
 	if lines.is_empty():
 		return ""
 	var joined := "\n".join(lines).left(6000)

@@ -43,7 +43,15 @@ func _initialize() -> void:
 		if parsed is Dictionary:
 			payload = parsed
 
-	var ok := str(payload.get("status", "")) == "theme-request" 		and str(payload.get("language", "")) == "th" 		and str(payload.get("font_family", "")) == "Noto Sans Thai" 		and is_equal_approx(float(payload.get("text_scale", 0.0)), 1.15)
+	var theme: Dictionary = {}
+	for command in payload.get("commands", []):
+		if command is Dictionary and str(command.get("status", "")) == "theme-request":
+			theme = command
+	var ok := str(theme.get("status", "")) == "theme-request" \
+		and str(theme.get("language", "")) == "th" \
+		and str(theme.get("font_family", "")) == "Noto Sans Thai" \
+		and is_equal_approx(float(theme.get("text_scale", 0.0)), 1.15)
+	payload = theme
 	print("[NATIVE-HOVER-I18N] language=", payload.get("language", ""),
 		" font=", payload.get("font_family", ""),
 		" text_scale=", payload.get("text_scale", 0.0),

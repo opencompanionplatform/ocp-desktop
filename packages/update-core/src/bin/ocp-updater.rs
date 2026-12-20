@@ -1,6 +1,6 @@
 use ocp_release_core::{
     decode_verifying_key, fetch_https, fetch_https_with_timeout, parse_manifest, select_update,
-    stage_verified_artifact, verify_manifest, MAX_MANIFEST_BYTES,
+    stage_verified_artifact, verify_artifact, verify_manifest, MAX_MANIFEST_BYTES,
 };
 use std::{
     collections::HashMap,
@@ -13,8 +13,11 @@ use std::{
 const ARTIFACT_FETCH_TIMEOUT_SECONDS: u64 = 60 * 60;
 
 fn options(args: &[String]) -> Result<HashMap<String, String>, String> {
-    if args.first().map(String::as_str) != Some("check") {
-        return Err("expected command: check".into());
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("check" | "verify-staged")
+    ) {
+        return Err("expected command: check or verify-staged".into());
     }
     let mut output = HashMap::new();
     let mut index = 1;
@@ -87,9 +90,58 @@ fn validate_expected_channel(manifest_channel: &str, expected_channel: &str) -> 
     Ok(())
 }
 
+fn verify_staged(values: &HashMap<String, String>) -> Result<(), String> {
+    let manifest_path = Path::new(required(values, "manifest-file")?);
+    let artifact_path = Path::new(required(values, "artifact-path")?);
+    if fs::metadata(manifest_path)
+        .map_err(|e| e.to_string())?
+        .len()
+        > MAX_MANIFEST_BYTES as u64
+    {
+        return Err("manifest exceeds size limit".into());
+    }
+    let manifest = parse_manifest(&fs::read(manifest_path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let key =
+        decode_verifying_key(required(values, "public-key-base64")?).map_err(|e| e.to_string())?;
+    verify_manifest(&manifest, required(values, "key-id")?, &key).map_err(|e| e.to_string())?;
+    validate_expected_channel(&manifest.channel, required(values, "channel")?)?;
+    if manifest.version != required(values, "target-version")? {
+        return Err("target version does not match signed manifest".into());
+    }
+    let artifact = select_update(
+        &manifest,
+        required(values, "current-version")?,
+        required(values, "platform")?,
+        required(values, "arch")?,
+    )
+    .map_err(|e| e.to_string())?;
+    if artifact_path.file_name().and_then(|name| name.to_str())
+        != Some(artifact_name(&artifact.url)?)
+    {
+        return Err("artifact filename does not match signed manifest".into());
+    }
+    if fs::metadata(artifact_path)
+        .map_err(|e| e.to_string())?
+        .len()
+        != artifact.size
+    {
+        return Err("artifact size does not match signed manifest".into());
+    }
+    verify_artifact(
+        artifact,
+        &fs::read(artifact_path).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let raw: Vec<String> = env::args().skip(1).collect();
     let values = options(&raw)?;
+    if raw.first().map(String::as_str) == Some("verify-staged") {
+        return verify_staged(&values);
+    }
     let status = status_path(&values);
     write_status(
         status.as_deref(),
@@ -139,6 +191,11 @@ fn run() -> Result<(), String> {
         &bytes,
     )
     .map_err(|error| error.to_string())?;
+    // Preserve the authenticated metadata for local re-verification at Apply.
+    let mut sidecar_name = staged.as_os_str().to_os_string();
+    sidecar_name.push(".manifest.json");
+    let manifest_sidecar = PathBuf::from(sidecar_name);
+    fs::write(&manifest_sidecar, &manifest_bytes).map_err(|e| e.to_string())?;
     println!(
         "verified update {} staged at {}",
         manifest.version,

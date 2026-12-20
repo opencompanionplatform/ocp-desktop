@@ -11,6 +11,7 @@ var bridge: Node
 var base_url := "https://api.openai.com/v1"
 var model := ""
 var request_timeout_seconds := 45.0
+var semantic_emotion_enabled := true
 var _active_message_id := ""
 var _active_payload: Dictionary = {}
 var _probe_message_id := ""
@@ -30,12 +31,14 @@ func configure(runtime_context: Node) -> void:
 		base_url = _normalize_base_url(str(context.settings.get("ai_base_url", base_url)))
 		model = str(context.settings.get("ai_model", model)).strip_edges()
 		request_timeout_seconds = clampf(float(context.settings.get("ai_timeout_seconds", 45.0)), 5.0, 300.0)
+		semantic_emotion_enabled = bool(context.settings.get("ai_semantic_emotion_enabled", true))
 
 
 func configure_values(values: Dictionary) -> void:
 	base_url = _normalize_base_url(str(values.get("ai_base_url", base_url)))
 	model = str(values.get("ai_model", model)).strip_edges()
 	request_timeout_seconds = clampf(float(values.get("ai_timeout_seconds", request_timeout_seconds)), 5.0, 300.0)
+	semantic_emotion_enabled = bool(values.get("ai_semantic_emotion_enabled", semantic_emotion_enabled))
 
 
 func bind_bridge(target: Node) -> void:
@@ -114,7 +117,8 @@ func request(payload: Dictionary) -> void:
 		provider_id,
 		base_url,
 		model,
-		int(request_timeout_seconds)
+		int(request_timeout_seconds),
+		semantic_emotion_enabled
 	))
 	if not accepted:
 		_fail_active("Kernel did not accept the cloud AI request")
@@ -170,7 +174,8 @@ func test_connection() -> void:
 		provider_id,
 		base_url,
 		model,
-		mini(int(request_timeout_seconds), 20)
+		mini(int(request_timeout_seconds), 20),
+		false
 	))
 	if not accepted:
 		_probe_message_id = ""
@@ -200,7 +205,20 @@ func status() -> Dictionary:
 	}
 
 
-func _on_bridge_response_received(message_id: String, text: String, response_provider_id: String, response_model: String) -> void:
+func adopt_connection_test_result(payload: Dictionary) -> void:
+	# AIService tests on a temporary adapter, then activates a fresh provider.
+	# Preserve the successful HTTPS probe on that replacement; otherwise its
+	# reachable flag resets to false and Control Center reports Offline even
+	# though the exact cloud endpoint/model just passed the connection test.
+	if str(payload.get("provider_id", "")).strip_edges().to_lower() != provider_id:
+		return
+	if not bool(payload.get("ok", false)):
+		return
+	_last_test_ok = true
+	_last_test_message = str(payload.get("message", "Connected to cloud provider"))
+
+
+func _on_bridge_response_received(message_id: String, text: String, response_provider_id: String, response_model: String, semantic_emotion_json: String = "") -> void:
 	if response_provider_id.strip_edges().to_lower() != provider_id:
 		return
 	if message_id == _probe_message_id:
@@ -226,13 +244,21 @@ func _on_bridge_response_received(message_id: String, text: String, response_pro
 		"request": request_payload,
 		"provider_id": provider_id,
 	})
-	response_completed.emit({
+	var semantic_emotion: Dictionary = {}
+	if not semantic_emotion_json.strip_edges().is_empty():
+		var parsed_semantic: Variant = JSON.parse_string(semantic_emotion_json)
+		if parsed_semantic is Dictionary:
+			semantic_emotion = (parsed_semantic as Dictionary).duplicate(true)
+	var completed_payload := {
 		"message_id": message_id,
 		"text": text,
 		"request": request_payload,
 		"provider_id": provider_id,
 		"model": response_model,
-	})
+	}
+	if not semantic_emotion.is_empty():
+		completed_payload["semantic_emotion"] = semantic_emotion
+	response_completed.emit(completed_payload)
 
 
 func _on_bridge_response_failed(message_id: String, error: String, response_provider_id: String) -> void:

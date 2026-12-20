@@ -1,21 +1,35 @@
-import { app, BrowserWindow, dialog, ipcMain, net, Notification, safeStorage, screen, session, shell, type Session, type WebContents } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, net, Notification, safeStorage, screen, session, shell, type IpcMainInvokeEvent, type Session } from "electron";
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { DEFAULT_SHELL_APPEARANCE, sanitizeShellAppearance, type ShellAppearance } from "../src/contracts/appearance";
 import { parseShellIntentArgs, sanitizeShellIntent, shellViews, type ShellIntent, type ShellView } from "../src/contracts/shell-intent";
 import { findStoreDeepLinkArg, parseStoreDeepLink, sanitizeStoreDeepLink, type StoreDeepLink } from "../src/contracts/store-deep-link";
 import { findInstallHandoffArg, parseInstallHandoff, sanitizeInstallHandoff, type InstallHandoff } from "./install-handoff";
 import { CredentialBrokerClient, parseCredentialBrokerLaunch, sanitizeCredentialStoreInput } from "./credential-broker";
+import { ChatGPTPlanCoordinator } from "./chatgpt-plan-coordinator";
 import { summarizeProtocolInvocation } from "./protocol-invocation-diagnostic";
-import { completeOnboarding, DEFAULT_ONBOARDING_STATE, installHandoffShellView, onboardingCompletionReasons, sanitizeOnboardingState, type OnboardingState } from "./onboarding-state";
-import { startStoreLoopbackHandoffServer, type DesktopAuthHandoff, type StoreLoopbackServer } from "./store-loopback-handoff";
+import { completeOnboarding, DEFAULT_ONBOARDING_STATE, installHandoffShellView, onboardingCompletionReasons, sanitizeOnboardingState, shouldRevealOnboardingShell, type OnboardingState } from "./onboarding-state";
+import { startStoreLoopbackHandoffServer, type DesktopAuthHandoff, type StoreLoopbackServer, type StoreSkillUninstall } from "./store-loopback-handoff";
 import { startStudioOAuthLoopback, type StudioOAuthLoopback } from "./studio-oauth-loopback";
-import { FileRuntimeBridge, parseRuntimeBridgeLaunch, projectRuntimeSnapshotForView, resolveRuntimeBridgeLaunch, sanitizeRuntimeBridgeCommand, type RuntimeBridgeLaunch, type RuntimeSnapshot } from "./runtime-bridge";
+import { meetingNotesAccountBinding, protectMeetingNotesForRuntime } from "./agent-notes-protected";
+import { AgentConsentSessionFence } from "./agent-consent-session";
+import { SchedulerMainFence, schedulerDiagnosticLine, type SchedulerContext } from "./agent-scheduler-main";
+import { schedulerRequest } from "../src/contracts/agent-scheduler";
+import { createDeferredNativeSignOut, resolveDeferredNativeSignOut, type DeferredNativeSignOut } from "./native-signout-deferred";
+import {
+  classifyNativeReviewDialogResponse, parseNativeApprovalPipeLaunch, runPinnedNativeApprovalLoop,
+  type NativeApprovalOffer, type NativeApprovalDecision, type NativeApprovalPreview,
+} from "./native-action-review";
+import { FileRuntimeBridge, parseRuntimeBridgeLaunch, projectRuntimeSnapshotForView, resolveRuntimeBridgeLaunch, sanitizeRuntimeBridgeCommand, isOwnedPreviewCommand, type PreviewOwner, type RuntimeBridgeCommand, type RuntimeBridgeLaunch, type RuntimeSnapshot } from "./runtime-bridge";
 import { resolveWindowPlacement, sanitizeStoredWindowState, type StoredWindowState } from "./window-state";
 import { resolveNativeShellView, viewUsesRuntimePreviewMedia, windowMinimums, windowStateFileName, windowTitles, type NativeShellView } from "./window-configuration";
 import { CHAT_WARM_RECLAIM_MS, isRuntimeOwnerShutdownLaunch, isWarmShellLaunch, shouldCloseCharactersWindow, shouldKeepWindowWarmOnClose, shouldQuitRuntimeOwnedShell, shouldReclaimWarmWindow, shouldRevealWindowOnAppActivate } from "./window-lifecycle";
-import { isCharacterPreviewActive, isChatPresentationActive, isCompanionSuppressionActive, shouldSynchronizeChatPresentation } from "./chat-focus-policy";
+import { ownedPreviewLease, type PreviewLease } from "./preview-command-ownership";
+import { isCharacterPreviewActive, isChatPresentationActive, isCompanionSuppressionActive, isPetMiniChatActive, shouldSynchronizeChatPresentation } from "./chat-focus-policy";
+import { DESKTOP_SHELL_USER_DATA_ENV, resolveDesktopShellUserDataPath } from "./user-data-root";
 import {
   resolveStudioDevelopmentUrl,
   resolveStudioIndexPath,
@@ -24,7 +38,14 @@ import {
   sanitizeStudioPackageSignInput,
   sanitizeStudioProjectSaveInput,
   sanitizeStudioSigningProvisionInput,
+  sanitizeStudioSkillInstallInput,
+  sanitizeStudioSkillTestCancelInput,
+  sanitizeStudioSkillTestConsentInput,
+  sanitizeStudioSkillTestInvokeInput,
+  sanitizeStudioSkillTestStartInput,
+  type StudioAuthResponse,
   type StudioCloudResponse,
+  type StudioDesktopHandoffResult,
   type StudioEnvironment,
   type StudioOAuthBeginResult,
   type StudioOAuthCallbackResult,
@@ -32,10 +53,13 @@ import {
   type StudioRevealResult,
   type StudioRuntimeTestResult,
   type StudioSaveResult,
+  type StudioSkillInstallResult,
+  type StudioSkillTestResult,
   type StudioSignedPackageResult,
   type StudioSigningIdentity,
   type StudioWorkspaceResult,
 } from "./studio-bridge";
+import { StudioSkillTestManager, studioSkillTestToolPaths } from "./studio-skill-test";
 import {
   createStudioSigningConfiguration,
   resolveStudioSigningConfiguration,
@@ -47,6 +71,8 @@ import {
 } from "./studio-signing";
 import {
   resolveStudioCloudApiBase,
+  resolveStudioSupabaseAuthBase,
+  sanitizeStudioAuthRequest,
   sanitizeStudioCloudRequest,
   sanitizeStudioPresignedUploadInput,
   studioCloudResponseBodyWithinLimit,
@@ -66,6 +92,9 @@ let appQuitting = false;
 const initialInstallHandoff = findInstallHandoffArg(process.argv.slice(1));
 const initialStoreLink = findStoreDeepLinkArg(process.argv.slice(1));
 const initialResult = parseShellIntentArgs(process.argv.slice(1));
+// Feature-gated, Launcher-issued single-use pipe ONLY. Not reloaded from
+// second-instance argv, renderer IPC or untrusted runtime state.
+const initialNativeApprovalPipe = parseNativeApprovalPipeLaunch(process.argv.slice(1));
 let currentIntent: ShellIntent = initialStoreLink
   ? { view: "characters", source: "command-line" }
   : initialInstallHandoff
@@ -76,6 +105,21 @@ let currentIntent: ShellIntent = initialStoreLink
 let pendingStoreLink: StoreDeepLink | null = initialStoreLink;
 let pendingInstallHandoff: InstallHandoff | null = initialInstallHandoff;
 const shellWindows = new Map<NativeShellView, ShellWindow>();
+type CharacterUninstallTarget = Readonly<{ packageId: string; version: string }>;
+type CharacterUninstallContext = Readonly<{
+  target: CharacterUninstallTarget;
+  caller: ShellWindow;
+  frame: NonNullable<IpcMainInvokeEvent["senderFrame"]>;
+  bridge: FileRuntimeBridge;
+  epoch: number;
+  account: string;
+  name: string;
+  active: boolean;
+}>;
+type CharacterUninstallGrant = CharacterUninstallContext & Readonly<{ expiresAt: number; expiresMonotonic: number }>;
+let characterUninstallEpoch = 0;
+let characterUninstallBusy = false;
+let characterUninstallGrant: CharacterUninstallGrant | null = null;
 const closingShellWindows = new WeakSet<BrowserWindow>();
 const saveTimers = new Map<NativeShellView, NodeJS.Timeout>();
 const warmReclaimTimers = new Map<NativeShellView, NodeJS.Timeout>();
@@ -85,6 +129,9 @@ const initialRuntimeBridge = parseRuntimeBridgeLaunch(process.argv.slice(1));
 let runtimeBridgeClient = initialRuntimeBridge ? new FileRuntimeBridge(initialRuntimeBridge) : null;
 let runtimeNetworkTransferActive = false;
 let runtimeSnapshot: RuntimeSnapshot | null = null;
+let pendingNativeSignOut: DeferredNativeSignOut | null = null;
+const agentConsentSession = new AgentConsentSessionFence();
+const schedulerMainFence = new SchedulerMainFence();
 let lastNotifiedUpdateVersion = "";
 let lastRuntimeAvailability: "connected" | "unavailable" | null = null;
 let runtimeConnectionObserved = false;
@@ -92,10 +139,21 @@ let runtimeOwnerExitRequested = false;
 let consecutiveRuntimeMisses = 0;
 let runtimeConnectedTimingLogged = false;
 let lastChatPresentationActive: boolean | null = null;
+let previewLease: PreviewLease<BrowserWindow> | null = null;
+let previewLeaseGeneration = 0;
+// Warm windows stay mounted. Retain only their small, sanitized preview
+// commands so returning to a manager reacquires its selection after Runtime
+// has released all image/prefetch resources. Never retain a preview payload.
+const managerPreviewIntents = new WeakMap<BrowserWindow, Map<string, RuntimeBridgeCommand>>();
 let lastChatPresentationSyncAtMs = 0;
 let chatPresentationRepairUntilMs = 0;
 const CHAT_PRESENTATION_REPAIR_INTERVAL_MS = 100;
 const CHAT_PRESENTATION_REPAIR_WINDOW_MS = 750;
+let lastPetMiniChatActive: boolean | null = null;
+let lastPetMiniChatSyncAtMs = 0;
+let petMiniChatRepairUntilMs = 0;
+const PET_MINI_CHAT_REPAIR_INTERVAL_MS = 100;
+const PET_MINI_CHAT_REPAIR_WINDOW_MS = 750;
 let lastCompanionSuppressionActive: boolean | null = null;
 let lastCompanionSuppressionSyncAtMs = 0;
 let companionSuppressionRepairUntilMs = 0;
@@ -103,9 +161,11 @@ const COMPANION_SUPPRESSION_REPAIR_INTERVAL_MS = 100;
 const COMPANION_SUPPRESSION_REPAIR_WINDOW_MS = 750;
 const initialCredentialBroker = parseCredentialBrokerLaunch(process.argv.slice(1));
 let credentialBrokerClient = initialCredentialBroker ? new CredentialBrokerClient(initialCredentialBroker) : null;
+let chatGPTPlanCoordinator: ChatGPTPlanCoordinator | null = null;
 let studioWindow: BrowserWindow | null = null;
 let studioWorkspacePath: string | null = null;
 let studioLastOutputPath: string | null = null;
+let studioSkillTestManagerInstance: StudioSkillTestManager | null = null;
 
 // Set a stable product identity before creating the single-instance lock so
 // taskbar grouping and Windows shell integration never inherit Electron's
@@ -127,7 +187,8 @@ if (softwareRenderingRequested) {
 // to a stable ASCII path. This avoids branding/locale changes moving user data
 // and keeps scripts/tools reliable on Windows PowerShell 5.1.
 const appDataRoot = app.getPath("appData");
-const stableUserDataPath = path.join(appDataRoot, "OCP");
+const userDataRoot = resolveDesktopShellUserDataPath(appDataRoot, process.env[DESKTOP_SHELL_USER_DATA_ENV]);
+const stableUserDataPath = userDataRoot.path;
 const legacyUserDataCandidates = [
   app.getPath("userData"),
   path.join(appDataRoot, "คู่หูบนหน้าจอ"),
@@ -137,7 +198,10 @@ const legacyUserDataCandidates = [
   path.resolve(candidate).toLowerCase() !== path.resolve(stableUserDataPath).toLowerCase()
   && values.findIndex((value) => path.resolve(value).toLowerCase() === path.resolve(candidate).toLowerCase()) === index
 );
-if (!existsSync(stableUserDataPath)) {
+// A launcher-provided recovery root is deliberately isolated from a legacy
+// roaming profile whose ACL or stale SingletonLock is broken.  Do not move
+// any old data into it: this must remain a non-destructive recovery path.
+if (userDataRoot.source === "default" && !existsSync(stableUserDataPath)) {
   const legacyUserDataPath = legacyUserDataCandidates.find((candidate) => existsSync(candidate));
   if (legacyUserDataPath) {
     try {
@@ -150,6 +214,9 @@ if (!existsSync(stableUserDataPath)) {
 }
 // Electron requires an overridden special path to exist before setPath().
 mkdirSync(stableUserDataPath, { recursive: true });
+if (userDataRoot.source === "launcher") {
+  console.info(`[DesktopShell] userData recovery profile=${stableUserDataPath}`);
+}
 app.setPath("userData", stableUserDataPath);
 if (process.platform === "win32" && app.isPackaged) {
   // Packaged builds have a stable installed application identity. In development
@@ -196,6 +263,64 @@ const hasLock = app.requestSingleInstanceLock({
 if (!hasLock) app.exit(0);
 else if (initialRuntimeOwnerShutdown) app.exit(0);
 else console.info(`[DesktopShell] runtime-bridge-launch=${initialRuntimeBridge ? "accepted" : "absent"}`);
+
+function sendReadOnlyNativeApprovalPreview(preview: NativeApprovalPreview | null): void {
+  // Display-only broadcast; NO preload/renderer decision entry point exists.
+  for (const record of shellWindows.values()) {
+    if (!record.window.isDestroyed()) {
+      record.window.webContents.send("ocp:native-approval-preview", preview);
+    }
+  }
+}
+
+async function showKernelNativeApprovalDialog(offer: NativeApprovalOffer): Promise<NativeApprovalDecision> {
+  if (appQuitting || process.platform !== "win32") return "deny";
+  // The immutable request originated from the separately pinned Kernel pipe,
+  // never an ipcMain.handle() call. Cancel/default means DENY.
+  const hostWindow = shellWindows.get("home")?.window ?? shellWindows.get("chat")?.window;
+  const options: Electron.MessageBoxOptions = {
+    type: "warning",
+    title: "OCP — Trusted Action Review (SIMULATION ONLY)",
+    message: "Allow a SIMULATED email send? No email will be delivered.",
+    detail: [
+      `Action: ${offer.action}  |  Risk: ${offer.risk}`,
+      `To: ${offer.target}`,
+      `Subject: ${offer.subject}`,
+      `Reason: ${offer.reason}`,
+      `Task: ${offer.taskId}`,
+      `Policy: ${offer.policyVersion}`,
+      `Proposal: ${offer.proposalId}`,
+      `SHA-256: ${offer.fingerprint}`,
+      `Expires: ${offer.expiresAt}`,
+    ].join("\n"),
+    buttons: ["Deny", "Allow once (mock only)", "Cancel task", "Sign out & deny"],
+    defaultId: 0, cancelId: 0, noLink: true,
+  };
+  const result = hostWindow && !hostWindow.isDestroyed()
+    ? await dialog.showMessageBox(hostWindow, options)
+    : await dialog.showMessageBox(options);
+  // QA diagnostic only; never echo user content or impersonate user consent.
+  console.info(`[NativeActionReview] dialog_response_index=${result.response} default_deny=0`);
+  const intent = classifyNativeReviewDialogResponse(result.response);
+  if (appQuitting) return "deny";
+  if (intent.requestSignOut) {
+    // Trusted native UX for revocation WHILE the parent-modal dialog is
+    // open. Bind the sign-out intent to the exact Runtime owner seen at the
+    // moment of the native click. If the command channel is transiently down,
+    // snapshot polling retries only for that same owner; a replacement account
+    // clears the deferred request instead of being signed out by stale intent.
+    const deferred = createDeferredNativeSignOut(runtimeSnapshot?.account);
+    agentConsentSession.invalidate();
+    invalidateCharacterUninstallConsent();
+    if (deferred) {
+      pendingNativeSignOut = deferred;
+      serviceDeferredNativeSignOut();
+    } else {
+      console.warn("[NativeActionReview] native-signout-owner-unavailable; consent-denied");
+    }
+  }
+  return intent.choice;
+}
 
 function windowStatePath(view: NativeShellView): string { return path.join(app.getPath("userData"), windowStateFileName(view)); }
 function appearancePath(): string { return path.join(app.getPath("userData"), "desktop-shell-appearance.json"); }
@@ -254,6 +379,9 @@ function persistStudioDesktopState(): void {
 function studioCloudApiBase(): URL {
   return resolveStudioCloudApiBase(process.env.OCP_STUDIO_CLOUD_API_URL);
 }
+function studioSupabaseAuthBase(): URL {
+  return resolveStudioSupabaseAuthBase(process.env.OCP_STUDIO_SUPABASE_URL);
+}
 let studioCloudSessionPromise: Promise<Session> | null = null;
 function studioCloudSession(): Promise<Session> {
   if (studioCloudSessionPromise !== null) return studioCloudSessionPromise;
@@ -275,6 +403,46 @@ function studioCloudSession(): Promise<Session> {
     throw reason;
   });
   return studioCloudSessionPromise;
+}
+
+async function requestStudioDesktopHandoffFromRuntime(): Promise<StudioDesktopHandoffResult> {
+  if (!runtimeBridgeClient) {
+    return { status: "runtime-unavailable", error: "OCP Runtime is unavailable." };
+  }
+  // Read the bridge directly instead of trusting only the asynchronously
+  // projected global snapshot. This avoids the same startup race that once
+  // affected Store -> Desktop sign-in.
+  const currentSnapshot = runtimeBridgeClient.readSnapshot() ?? runtimeSnapshot;
+  if (currentSnapshot?.account?.signedIn !== true) {
+    return { status: "signed-out", error: "OCP Desktop account is signed out." };
+  }
+
+  let requestId: string;
+  try {
+    requestId = runtimeBridgeClient.submitSystemStudioAuthHandoffRequest();
+  } catch {
+    return { status: "failed", error: "Could not request a Studio auth handoff from OCP Runtime." };
+  }
+
+  const deadline = Date.now() + 12_000;
+  while (Date.now() < deadline) {
+    const handoff = runtimeBridgeClient.takeSystemStudioAuthHandoffResult(requestId);
+    if (handoff) {
+      // The Desktop broker forwards only the one-time grant. It never redeems
+      // the grant into access/refresh tokens on behalf of the Studio renderer.
+      // Animation Studio consumes this grant through Supabase Auth inside its
+      // own persist:ocp-studio partition, creating an independent session.
+      return { status: "succeeded", grant: handoff.grant };
+    }
+
+    const snapshot = runtimeBridgeClient.readSnapshot();
+    const result = snapshot?.commandResults.find((item) => item.id === requestId);
+    if (result?.status === "failed") {
+      return { status: "failed", error: result.errorCode || "OCP Runtime could not create a Studio auth handoff." };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 75));
+  }
+  return { status: "failed", error: "Timed out waiting for the OCP Desktop auth handoff." };
 }
 
 function uploadStudioPresignedBytes(cloudSession: Session, url: string, bytes: Uint8Array): Promise<number> {
@@ -481,6 +649,19 @@ function studioPublicSigningIdentity(): StudioSigningIdentity | null {
   if (!studioSigningAvailable(configuration, signerPath) || !configuration) return null;
   return studioSigningIdentityFromConfiguration(configuration);
 }
+function studioSkillTestManager(): StudioSkillTestManager {
+  if (studioSkillTestManagerInstance) return studioSkillTestManagerInstance;
+  const tools = studioSkillTestToolPaths({
+    packaged: app.isPackaged && process.defaultApp !== true,
+    resourcesPath: process.resourcesPath,
+    dirname: __dirname,
+    arch: process.arch,
+  });
+  const temporaryRoot = path.join(app.getPath("temp"), "ocp-studio-skill-tests");
+  mkdirSync(temporaryRoot, { recursive: true, mode: 0o700 });
+  studioSkillTestManagerInstance = new StudioSkillTestManager(temporaryRoot, tools);
+  return studioSkillTestManagerInstance;
+}
 function studioEnvironment(): StudioEnvironment {
   const identity = studioPublicSigningIdentity();
   return {
@@ -488,12 +669,116 @@ function studioEnvironment(): StudioEnvironment {
     workspaceName: studioWorkspacePath ? path.basename(studioWorkspacePath) : null,
     hasLastOutput: Boolean(studioLastOutputPath && existsSync(studioLastOutputPath)),
     runtimeAvailable: runtimeBridgeClient?.isCommandChannelLive() === true,
+    skillTestAvailable: studioSkillTestManager().available(),
     signingAvailable: identity !== null,
     signingPublisherId: identity?.publisherId ?? null,
   };
 }
-function trustedStudioSender(sender: WebContents): boolean {
-  return Boolean(studioWindow && !studioWindow.isDestroyed() && studioWindow.webContents === sender);
+function rendererDevelopmentUrl(family: "shell" | "studio"): string | null {
+  // Electron's native defaultApp flag identifies the source-tree launcher even
+  // when the development executable is renamed. Environment alone grants no trust.
+  if (process.defaultApp !== true) return null;
+  const raw = family === "shell" ? process.env.OCP_SHELL_DEV_URL : process.env.OCP_STUDIO_DEV_URL;
+  const resolved = resolveStudioDevelopmentUrl(raw);
+  if (!resolved) return null;
+  const url = new URL(resolved);
+  const port = family === "shell" ? "5173" : "5174";
+  if (url.port !== port || url.pathname !== "/" || url.search || url.hash) return null;
+  return url.href;
+}
+
+function shellIndexPath(): string {
+  return path.join(__dirname, "../../dist-renderer/index.html");
+}
+
+function sameRendererDocument(actual: string, expected: string): boolean {
+  try {
+    const url = new URL(actual);
+    const target = new URL(expected);
+    // A fragment is same-document navigation; origin, path, credentials and
+    // query must otherwise match the exact approved entry document.
+    url.hash = "";
+    target.hash = "";
+    return url.href === target.href;
+  } catch { return false; }
+}
+
+function trustedRendererFrame(event: IpcMainInvokeEvent, family: "shell" | "studio"): boolean {
+  try {
+    const frame = event.senderFrame;
+    if (!frame || frame !== event.sender.mainFrame || frame.parent !== null) return false;
+    const localIndex = family === "shell" ? shellIndexPath() : studioIndexPath();
+    if (sameRendererDocument(frame.url, pathToFileURL(localIndex).href)) return true;
+    const dev = rendererDevelopmentUrl(family);
+    return dev !== null && sameRendererDocument(frame.url, dev);
+  } catch { return false; } // Detached/destroyed frames and malformed URLs fail closed.
+}
+
+function installRendererFramingPolicy(window: BrowserWindow, family: "shell" | "studio"): void {
+  const document = pathToFileURL(family === "shell" ? shellIndexPath() : studioIndexPath()).href;
+  const development = rendererDevelopmentUrl(family);
+  // Sessions are separate for Shell and Studio. Electron uses the most recently
+  // registered listener per event; every Shell window installs the same policy.
+  // Apply to the entry document even when requested as a subframe, not only to
+  // the intended top-level window. Preserve all existing response CSP policies.
+  window.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+    const headers = { ...details.responseHeaders };
+    if (sameRendererDocument(details.url, document) || (development !== null && sameRendererDocument(details.url, development))) {
+      const key = Object.keys(headers).find((name) => name.toLowerCase() === "content-security-policy") ?? "Content-Security-Policy";
+      headers[key] = [...(headers[key] ?? []), "frame-ancestors 'none'"];
+    }
+    callback({ responseHeaders: headers });
+  });
+}
+
+function invalidateCharacterUninstallConsent(): void {
+  characterUninstallEpoch++;
+  characterUninstallGrant = null;
+}
+
+function characterUninstallAccount(snapshot: RuntimeSnapshot): string {
+  return JSON.stringify([snapshot.account?.signedIn === true, snapshot.account?.userId ?? "", snapshot.account?.deviceId ?? "", snapshot.schedulerContext?.generation ?? null]);
+}
+
+async function characterUninstallContext(event: IpcMainInvokeEvent, target: CharacterUninstallTarget, epoch: number): Promise<CharacterUninstallContext | null> {
+  const caller = senderWindow(event);
+  const frame = event.senderFrame;
+  const bridge = runtimeBridgeClient;
+  if (!caller || caller.view !== "characters" || !frame || !bridge || !bridge.isCommandChannelLive() || epoch !== characterUninstallEpoch) return null;
+  // Unlike the renderer/UI cache, this existing bridge method reads a fresh,
+  // producer-lease-verified heartbeat and never returns last-good inventory.
+  const snapshot = await bridge.readSchedulerSnapshot();
+  if (!snapshot || snapshot.status !== "connected" || epoch !== characterUninstallEpoch ||
+      runtimeBridgeClient !== bridge || !bridge.isCommandChannelLive() ||
+      senderWindow(event) !== caller || event.senderFrame !== frame || event.sender.mainFrame !== frame) return null;
+  const matches = snapshot.characters.filter(row => row.packageId === target.packageId && row.version === target.version);
+  if (matches.length !== 1 || !matches[0].name.trim()) return null;
+  return { target, caller, frame, bridge, epoch, account: characterUninstallAccount(snapshot), name: matches[0].name, active: matches[0].active };
+}
+
+function sameCharacterUninstallContext(a: CharacterUninstallContext, b: CharacterUninstallContext | null): boolean {
+  return b !== null && a.epoch === b.epoch && a.caller === b.caller && a.frame === b.frame &&
+    a.bridge === b.bridge && a.account === b.account && a.target.packageId === b.target.packageId &&
+    a.target.version === b.target.version && a.name === b.name && a.active === b.active;
+}
+
+function characterUninstallGrantFresh(grant: CharacterUninstallGrant): boolean {
+  return grant.epoch === characterUninstallEpoch && Date.now() < grant.expiresAt && performance.now() < grant.expiresMonotonic;
+}
+
+function trustedStudioSender(event: IpcMainInvokeEvent): boolean {
+  return Boolean(studioWindow && !studioWindow.isDestroyed() && studioWindow.webContents === event.sender && trustedRendererFrame(event, "studio"));
+}
+
+async function waitForRuntimeCommandResult(requestId: string, type: string, timeoutMs = 15_000): Promise<{ status: string; errorCode: string } | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const snapshot = runtimeBridgeClient?.readSnapshot();
+    const result = snapshot?.commandResults.find((item) => item.id === requestId && item.type === type);
+    if (result) return { status: result.status, errorCode: result.errorCode };
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return null;
 }
 
 async function chooseStudioWorkspace(): Promise<StudioWorkspaceResult> {
@@ -536,9 +821,17 @@ function flushWindowState(view: NativeShellView): void {
   const record = shellWindows.get(view); if (!record) return;
   writeJsonAtomically(windowStatePath(view), { bounds: record.lastNormalBounds, maximized: record.window.isMaximized() } satisfies StoredWindowState);
 }
+function isPetMiniChatIntent(intent: ShellIntent): boolean {
+  return intent.view === "chat" && intent.source === "hover-menu";
+}
+
+function compactChatBounds(bounds: Readonly<{ x: number; y: number; width: number; height: number }>): Readonly<{ x: number; y: number; width: number; height: number }> {
+  return { ...bounds, width: 560, height: 300 };
+}
+
 function scheduleWindowStateSave(view: NativeShellView): void {
   const record = shellWindows.get(view);
-  if (!record || record.window.isMaximized() || record.window.isMinimized()) return;
+  if (!record || isPetMiniChatIntent(record.intent) || record.window.isMaximized() || record.window.isMinimized()) return;
   shellWindows.set(view, { ...record, lastNormalBounds: record.window.getBounds() });
   const existing = saveTimers.get(view); if (existing) clearTimeout(existing);
   saveTimers.set(view, setTimeout(() => flushWindowState(view), 180));
@@ -577,7 +870,7 @@ function scheduleWarmReclaim(record: ShellWindow): void {
   }, CHAT_WARM_RECLAIM_MS));
 }
 
-function senderWindow(sender: WebContents): ShellWindow | undefined { return [...shellWindows.values()].find((record) => record.window.webContents === sender); }
+function senderWindow(event: IpcMainInvokeEvent): ShellWindow | undefined { return [...shellWindows.values()].find((record) => !record.window.isDestroyed() && record.window.webContents === event.sender && trustedRendererFrame(event, "shell")); }
 
 function shellCompanionSuppressionRequired(excludingView?: NativeShellView): boolean {
   return (["home", "characters"] as const).some((view) => {
@@ -600,11 +893,58 @@ function releaseChatPresentationFastPath(): void {
     // preview, or Runtime snapshot cadence. Runtime acknowledgement/self-heal
     // still runs through syncChatPresentation().
     runtimeBridgeClient.submitSystemChatVisibility(false);
+    runtimeBridgeClient.submitSystemPetMiniChat(false);
     lastChatPresentationActive = false;
     lastChatPresentationSyncAtMs = nowMs;
     chatPresentationRepairUntilMs = nowMs + CHAT_PRESENTATION_REPAIR_WINDOW_MS;
+    lastPetMiniChatActive = false;
+    lastPetMiniChatSyncAtMs = nowMs;
+    petMiniChatRepairUntilMs = nowMs + PET_MINI_CHAT_REPAIR_WINDOW_MS;
   } catch {
     console.warn("[DesktopShell] chat-close-fast-path-failed");
+  }
+}
+
+function rememberManagerPreview(window: BrowserWindow, command: RuntimeBridgeCommand, active: boolean): void {
+  if (command.type === "character.preview.open") {
+    managerPreviewIntents.set(window, new Map([["open", command]]));
+    return;
+  }
+  const intent = managerPreviewIntents.get(window);
+  if (!intent) return;
+  const opened = intent.get("open");
+  if ("packageId" in command && (!opened || !("packageId" in opened) || !("version" in command) || !("version" in opened) || command.packageId !== opened.packageId || command.version !== opened.version)) return;
+  if (command.type === "character.preview.close") {
+    managerPreviewIntents.delete(window);
+    return;
+  }
+  if (!active) return;
+  const key = command.type === "character.preview.play" || command.type === "character.preview.pause" ? "playback"
+    : command.type === "effect-pack.preview-tune" ? command.type + ":" + command.slot : command.type;
+  intent.set(key, command);
+}
+
+function syncPreviewOwner(owner: PreviewOwner, window: BrowserWindow | null): void {
+  if (!runtimeBridgeClient) return;
+  if (previewLease?.owner === owner && previewLease.window === window) return;
+  const generation = Math.max(previewLeaseGeneration + 1, Date.now() * 1000);
+  previewLeaseGeneration = generation;
+  try {
+    runtimeBridgeClient.submitSystemPreviewOwner(owner, generation);
+    previewLease = { owner, window, generation };
+    if (owner === "characters" && window) {
+      const intent = managerPreviewIntents.get(window);
+      if (intent) {
+        for (const key of ["open", "character.preview.select", "character.preview.thumbnail-page", "character.preview.set-loop", "character.preview.set-speed", "playback", "effect-pack.preview-rank", "effect-pack.preview", "effect-pack.preview-tune:bodyAura", "effect-pack.preview-tune:groundRune", "effect-pack.preview-tune:levelUpBurst"]) {
+          const command = intent.get(key);
+          if (command) runtimeBridgeClient.submitSystemPreviewCommand(owner, generation, command);
+        }
+      }
+    }
+    console.info(`[DesktopShellPreviewOwner] owner=${owner} generation=${generation}`);
+  } catch {
+    previewLease = null;
+    console.warn("[DesktopShell] preview-owner-sync-failed");
   }
 }
 
@@ -614,7 +954,7 @@ function syncChatPresentation(): void {
   // lifecycle/reuse hint and can briefly lag a reveal request; using it here
   // could leave a visibly open Chat stuck with Runtime owner=native and a
   // paused idle frame.
-  const characterPreviewActive = Boolean(characters && isCharacterPreviewActive({
+  const characterPreviewActive = Boolean(characters && !characters.window.isDestroyed() && !closingShellWindows.has(characters.window) && isCharacterPreviewActive({
     view: characters.view,
     visible: characters.window.isVisible(),
     focused: characters.window.isFocused(),
@@ -622,13 +962,22 @@ function syncChatPresentation(): void {
   }));
 
   const record = shellWindows.get("chat");
-  const active = record ? isChatPresentationActive({
+  const petMiniChatActive = Boolean(record && !record.window.isDestroyed() && isPetMiniChatActive({
+    view: record.view,
+    visible: record.window.isVisible(),
+    focused: record.window.isFocused(),
+    minimized: record.window.isMinimized(),
+  }, isPetMiniChatIntent(record.intent), closingShellWindows.has(record.window)));
+  const active = record && !record.window.isDestroyed() && !petMiniChatActive ? isChatPresentationActive({
     view: record.view,
     visible: record.window.isVisible(),
     focused: record.window.isFocused(),
     minimized: record.window.isMinimized(),
   }, characterPreviewActive, closingShellWindows.has(record.window)) : false;
   if (!runtimeBridgeClient) return;
+  // One authoritative owner, independent of the broader Settings suppression.
+  syncPreviewOwner(characterPreviewActive ? "characters" : active ? "chat" : "none",
+    characterPreviewActive ? characters!.window : active ? record!.window : null);
   const nowMs = Date.now();
   const runtimeOwner = runtimeSnapshot?.chat.presentation?.owner;
   const chatPresentationChanged = lastChatPresentationActive !== active;
@@ -653,6 +1002,24 @@ function syncChatPresentation(): void {
   }
   if (runtimeOwner !== undefined && (runtimeOwner === "chat") === active) {
     chatPresentationRepairUntilMs = 0;
+  }
+
+  // Pet Mini Chat deliberately does not claim Chat preview ownership. The
+  // native companion stays visible and remains the animation/bubble surface;
+  // Runtime only pauses autonomous locomotion while the compact conversation
+  // is open. Keep this separate from Full Chat's inline companion ownership.
+  const petMiniChanged = lastPetMiniChatActive !== petMiniChatActive;
+  if (petMiniChanged) petMiniChatRepairUntilMs = nowMs + PET_MINI_CHAT_REPAIR_WINDOW_MS;
+  const petMiniRepairDue = nowMs < petMiniChatRepairUntilMs
+    && nowMs - lastPetMiniChatSyncAtMs >= PET_MINI_CHAT_REPAIR_INTERVAL_MS;
+  if (petMiniChanged || petMiniRepairDue) {
+    try {
+      runtimeBridgeClient.submitSystemPetMiniChat(petMiniChatActive);
+      lastPetMiniChatActive = petMiniChatActive;
+      lastPetMiniChatSyncAtMs = nowMs;
+    } catch {
+      console.warn("[DesktopShell] pet-mini-chat-sync-failed");
+    }
   }
 
   // Home/Settings and Character Manager are full shell safe-zones. Character
@@ -722,8 +1089,18 @@ function routeInstallHandoff(link: InstallHandoff): void {
 
 function routeDesktopAuthHandoff(handoff: DesktopAuthHandoff): void {
   if (!runtimeBridgeClient || !runtimeBridgeClient.isCommandChannelLive()) throw new Error("runtime unavailable");
+  // A Store login/switch may replace the same account without an intervening
+  // renderer poll. Never let older Agent consent survive that handoff.
+  agentConsentSession.invalidate();
+    invalidateCharacterUninstallConsent();
   runtimeBridgeClient.submitSystemAuthHandoff(handoff);
   console.info("[DesktopShell] account-auth-handoff=submitted-runtime-bridge");
+}
+
+function routeStoreSkillUninstall(request: StoreSkillUninstall): void {
+  if (!runtimeBridgeClient || !runtimeBridgeClient.isCommandChannelLive()) throw new Error("runtime unavailable");
+  const commandId = runtimeBridgeClient.submitSystemSkillUninstall(request);
+  console.info(`[DesktopShell] store-skill-uninstall=submitted-runtime-bridge package=${request.packageId} version=${request.version} command=${commandId}`);
 }
 
 function configuredStoreLoopbackOrigins(): Set<string> {
@@ -758,6 +1135,7 @@ async function startStoreLoopbackReceiver(): Promise<void> {
       runtimeAvailable: () => runtimeBridgeClient?.isCommandChannelLive() === true,
       runtimeState: () => ({
         runtimeAvailable: runtimeBridgeClient?.isCommandChannelLive() === true && runtimeSnapshot !== null,
+        account: { signedIn: runtimeSnapshot?.account?.signedIn === true },
         characters: runtimeSnapshot?.characters.map((character) => ({
           packageId: character.packageId,
           version: character.version,
@@ -767,6 +1145,10 @@ async function startStoreLoopbackReceiver(): Promise<void> {
           packageId: pack.packageId,
           version: pack.version,
         })) ?? [],
+        skills: runtimeSnapshot?.skills?.map((skill) => ({
+          packageId: skill.packageId,
+          version: skill.version,
+        })) ?? [],
         download: runtimeSnapshot?.cloud ? {
           status: runtimeSnapshot.cloud.download.status,
           packageId: runtimeSnapshot.cloud.download.packageId,
@@ -775,6 +1157,7 @@ async function startStoreLoopbackReceiver(): Promise<void> {
       }),
       onHandoff: routeInstallHandoff,
       onAuthHandoff: routeDesktopAuthHandoff,
+      onSkillUninstall: routeStoreSkillUninstall,
     });
     console.info(`[DesktopShell] store-loopback-ready port=${storeLoopbackServer.port}`);
   } catch (error) {
@@ -782,29 +1165,52 @@ async function startStoreLoopbackReceiver(): Promise<void> {
   }
 }
 function focusWindow(record: ShellWindow, intent: ShellIntent, requestedAtMs = Date.now()): void {
+  closingShellWindows.delete(record.window);
   clearWarmReclaim(record.view);
-  shellWindows.set(record.view, { ...record, intent, warm: false });
+  const wasCompactChat = isPetMiniChatIntent(record.intent);
+  const compactChat = isPetMiniChatIntent(intent);
+  const nextRecord = { ...record, intent, warm: false };
+  // Update intent ownership before resizing. Compact Pet Chat resizes are
+  // intentionally excluded from persisted full-window bounds.
+  shellWindows.set(record.view, nextRecord);
   if (record.window.isMinimized()) record.window.restore();
+  if (compactChat) {
+    if (record.window.isMaximized()) record.window.unmaximize();
+    record.window.setMinimumSize(480, 260);
+    record.window.setBounds(compactChatBounds(record.window.getBounds()));
+  } else {
+    const minimum = windowMinimums[record.view];
+    record.window.setMinimumSize(minimum.width, minimum.height);
+    if (wasCompactChat) record.window.setBounds(record.lastNormalBounds);
+  }
   const storedState = readWindowState(record.view);
-  if (storedState?.maximized && !record.window.isMaximized()) record.window.maximize();
+  if (!compactChat && storedState?.maximized && !record.window.isMaximized()) record.window.maximize();
   else record.window.show();
   record.window.focus();
-  sendIntent(record, intent);
-  sendRuntimeSnapshotToWindow(record);
-  console.info(`[DesktopShellTiming] reveal view=${record.view} request_to_show_ms=${Date.now() - requestedAtMs} process_age_ms=${Date.now() - shellProcessStartedAtMs}`);
+  syncChatPresentation();
+  sendIntent(nextRecord, intent);
+  sendRuntimeSnapshotToWindow(nextRecord);
+  console.info(`[DesktopShellTiming] reveal view=${record.view} compact_chat=${compactChat} request_to_show_ms=${Date.now() - requestedAtMs} process_age_ms=${Date.now() - shellProcessStartedAtMs}`);
 }
 function createWindow(intent: ShellIntent, showWhenReady = true): ShellWindow {
   const view = resolveNativeShellView(intent.view);
   const displays = screen.getAllDisplays().map((display) => ({ id: String(display.id), workArea: display.workArea }));
   const placement = resolveWindowPlacement(readWindowState(view), displays, intent.displayPoint);
-  const minimum = windowMinimums[view];
+  const compactChat = isPetMiniChatIntent(intent);
+  const windowBounds = compactChat ? compactChatBounds(placement.bounds) : placement.bounds;
+  const minimum = compactChat ? { width: 480, height: 260 } : windowMinimums[view];
   const window = new BrowserWindow({
-    ...placement.bounds, minWidth: minimum.width, minHeight: minimum.height, title: windowTitles[view],
+    ...windowBounds, minWidth: minimum.width, minHeight: minimum.height, title: windowTitles[view],
     frame: true, resizable: true, minimizable: true, maximizable: true, fullscreenable: false, transparent: false, backgroundColor: "#050a14", show: false, autoHideMenuBar: true, icon: shellIconPath(),
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, allowRunningInsecureContent: false },
   });
   const createdAtMs = Date.now();
   const record: ShellWindow = { window, view, intent, lastNormalBounds: placement.bounds, createdAtMs, warm: !showWhenReady }; shellWindows.set(view, record);
+  if (view === "characters") {
+    window.webContents.on("did-start-navigation", () => invalidateCharacterUninstallConsent());
+    window.webContents.on("render-process-gone", () => invalidateCharacterUninstallConsent());
+    window.on("closed", () => invalidateCharacterUninstallConsent());
+  }
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", (event) => event.preventDefault());
   window.on("move", () => scheduleWindowStateSave(view)); window.on("resize", () => scheduleWindowStateSave(view));
@@ -816,9 +1222,10 @@ function createWindow(intent: ShellIntent, showWhenReady = true): ShellWindow {
     // Release Chat presentation before BrowserWindow teardown. This avoids
     // waiting for the `closed` event, Runtime snapshot polling, or an in-flight
     // chat turn before the native companion can reappear.
-    if (view === "chat" && !appQuitting) {
+    if ((view === "chat" || view === "characters") && !appQuitting) {
       closingShellWindows.add(window);
-      releaseChatPresentationFastPath();
+      if (view === "chat") releaseChatPresentationFastPath();
+      syncChatPresentation();
     }
     flushWindowState(view);
     if (shouldKeepWindowWarmOnClose(runtimeBridgeClient !== null, appQuitting, view)) {
@@ -834,6 +1241,7 @@ function createWindow(intent: ShellIntent, showWhenReady = true): ShellWindow {
   });
   window.on("closed", () => {
     closingShellWindows.delete(window);
+    if (shellWindows.get(view)?.window !== window) return;
     shellWindows.delete(view);
     const timer = saveTimers.get(view); if (timer) clearTimeout(timer);
     saveTimers.delete(view);
@@ -849,15 +1257,16 @@ function createWindow(intent: ShellIntent, showWhenReady = true): ShellWindow {
     // surface a show:false window, which defeated warm-up and opened Chat at
     // startup whenever the previous session had saved a maximized state.
     if (showWhenReady) {
-      if (placement.maximized) window.maximize();
+      if (!compactChat && placement.maximized) window.maximize();
       else window.show();
     } else {
       const latest = shellWindows.get(view) ?? record;
       scheduleWarmReclaim(latest);
     }
   });
-  const developmentUrl = process.env.OCP_SHELL_DEV_URL;
-  if (developmentUrl?.startsWith("http://127.0.0.1:5173")) void window.loadURL(developmentUrl); else void window.loadFile(path.join(__dirname, "../../dist-renderer/index.html"));
+  installRendererFramingPolicy(window, "shell");
+  const developmentUrl = rendererDevelopmentUrl("shell");
+  if (developmentUrl) void window.loadURL(developmentUrl); else void window.loadFile(shellIndexPath());
   return record;
 }
 function studioIndexPath(): string {
@@ -875,7 +1284,7 @@ function studioIndexPath(): string {
 
 async function loadAnimationStudioContent(window: BrowserWindow): Promise<void> {
   const localIndex = studioIndexPath();
-  const developmentUrl = resolveStudioDevelopmentUrl(process.env.OCP_STUDIO_DEV_URL);
+  const developmentUrl = rendererDevelopmentUrl("studio");
 
   // OCP_STUDIO_DEV_URL is intentionally optional. A stale inherited value must
   // never strand Studio on an empty BrowserWindow when the Vite dev server is
@@ -984,6 +1393,7 @@ function openAnimationStudioWindow(): void {
     if (studioWindow === window) studioWindow = null;
   });
 
+  installRendererFramingPolicy(window, "studio");
   void loadAnimationStudioContent(window).then(() => {
     if (window.isDestroyed()) return;
     window.show();
@@ -1032,11 +1442,40 @@ function notifyUpdateReady(previous: RuntimeSnapshot | null, next: RuntimeSnapsh
   notification.show();
 }
 
+function serviceDeferredNativeSignOut(): void {
+  if (!pendingNativeSignOut) return;
+  const decision = resolveDeferredNativeSignOut(
+    pendingNativeSignOut,
+    runtimeSnapshot?.account ?? null,
+    runtimeBridgeClient?.isCommandChannelLive() === true,
+  );
+  if (decision === "clear") {
+    console.info("[NativeActionReview] deferred-native-signout-cleared owner-changed-or-signed-out");
+    pendingNativeSignOut = null;
+    return;
+  }
+  if (decision !== "submit" || !runtimeBridgeClient) return;
+  try {
+    const commandId = runtimeBridgeClient.submit({ type: "account.sign-out" });
+    console.info(`[NativeActionReview] deferred-native-signout-submitted command_id=${commandId}`);
+    pendingNativeSignOut = null;
+  } catch {
+    console.warn("[NativeActionReview] deferred-native-signout-submit-retry");
+  }
+}
+
 function refreshRuntimeSnapshot(): void {
   void serviceRuntimeNetworkTransfer();
   const previousRuntimeSnapshot = runtimeSnapshot;
   const previousRuntimeState = runtimeSnapshot ? { connected: true, characterCount: runtimeSnapshot.characters.length } : null;
   runtimeSnapshot = runtimeBridgeClient?.readSnapshot() ?? null;
+  if (!runtimeSnapshot || previousRuntimeSnapshot?.schedulerContext?.generation !== runtimeSnapshot.schedulerContext?.generation
+      || previousRuntimeSnapshot?.account?.userId !== runtimeSnapshot.account?.userId
+      || previousRuntimeSnapshot?.account?.deviceId !== runtimeSnapshot.account?.deviceId) schedulerMainFence.invalidate();
+  if (!runtimeSnapshot || !previousRuntimeSnapshot ||
+      characterUninstallAccount(previousRuntimeSnapshot) !== characterUninstallAccount(runtimeSnapshot)) invalidateCharacterUninstallConsent();
+  agentConsentSession.observe(runtimeSnapshot?.account);
+  serviceDeferredNativeSignOut();
   notifyUpdateReady(previousRuntimeSnapshot, runtimeSnapshot);
   runtimeConnectionObserved ||= runtimeSnapshot !== null;
   consecutiveRuntimeMisses = runtimeSnapshot ? 0 : consecutiveRuntimeMisses + 1;
@@ -1091,9 +1530,14 @@ function scheduleRuntimeSnapshotPoll(): void {
 }
 function setRuntimeBridgeLaunch(next: RuntimeBridgeLaunch | null): void {
   if (!next) return;
+  invalidateCharacterUninstallConsent();
   runtimeBridgeClient = new FileRuntimeBridge(next);
+  previewLease = null;
   lastChatPresentationActive = null;
   lastChatPresentationSyncAtMs = 0;
+  lastPetMiniChatActive = null;
+  lastPetMiniChatSyncAtMs = 0;
+  petMiniChatRepairUntilMs = 0;
   runtimeConnectionObserved = false;
   runtimeOwnerExitRequested = false;
   consecutiveRuntimeMisses = 0;
@@ -1107,24 +1551,28 @@ function setCredentialBroker(args: readonly string[]): void {
   if (next) credentialBrokerClient = new CredentialBrokerClient(next);
 }
 
-ipcMain.handle("ocp:get-bootstrap", (event) => { const record = senderWindow(event.sender); if (!record) throw new Error("untrusted renderer"); return { intent: record.intent, platform: process.platform, runtimeBridge: runtimeSnapshot ? "connected" : "unavailable", appearance, storeUrl, storeLink: pendingStoreLink, onboarding: onboardingState } as const; });
+ipcMain.handle("ocp:get-bootstrap", (event) => { const record = senderWindow(event); if (!record) throw new Error("untrusted renderer"); return { intent: record.intent, platform: process.platform, runtimeBridge: runtimeSnapshot ? "connected" : "unavailable", appearance, storeUrl, storeLink: pendingStoreLink, onboarding: onboardingState } as const; });
 ipcMain.handle("ocp:complete-onboarding", (event, reason: unknown) => {
-  if (!senderWindow(event.sender) || typeof reason !== "string" || !onboardingCompletionReasons.includes(reason as (typeof onboardingCompletionReasons)[number])) throw new Error("invalid onboarding completion request");
+  if (!senderWindow(event) || typeof reason !== "string" || !onboardingCompletionReasons.includes(reason as (typeof onboardingCompletionReasons)[number])) throw new Error("invalid onboarding completion request");
   const next = completeOnboarding(reason as (typeof onboardingCompletionReasons)[number]);
   persistOnboarding(next);
   return next;
 });
-ipcMain.handle("ocp:open-view", (event, view: unknown) => { if (!senderWindow(event.sender) || !shellViews.includes(view as ShellView)) throw new Error("invalid view request"); routeIntent({ view: view as ShellView, source: "shell-navigation" }); });
+ipcMain.handle("ocp:open-view", (event, view: unknown) => { if (!senderWindow(event) || !shellViews.includes(view as ShellView)) throw new Error("invalid view request"); routeIntent({ view: view as ShellView, source: "shell-navigation" }); });
 ipcMain.handle("ocp:open-animation-studio", (event) => {
-  if (!senderWindow(event.sender)) throw new Error("untrusted renderer");
+  if (!senderWindow(event)) throw new Error("untrusted renderer");
   openAnimationStudioWindow();
 });
 ipcMain.handle("ocp:studio:get-environment", (event): StudioEnvironment => {
-  if (!trustedStudioSender(event.sender)) throw new Error("untrusted Studio renderer");
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
   return studioEnvironment();
 });
+ipcMain.handle("ocp:studio:request-desktop-handoff", async (event): Promise<StudioDesktopHandoffResult> => {
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
+  return await requestStudioDesktopHandoffFromRuntime();
+});
 ipcMain.handle("ocp:studio:oauth-begin", async (event): Promise<StudioOAuthBeginResult> => {
-  if (!trustedStudioSender(event.sender)) throw new Error("untrusted Studio renderer");
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
   const previous = studioOAuthLoopback;
   studioOAuthLoopback = null;
   if (previous) await previous.close().catch(() => undefined);
@@ -1134,14 +1582,14 @@ ipcMain.handle("ocp:studio:oauth-begin", async (event): Promise<StudioOAuthBegin
   return { redirectUrl: loopback.redirectUrl };
 });
 ipcMain.handle("ocp:studio:oauth-open", async (event, candidate: unknown): Promise<void> => {
-  if (!trustedStudioSender(event.sender)) throw new Error("untrusted Studio renderer");
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
   if (!studioOAuthLoopback) throw new Error("Studio OAuth callback is not active");
   const input = sanitizeStudioOAuthOpenInput(candidate);
   if (!input) throw new Error("invalid Studio OAuth URL");
   await shell.openExternal(input.url);
 });
 ipcMain.handle("ocp:studio:oauth-wait", async (event): Promise<StudioOAuthCallbackResult> => {
-  if (!trustedStudioSender(event.sender)) throw new Error("untrusted Studio renderer");
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
   const loopback = studioOAuthLoopback;
   if (!loopback) return { status: "error", error: "Studio OAuth callback is not active" };
 
@@ -1157,11 +1605,11 @@ ipcMain.handle("ocp:studio:oauth-wait", async (event): Promise<StudioOAuthCallba
   return result;
 });
 ipcMain.handle("ocp:studio:choose-workspace", async (event): Promise<StudioWorkspaceResult> => {
-  if (!trustedStudioSender(event.sender)) throw new Error("untrusted Studio renderer");
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
   return await chooseStudioWorkspace();
 });
 ipcMain.handle("ocp:studio:save-project", async (event, candidate: unknown): Promise<StudioSaveResult> => {
-  if (!trustedStudioSender(event.sender)) throw new Error("untrusted Studio renderer");
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
   const input = sanitizeStudioProjectSaveInput(candidate);
   if (!input) throw new Error("invalid Studio project save request");
   const workspace = await ensureStudioWorkspace();
@@ -1171,7 +1619,7 @@ ipcMain.handle("ocp:studio:save-project", async (event, candidate: unknown): Pro
   return { status: "saved", fileName: input.fileName, workspaceName: path.basename(workspace) };
 });
 ipcMain.handle("ocp:studio:save-package", async (event, candidate: unknown): Promise<StudioSaveResult> => {
-  if (!trustedStudioSender(event.sender)) throw new Error("untrusted Studio renderer");
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
   const input = sanitizeStudioPackageSaveInput(candidate);
   if (!input) throw new Error("invalid Studio package save request");
   const workspace = await ensureStudioWorkspace();
@@ -1186,19 +1634,19 @@ ipcMain.handle("ocp:studio:save-package", async (event, candidate: unknown): Pro
   return { status: "saved", fileName: input.fileName, workspaceName: path.basename(workspace) };
 });
 ipcMain.handle("ocp:studio:get-signing-identity", (event): StudioSigningIdentity => {
-  if (!trustedStudioSender(event.sender)) throw new Error("untrusted Studio renderer");
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
   const identity = studioPublicSigningIdentity();
   if (!identity) throw new Error("OCP Studio signing is not configured for this Desktop");
   return identity;
 });
 ipcMain.handle("ocp:studio:provision-signing-identity", (event, candidate: unknown): StudioSigningIdentity => {
-  if (!trustedStudioSender(event.sender)) throw new Error("untrusted Studio renderer");
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
   const input = sanitizeStudioSigningProvisionInput(candidate);
   if (!input) throw new Error("invalid Studio signing provisioning request");
   return provisionStudioSigningIdentity(input.publisherId);
 });
 ipcMain.handle("ocp:studio:sign-package-draft", (event, candidate: unknown): StudioSignedPackageResult => {
-  if (!trustedStudioSender(event.sender)) throw new Error("untrusted Studio renderer");
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
   const input = sanitizeStudioPackageSignInput(candidate);
   if (!input) throw new Error("invalid Studio signing request");
   const configuration = studioSigningConfigurationForDesktop();
@@ -1208,8 +1656,37 @@ ipcMain.handle("ocp:studio:sign-package-draft", (event, candidate: unknown): Stu
   }
   return { bytes: signStudioPackageDraft(input.bytes, configuration, signerPath) };
 });
+ipcMain.handle("ocp:studio:auth-request", async (event, candidate: unknown): Promise<StudioAuthResponse> => {
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
+  const input = sanitizeStudioAuthRequest(candidate, studioSupabaseAuthBase());
+  if (!input) throw new Error("invalid Studio Auth request");
+
+  const headers = new Headers({ accept: "application/json", apikey: input.apiKey });
+  if (input.authorization) headers.set("authorization", input.authorization);
+  if (input.contentType) headers.set("content-type", input.contentType);
+  if (input.xClientInfo) headers.set("x-client-info", input.xClientInfo);
+
+  const cloudSession = await studioCloudSession();
+  const response = await cloudSession.fetch(input.url, {
+    method: input.method,
+    headers,
+    body: input.body ?? undefined,
+    redirect: "error",
+    signal: AbortSignal.timeout(30_000),
+  });
+  const bodyText = await response.text();
+  if (!studioCloudResponseBodyWithinLimit(bodyText)) {
+    throw new Error("Studio Auth response exceeded the allowed size");
+  }
+  return {
+    status: response.status,
+    contentType: response.headers.get("content-type") ?? "application/json",
+    bodyText,
+  };
+});
+
 ipcMain.handle("ocp:studio:cloud-request", async (event, candidate: unknown): Promise<StudioCloudResponse> => {
-  if (!trustedStudioSender(event.sender)) throw new Error("untrusted Studio renderer");
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
   const input = sanitizeStudioCloudRequest(candidate, studioCloudApiBase());
   if (!input) throw new Error("invalid Studio Cloud request");
 
@@ -1236,7 +1713,7 @@ ipcMain.handle("ocp:studio:cloud-request", async (event, candidate: unknown): Pr
   };
 });
 ipcMain.handle("ocp:studio:upload-presigned", async (event, candidate: unknown): Promise<StudioPresignedUploadResult> => {
-  if (!trustedStudioSender(event.sender)) throw new Error("untrusted Studio renderer");
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
   const input = sanitizeStudioPresignedUploadInput(candidate);
   if (!input) throw new Error("invalid Studio presigned upload request");
 
@@ -1244,8 +1721,32 @@ ipcMain.handle("ocp:studio:upload-presigned", async (event, candidate: unknown):
   const status = await uploadStudioPresignedBytes(cloudSession, input.url, input.bytes);
   return { status };
 });
+ipcMain.handle("ocp:studio:skill-test-start", async (event, candidate: unknown): Promise<StudioSkillTestResult> => {
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
+  const input = sanitizeStudioSkillTestStartInput(candidate);
+  if (!input) throw new Error("invalid Studio Skill Runtime test request");
+  return await studioSkillTestManager().start(input);
+});
+ipcMain.handle("ocp:studio:skill-test-invoke", async (event, candidate: unknown): Promise<StudioSkillTestResult> => {
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
+  const input = sanitizeStudioSkillTestInvokeInput(candidate);
+  if (!input) throw new Error("invalid Studio Skill Runtime invocation request");
+  return await studioSkillTestManager().invoke(input);
+});
+ipcMain.handle("ocp:studio:skill-test-consent", async (event, candidate: unknown): Promise<StudioSkillTestResult> => {
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
+  const input = sanitizeStudioSkillTestConsentInput(candidate);
+  if (!input) throw new Error("invalid Studio Skill Runtime consent request");
+  return await studioSkillTestManager().consent(input);
+});
+ipcMain.handle("ocp:studio:skill-test-cancel", (event, candidate: unknown): StudioSkillTestResult => {
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
+  const input = sanitizeStudioSkillTestCancelInput(candidate);
+  if (!input) throw new Error("invalid Studio Skill Runtime cancel request");
+  return studioSkillTestManager().cancel(input);
+});
 ipcMain.handle("ocp:studio:reveal-last-output", async (event): Promise<StudioRevealResult> => {
-  if (!trustedStudioSender(event.sender)) throw new Error("untrusted Studio renderer");
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
   if (!studioLastOutputPath || !existsSync(studioLastOutputPath)) {
     studioLastOutputPath = null;
     persistStudioDesktopState();
@@ -1255,7 +1756,7 @@ ipcMain.handle("ocp:studio:reveal-last-output", async (event): Promise<StudioRev
   return { status: "revealed", fileName: path.basename(studioLastOutputPath) };
 });
 ipcMain.handle("ocp:studio:install-last-build-to-runtime", (event): StudioRuntimeTestResult => {
-  if (!trustedStudioSender(event.sender)) throw new Error("untrusted Studio renderer");
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
   if (!studioLastOutputPath || !existsSync(studioLastOutputPath)) {
     studioLastOutputPath = null;
     persistStudioDesktopState();
@@ -1266,17 +1767,54 @@ ipcMain.handle("ocp:studio:install-last-build-to-runtime", (event): StudioRuntim
   routeIntent({ view: "characters", source: "shell-navigation" });
   return { status: "submitted", requestId, fileName: path.basename(studioLastOutputPath) };
 });
-ipcMain.handle("ocp:open-store", async (event) => { if (!senderWindow(event.sender) || !storeUrl) throw new Error("store unavailable"); await shell.openExternal(storeUrl); });
+ipcMain.handle("ocp:studio:install-last-signed-skill", async (event, candidate: unknown): Promise<StudioSkillInstallResult> => {
+  if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
+  const input = sanitizeStudioSkillInstallInput(candidate);
+  if (!input) throw new Error("invalid signed Skill install request");
+  if (!studioLastOutputPath || !existsSync(studioLastOutputPath)) {
+    studioLastOutputPath = null;
+    persistStudioDesktopState();
+    return { status: "no-signed-skill" };
+  }
+  if (!runtimeBridgeClient || !runtimeBridgeClient.isCommandChannelLive()) return { status: "runtime-unavailable" };
+  const identity = studioPublicSigningIdentity();
+  if (!identity) return { status: "failed", error: "Desktop signing identity is unavailable" };
+  const bytes = readFileSync(studioLastOutputPath);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  if (sha256 !== input.expectedSha256) return { status: "failed", error: "Signed Skill output changed after build; rebuild before installing" };
+  const requestId = runtimeBridgeClient.submitSystemLocalSkillInstall({
+    packagePath: studioLastOutputPath,
+    sha256,
+    publisherId: identity.publisherId,
+    keyId: identity.keyId,
+    publicKeyHex: identity.publicKeyHex,
+  });
+  const result = await waitForRuntimeCommandResult(requestId, "local.install-skill");
+  if (!result) return { status: "failed", error: "Runtime Skill installation timed out", requestId };
+  if (result.status !== "succeeded") return { status: "failed", error: result.errorCode || "Runtime rejected the signed Skill package", requestId };
+  return { status: "installed", sha256, requestId };
+});
+ipcMain.handle("ocp:open-store", async (event) => { if (!senderWindow(event) || !storeUrl) throw new Error("store unavailable"); await shell.openExternal(storeUrl); });
 ipcMain.handle("ocp:confirm-character-uninstall", async (event, candidate: unknown) => {
-  const record = senderWindow(event.sender);
+  const record = senderWindow(event);
   if (!record || record.view !== "characters" || !candidate || typeof candidate !== "object") return false;
-  const input = candidate as { name?: unknown; active?: unknown; locale?: unknown };
-  const name = typeof input.name === "string" ? input.name.trim().slice(0, 120) : "";
-  const active = input.active === true;
-  const locale = input.locale === "th" ? "th" : "en";
-  if (!name) return false;
-  const thai = locale === "th";
-  const result = await dialog.showMessageBox(record.window, {
+  if (characterUninstallBusy) return false;
+  // Any new confirmation attempt supersedes an unused prior grant.
+  invalidateCharacterUninstallConsent();
+  const input = candidate as { packageId?: unknown; version?: unknown; locale?: unknown };
+  const command = sanitizeRuntimeBridgeCommand({ type: "character.uninstall", packageId: input.packageId, version: input.version });
+  if (!command || command.type !== "character.uninstall") return false;
+  const target = { packageId: command.packageId, version: command.version };
+  const epoch = characterUninstallEpoch;
+  characterUninstallBusy = true;
+  try {
+    const context = await characterUninstallContext(event, target, epoch);
+    if (!context) return false;
+    const name = context.name.trim().slice(0, 120) + " (" + target.packageId + " @ " + target.version + ")";
+    const active = context.active;
+    const locale = input.locale === "th" ? "th" : "en";
+    const thai = locale === "th";
+    const result = await dialog.showMessageBox(context.caller.window, {
     type: "warning",
     title: thai ? "ถอนการติดตั้งตัวละคร?" : "Uninstall character?",
     message: thai ? `นำ ${name} ออกจากเครื่องนี้หรือไม่?` : `Remove ${name} from this computer?`,
@@ -1284,14 +1822,21 @@ ipcMain.handle("ocp:confirm-character-uninstall", async (event, candidate: unkno
       ? (thai ? "ตัวละครนี้กำลังใช้งานอยู่ Runtime จะสลับไปยังตัวละครที่ติดตั้งตัวอื่นก่อนถอนการติดตั้ง" : "This is the active character. Runtime will switch to another installed character before removal.")
       : "",
     buttons: thai ? ["ยกเลิก", "ถอนการติดตั้ง"] : ["Cancel", "Uninstall"],
-    defaultId: 1,
+    defaultId: 0,
     cancelId: 0,
     noLink: true,
   });
-  return result.response === 1;
+    if (result.response !== 1) return false;
+    const current = await characterUninstallContext(event, target, epoch);
+    if (!sameCharacterUninstallContext(context, current)) return false;
+    characterUninstallGrant = { ...context, expiresAt: Date.now() + 30_000, expiresMonotonic: performance.now() + 30_000 };
+    return true;
+  } finally {
+    characterUninstallBusy = false;
+  }
 });
 ipcMain.handle("ocp:open-account", async (event, connectDesktop: unknown) => {
-  if (!senderWindow(event.sender) || !storeUrl || typeof connectDesktop !== "boolean") throw new Error("store unavailable or request invalid");
+  if (!senderWindow(event) || !storeUrl || typeof connectDesktop !== "boolean") throw new Error("store unavailable or request invalid");
   const accountUrl = new URL(storeUrl);
   accountUrl.searchParams.set("view", "account");
   if (connectDesktop) accountUrl.searchParams.set("desktop", "1");
@@ -1299,11 +1844,11 @@ ipcMain.handle("ocp:open-account", async (event, connectDesktop: unknown) => {
   await shell.openExternal(accountUrl.toString());
 });
 ipcMain.handle("ocp:open-gemini-api-keys", async (event) => {
-  if (!senderWindow(event.sender)) throw new Error("untrusted renderer");
+  if (!senderWindow(event)) throw new Error("untrusted renderer");
   await shell.openExternal(GEMINI_API_KEYS_URL);
 });
 ipcMain.handle("ocp:install-local-character", async (event) => {
-  const record = senderWindow(event.sender);
+  const record = senderWindow(event);
   if (!record || record.view !== "characters") return { status: "failed", errorCode: "invalid-window" } as const;
   if (!runtimeBridgeClient) return { status: "failed", errorCode: "runtime-unavailable" } as const;
   const selection = await dialog.showOpenDialog(record.window, {
@@ -1311,7 +1856,7 @@ ipcMain.handle("ocp:install-local-character", async (event) => {
     properties: ["openFile"],
     filters: [{ name: "OCP Character Package", extensions: ["ocp"] }],
   });
-  if (selection.canceled || selection.filePaths.length !== 1) return { status: "cancelled" } as const;
+  if (selection.canceled || selection.filePaths.length !== 1 || senderWindow(event) !== record) return { status: "cancelled" } as const;
   const packagePath = path.normalize(selection.filePaths[0]);
   try {
     const requestId = runtimeBridgeClient.submitSystemLocalInstall(packagePath);
@@ -1321,7 +1866,7 @@ ipcMain.handle("ocp:install-local-character", async (event) => {
   }
 });
 ipcMain.handle("ocp:install-local-effect", async (event) => {
-  const record = senderWindow(event.sender);
+  const record = senderWindow(event);
   if (!record || record.view !== "characters") return { status: "failed", errorCode: "invalid-window" } as const;
   if (!runtimeBridgeClient) return { status: "failed", errorCode: "runtime-unavailable" } as const;
   const selection = await dialog.showOpenDialog(record.window, {
@@ -1329,7 +1874,7 @@ ipcMain.handle("ocp:install-local-effect", async (event) => {
     properties: ["openFile"],
     filters: [{ name: "OCP Effect Pack", extensions: ["ocp"] }],
   });
-  if (selection.canceled || selection.filePaths.length !== 1) return { status: "cancelled" } as const;
+  if (selection.canceled || selection.filePaths.length !== 1 || senderWindow(event) !== record) return { status: "cancelled" } as const;
   const packagePath = path.normalize(selection.filePaths[0]);
   try {
     const requestId = runtimeBridgeClient.submitSystemLocalEffectInstall(packagePath);
@@ -1338,27 +1883,211 @@ ipcMain.handle("ocp:install-local-effect", async (event) => {
     return { status: "failed", errorCode: "invalid-package-path" } as const;
   }
 });
-ipcMain.handle("ocp:set-appearance", (event, candidate: unknown) => { if (!senderWindow(event.sender)) throw new Error("untrusted renderer"); const next = sanitizeShellAppearance(candidate); if (!next) throw new Error("invalid appearance preference"); persistAppearance(next); return appearance; });
+ipcMain.handle("ocp:set-appearance", (event, candidate: unknown) => { if (!senderWindow(event)) throw new Error("untrusted renderer"); const next = sanitizeShellAppearance(candidate); if (!next) throw new Error("invalid appearance preference"); persistAppearance(next); return appearance; });
 ipcMain.handle("ocp:get-runtime-state", (event) => {
-  const record = senderWindow(event.sender);
+  const record = senderWindow(event);
   if (!record) throw new Error("untrusted renderer");
   return projectRuntimeSnapshotForView(runtimeSnapshot, viewUsesRuntimePreviewMedia(record.view));
 });
-ipcMain.handle("ocp:runtime-command", (event, candidate: unknown) => {
-  if (!senderWindow(event.sender)) throw new Error("untrusted renderer");
+
+ipcMain.handle("ocp:scheduler-command", async (event, candidate:unknown) => {
+  const caller=senderWindow(event);
+  const request=schedulerRequest(candidate);
+  const snapshotContext=(snapshot:RuntimeSnapshot|null):SchedulerContext|null => {
+    return snapshot?.account && snapshot.schedulerContext ? {account:snapshot.account,generation:snapshot.schedulerContext.generation} : null;
+  };
+  const readCurrentSnapshot=async ():Promise<RuntimeSnapshot|null> => runtimeBridgeClient?.readSchedulerSnapshot() ?? null;
+  if (!caller || caller.view!=="home" || !request) throw new Error("Scheduler unavailable");
+  const trace=(stage:string):void=>{
+    const line=schedulerDiagnosticLine(request.type==="scheduler-enable"?"enable":request.type==="scheduler-disable"?"disable":"read",stage);
+    if(line) console.info(line);
+  };
+  trace("received");
+  const context=snapshotContext(await readCurrentSnapshot());
+  if (!context?.account.signedIn) {trace("context-rejected");throw new Error("Scheduler unavailable");}
+  const ticket=schedulerMainFence.begin(context,performance.now());
+  if (!ticket) {trace("busy");throw new Error("Scheduler busy");}
+  try {
+    const confirm=request.type==="scheduler-enable" || request.type==="scheduler-reference-create"
+      || (request.type==="scheduler-control" && request.command==="resume");
+    if (confirm) {
+      trace("confirming");
+      const action=request.type==="scheduler-enable" ? "Enable finite Scheduler session" : request.type==="scheduler-reference-create" ? "Create reference job" : "Resume reference job";
+      const approved=await dialog.showMessageBox(caller.window, {
+        type:"warning",title:"OCP Background Tasks — explicit consent",message:action + "?",
+        detail:"Experimental local reference work only: fixed 120 deterministic steps, no model, Skill, MCP, email or automatic Chat message. The Native session lasts at most 180 seconds including verification; it does not reconnect automatically. Expired or restarted jobs require a new explicit session and manual Resume. A future due time may outlive this session. Your Cloud token travels only in private Native→Kernel identity verification.",
+        buttons:["Cancel",action],defaultId:0,cancelId:0,noLink:true,
+      });
+      if (approved.response!==1) {trace("consent-rejected");throw new Error("Scheduler consent not granted");}
+      trace("confirmed");
+    }
+    const dispatchContext=snapshotContext(await readCurrentSnapshot());
+    if (!senderWindow(event) || !schedulerMainFence.arm(ticket,dispatchContext,performance.now())) {trace("fence-rejected");throw new Error("Scheduler unavailable");}
+    const accountBinding=createHash("sha256").update(`ocp-scheduler/1|${context.account.userId}|${context.account.deviceId}`,"utf8").digest("hex");
+    trace("dispatching");
+    const id=runtimeBridgeClient!.submitSystemScheduler({request,accountBinding,sessionGeneration:context.generation,requestId:ticket.id});
+    trace("dispatched");
+    while (true) {
+      const snapshot=await readCurrentSnapshot();
+      const replyContext=snapshotContext(snapshot);
+      if (!schedulerMainFence.current(ticket,replyContext,performance.now()) || !senderWindow(event)) break;
+      const result=snapshot?.commandResults.find(item=>item.id===id && item.type==="agent.scheduler.dispatch" && item.status!=="accepted");
+      if (result) {
+        if (result.status==="failed" && result.errorCode==="scheduler-denied" && snapshot?.schedulerContext?.status==="live") throw new Error("Scheduler command denied");
+        if (result.status!=="succeeded" || (request.type!=="scheduler-disable" && snapshot?.schedulerContext?.status!=="live")) {trace("reply-rejected");throw new Error("Scheduler unavailable");}
+        const reply=schedulerMainFence.accept(ticket,replyContext,performance.now(),request,result.schedulerReply);
+        if (!reply) {trace("reply-rejected");throw new Error("Scheduler unavailable");}
+        trace("reply-accepted");
+        return reply;
+      }
+      await new Promise(resolve=>setTimeout(resolve,20));
+    }
+    trace("wait-ended");
+    throw new Error("Scheduler unavailable");
+  } catch(error) {trace("exception");throw error;} finally { schedulerMainFence.finish(ticket); }
+});
+ipcMain.handle("ocp:runtime-command", async (event, candidate: unknown) => {
+  const caller = senderWindow(event);
+  if (!caller) throw new Error("untrusted renderer");
   const command = sanitizeRuntimeBridgeCommand(candidate);
-  if (!command || !runtimeBridgeClient) throw new Error("runtime adapter unavailable or request invalid");
+  if (!command) throw new Error("invalid runtime command");
+  if (!runtimeBridgeClient || !runtimeBridgeClient.isCommandChannelLive()) throw new Error("runtime adapter unavailable");
   if (command.type === "character.uninstall") {
-    console.info(`[CharacterUninstall] electron-request package=${command.packageId} version=${command.version}`);
+    // Consume before the asynchronous fresh inventory read. No renderer token
+    // or boolean is authority, and concurrent attempts cannot reuse a grant.
+    const grant = characterUninstallGrant;
+    characterUninstallGrant = null;
+    if (characterUninstallBusy || !grant || !characterUninstallGrantFresh(grant) ||
+        command.packageId !== grant.target.packageId || command.version !== grant.target.version) throw new Error("character uninstall consent required");
+    characterUninstallBusy = true;
+    try {
+      const current = await characterUninstallContext(event, grant.target, grant.epoch);
+      if (!sameCharacterUninstallContext(grant, current) || !characterUninstallGrantFresh(grant)) throw new Error("character uninstall consent expired or context changed");
+      return grant.bridge.submit(command);
+    } finally {
+      characterUninstallBusy = false;
+    }
   }
-  const id = runtimeBridgeClient.submit(command);
-  if (command.type === "character.uninstall") {
-    console.info(`[CharacterUninstall] electron-submitted id=${id}`);
+  if (isOwnedPreviewCommand(command.type)) {
+    syncChatPresentation();
+    const lease = ownedPreviewLease(previewLease, caller);
+    if (caller.view === "characters") rememberManagerPreview(caller.window, command, lease !== null);
+    // Inactive Preview is an expected cancellation during focus handoff.
+    // Never submit a command without a matching trusted Main-side lease.
+    // Null is deliberately not a successful command receipt.
+    if (!lease) {
+      if (process.env.OCP_QA_BRIDGE_TRACE === "1") console.info(`[DesktopShellPreviewOwner] inactive-command-discarded view=${caller.view} type=${command.type}`);
+      return null;
+    }
+    return runtimeBridgeClient.submitSystemPreviewCommand(lease.owner, lease.generation, command);
   }
+  // Invalidate any in-flight Agent consent BEFORE a sign-out command queues.
+  if (command.type === "account.sign-out" || command.type === "account.agent-disable") {
+    agentConsentSession.invalidate();
+    invalidateCharacterUninstallConsent();
+    schedulerMainFence.invalidate();
+  }
+  // Capture the actual Runtime account BEFORE presenting any asynchronous
+  // consent dialog. The renderer cannot claim an owner or SID. A switch to a
+  // different account while the dialog is open invalidates consent.
+  const agentConsentCommand = command.type === "account.agent-enable" || command.type === "agent.meeting-notes.prepare" || command.type === "agent.email-mock.propose";
+  const consentAccount = agentConsentCommand && runtimeSnapshot?.account?.signedIn
+    ? { userId: runtimeSnapshot.account.userId, deviceId: runtimeSnapshot.account.deviceId }
+    : null;
+  const consentSessionTicket = agentConsentCommand ? agentConsentSession.capture() : null;
+  if (agentConsentCommand && (!consentAccount || !consentAccount.userId)) {
+    throw new Error("agent consent requires a signed-in Runtime account");
+  }
+  if (command.type === "account.agent-enable") {
+    // The browser/renderer cannot assert user consent with a boolean. Only an
+    // Electron-main-owned native confirmation enables the private Agent proof.
+    // Reconfirm the sender and Runtime heartbeat AFTER the asynchronous modal.
+    const approved = await dialog.showMessageBox(caller.window, {
+      type: "warning",
+      title: "OCP Agent Cloud — explicit consent",
+      message: "Allow a one-time private Cloud identity verification?",
+      detail: "OCP will send your current Cloud access token directly from the trusted Native Runtime to the Kernel for HTTPS identity verification. No Agent tasks, file access or email actions will be enabled by this experimental proof. The proof expires automatically.",
+      buttons: ["Cancel", "Verify identity once"],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    });
+    if (approved.response !== 1) throw new Error("agent consent not granted");
+    if (!senderWindow(event) || !runtimeBridgeClient?.isCommandChannelLive()) {
+      throw new Error("runtime adapter unavailable after consent");
+    }
+  }
+  if (command.type === "agent.email-mock.propose") {
+    const approved = await dialog.showMessageBox(caller.window, {
+      type: "warning",
+      title: "OCP Agent — QA-only mock email",
+      message: "Request a simulated email approval to qa@example.invalid?",
+      detail: "Testing only. Cloud identity is verified via SEC-040 private IPC. A SECOND independent native consent dialog will be required before any simulated effect. Real email sending is disabled. Do not use production account data.",
+      buttons: ["Cancel", "Continue mock QA"],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    });
+    if (approved.response !== 1) throw new Error("mock QA consent denied");
+    if (!senderWindow(event) || !runtimeBridgeClient?.isCommandChannelLive()) {
+      throw new Error("runtime adapter unavailable after QA consent");
+    }
+  }
+  if (command.type === "agent.meeting-notes.prepare") {
+    const approved = await dialog.showMessageBox(caller.window, {
+      type: "warning",
+      title: "OCP Meeting Notes — preview permission",
+      message: "Prepare and save these meeting notes locally?",
+      detail: "Preview only: avoid confidential plant data until physical acceptance. The authenticated Native Credential Broker encrypts queued notes using Windows user-scoped DPAPI before Electron writes any command file; the trusted Native Runtime decrypts only within its process and the Kernel persists results using per-account encrypted SQLCipher. Cloud identity is verified privately by Kernel; no email or external Agent tools run. A preview-enabled build and reviewed Skill are required.",
+      buttons: ["Cancel", "Prepare notes"],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    });
+    if (approved.response !== 1) throw new Error("Agent Task preview consent not granted");
+    if (!senderWindow(event) || !runtimeBridgeClient?.isCommandChannelLive()) {
+      throw new Error("runtime adapter unavailable after consent");
+    }
+  }
+  if (agentConsentCommand && (
+    !runtimeBridgeClient?.isCommandChannelLive()
+    || !agentConsentSession.isCurrent(consentSessionTicket, runtimeBridgeClient?.readSnapshot()?.account)
+    || !runtimeSnapshot?.account?.signedIn
+    || runtimeSnapshot.account.userId !== consentAccount?.userId
+    || runtimeSnapshot.account.deviceId !== consentAccount?.deviceId
+  )) {
+    throw new Error("Agent account changed while requesting consent");
+  }
+  // The command bridge is a file-backed queue. Never serialize private
+  // meeting notes as plaintext: encrypt using the current Windows user's
+  // DPAPI identity in Electron Main before writing the command file.
+  // A forged protected command from the renderer is never accepted by the
+  // command sanitizer; only this Electron-main branch constructs it.
+  let forwardedCommand = command;
+  if (command.type === "agent.meeting-notes.prepare") {
+    if (!credentialBrokerClient) {
+      throw new Error("Native credential broker unavailable");
+    }
+    const binding = meetingNotesAccountBinding(consentAccount!.userId, consentAccount!.deviceId);
+    forwardedCommand = await protectMeetingNotesForRuntime(
+      command.notes, process.platform,
+      (value) => credentialBrokerClient!.sealAgentNotes(value, binding),
+      binding,
+      command.useLocalModel === true,
+    );
+    if (!senderWindow(event) || !runtimeBridgeClient?.isCommandChannelLive()
+        || !agentConsentSession.isCurrent(consentSessionTicket, runtimeBridgeClient?.readSnapshot()?.account)
+        || !runtimeSnapshot?.account?.signedIn
+        || runtimeSnapshot.account.userId !== consentAccount?.userId
+        || runtimeSnapshot.account.deviceId !== consentAccount?.deviceId) {
+      throw new Error("Agent account changed during DPAPI sealing");
+    }
+  }
+  const id = runtimeBridgeClient.submit(forwardedCommand);
   return id;
 });
 ipcMain.handle("ocp:store-provider-credential", async (event, candidate: unknown) => {
-  const record = senderWindow(event.sender);
+  const record = senderWindow(event);
   const input = sanitizeCredentialStoreInput(candidate);
   // The first-run wizard can be rendered above any trusted native Shell view.
   // Credentials still cross only the narrow sanitized IPC boundary into the OS
@@ -1366,6 +2095,31 @@ ipcMain.handle("ocp:store-provider-credential", async (event, candidate: unknown
   if (!record || !input) return { ok: false, code: "invalid-request" } as const;
   if (!credentialBrokerClient) return { ok: false, code: "broker-unavailable" } as const;
   return credentialBrokerClient.store(input);
+});
+ipcMain.handle("ocp:chatgpt-plan:list", (event) => {
+  if (!senderWindow(event) || !chatGPTPlanCoordinator) return [];
+  return chatGPTPlanCoordinator.list();
+});
+ipcMain.handle("ocp:chatgpt-plan:active", (event) => {
+  if (!senderWindow(event) || !chatGPTPlanCoordinator) return null;
+  return chatGPTPlanCoordinator.active();
+});
+ipcMain.handle("ocp:chatgpt-plan:sign-in", async (event, profileId: unknown) => {
+  if (!senderWindow(event) || !chatGPTPlanCoordinator) return { ok: false, code: "unavailable" } as const;
+  const selected = typeof profileId === "string" && profileId.length <= 64 ? profileId : "";
+  return chatGPTPlanCoordinator.signIn(selected);
+});
+ipcMain.handle("ocp:chatgpt-plan:select", async (event, profileId: unknown) => {
+  if (!senderWindow(event) || !chatGPTPlanCoordinator || typeof profileId !== "string" || profileId.length > 64) return null;
+  return chatGPTPlanCoordinator.select(profileId);
+});
+ipcMain.handle("ocp:chatgpt-plan:sign-out", async (event, profileId: unknown) => {
+  if (!senderWindow(event) || !chatGPTPlanCoordinator || typeof profileId !== "string" || profileId.length > 64) return false;
+  return chatGPTPlanCoordinator.signOut(profileId);
+});
+ipcMain.handle("ocp:chatgpt-plan:models", async (event) => {
+  if (!senderWindow(event) || !chatGPTPlanCoordinator) return [];
+  return chatGPTPlanCoordinator.listModels();
 });
 app.on("second-instance", (_event, argv, _workingDirectory, additionalData) => {
   if (isRuntimeOwnerShutdownLaunch(argv)) {
@@ -1413,6 +2167,14 @@ app.on("second-instance", (_event, argv, _workingDirectory, additionalData) => {
 });
 app.whenReady().then(() => {
   console.info(`[DesktopShellTiming] app_ready process_ms=${Date.now() - shellProcessStartedAtMs} warm=${initialWarmLaunch}`);
+  chatGPTPlanCoordinator = new ChatGPTPlanCoordinator({
+    userDataPath: stableUserDataPath,
+    encryptionAvailable: () => safeStorage.isEncryptionAvailable(),
+    encryptString: (plainText) => safeStorage.encryptString(plainText),
+    decryptString: (encrypted) => safeStorage.decryptString(encrypted),
+    openExternal: async (url) => { await shell.openExternal(url); },
+    broker: () => credentialBrokerClient,
+  });
   appearance = sanitizeShellAppearance(readJson(appearancePath())) ?? DEFAULT_SHELL_APPEARANCE;
   onboardingState = sanitizeOnboardingState(readJson(onboardingPath())) ?? DEFAULT_ONBOARDING_STATE;
   readStudioDesktopState();
@@ -1421,7 +2183,28 @@ app.whenReady().then(() => {
   }
   void startStoreLoopbackReceiver();
   refreshRuntimeSnapshot();
-  routeIntent(currentIntent, warmRevealRequested);
+  // On a clean profile the Runtime opens the Shell in warm/hidden mode first.
+  // Explicitly reveal Home for incomplete onboarding instead of waiting for
+  // the Launcher to round-trip the localhost readiness check. The wizard
+  // renders automatically once the Runtime snapshot becomes available.
+  const firstRunPending = !onboardingState.completed;
+  if (firstRunPending && !pendingInstallHandoff && !pendingStoreLink) {
+    currentIntent = { view: "home", source: "command-line" };
+  }
+  const revealOnboardingShell = shouldRevealOnboardingShell(onboardingState, warmRevealRequested);
+  console.info(`[DesktopShellTiming] first_run_pending=${firstRunPending} warm=${initialWarmLaunch} reveal=${revealOnboardingShell}`);
+  routeIntent(currentIntent, revealOnboardingShell);
+  if (initialNativeApprovalPipe && process.platform === "win32"
+    && process.env.OCP_AGENT_NATIVE_APPROVAL_EXPERIMENTAL === "1") {
+    // This is a one-shot experimental receiver. The Kernel independently
+    // rejects any unpinned Desktop process before sending request data.
+    void runPinnedNativeApprovalLoop(
+      initialNativeApprovalPipe,
+      showKernelNativeApprovalDialog,
+      sendReadOnlyNativeApprovalPreview,
+      () => !appQuitting,
+    ).catch(() => console.warn("[NativeActionReview] receiver denied; real_email=disabled"));
+  }
   scheduleRuntimeSnapshotPoll();
   trySubmitInstallHandoff();
   syncChatPresentation();
@@ -1443,5 +2226,7 @@ app.on("before-quit", () => {
   const studioOAuth = studioOAuthLoopback;
   studioOAuthLoopback = null;
   if (studioOAuth) void studioOAuth.close();
+  studioSkillTestManagerInstance?.shutdown();
+  studioSkillTestManagerInstance = null;
 });
 app.on("window-all-closed", () => { if (!runtimeBridgeClient) app.quit(); });

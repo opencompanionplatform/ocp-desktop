@@ -1,0 +1,6 @@
+{
+  "schema": "ocp.skill/1",
+  "skillId": "meeting-notes",
+  "execution": { "backend": "prompt-only" },
+  "capabilities": {}
+}

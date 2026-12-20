@@ -15,7 +15,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{connect, Error as WebSocketError, Message, WebSocket};
+use tungstenite::{Error as WebSocketError, Message, WebSocket};
+
+use super::gemini_ws_proxy::{connect_gemini_ws, GeminiConnectError};
 
 pub const LIVE_VOICE_MODEL: &str = "gemini-3.8-live";
 pub const LIVE_VOICE_INPUT_RATE: u32 = 16_000;
@@ -72,7 +74,7 @@ impl GeminiLiveVoiceControl {
     }
 
     pub fn send_pcm16(&self, pcm_le: Vec<u8>) -> bool {
-        if pcm_le.is_empty() || pcm_le.len() % 2 != 0 {
+        if pcm_le.is_empty() || !pcm_le.len().is_multiple_of(2) {
             return false;
         }
         self.commands.send(Command::Audio(pcm_le)).is_ok()
@@ -111,6 +113,7 @@ impl GeminiLiveVoiceEvents {
 pub fn start_live_voice(
     api_key: String,
     system_instruction: String,
+    input_language_code: &str,
 ) -> Result<(GeminiLiveVoiceControl, GeminiLiveVoiceEvents), GeminiLiveVoiceStartError> {
     if api_key.trim().is_empty() {
         return Err(GeminiLiveVoiceStartError::MissingCredential);
@@ -120,11 +123,23 @@ pub fn start_live_voice(
         .chars()
         .take(2400)
         .collect::<String>();
+    let input_language_code = match input_language_code {
+        "th-TH" | "en-US" => input_language_code.to_owned(),
+        _ => String::new(),
+    };
     let (command_tx, command_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
     let worker = thread::Builder::new()
         .name("ocp-gemini-live-voice".to_owned())
-        .spawn(move || run_worker(api_key, instruction, command_rx, event_tx))
+        .spawn(move || {
+            run_worker(
+                api_key,
+                instruction,
+                input_language_code,
+                command_rx,
+                event_tx,
+            )
+        })
         .map_err(|_| GeminiLiveVoiceStartError::WorkerSpawnFailed)?;
     Ok((
         GeminiLiveVoiceControl {
@@ -140,16 +155,25 @@ pub fn start_live_voice(
 fn run_worker(
     api_key: String,
     system_instruction: String,
+    input_language_code: String,
     commands: Receiver<Command>,
     events: Sender<GeminiLiveVoiceEvent>,
 ) {
     let url = format!("{LIVE_WS_ENDPOINT}?key={api_key}");
-    let Ok((mut socket, _)) = connect(url.as_str()) else {
-        let _ = events.send(GeminiLiveVoiceEvent::Error("live-voice-connect-failed"));
-        return;
+    let mut socket = match connect_gemini_ws(url.as_str()) {
+        Ok((socket, _)) => socket,
+        Err(error) => {
+            let _ = events.send(GeminiLiveVoiceEvent::Error(connect_error_reason(&error)));
+            return;
+        }
     };
     set_read_timeout(&mut socket, SETUP_TIMEOUT);
-    if send_json(&mut socket, setup_message(&system_instruction)).is_err() {
+    if send_json(
+        &mut socket,
+        setup_message(&system_instruction, &input_language_code),
+    )
+    .is_err()
+    {
         let _ = events.send(GeminiLiveVoiceEvent::Error("live-voice-setup-send-failed"));
         return;
     }
@@ -157,6 +181,8 @@ fn run_worker(
     let mut ready = false;
     let mut closing = false;
     let mut pending = VecDeque::<Command>::new();
+    let mut input_language_code = input_language_code;
+    let mut retried_without_language_hint = false;
     while !closing {
         loop {
             match commands.try_recv() {
@@ -200,6 +226,32 @@ fn run_worker(
             }
         };
         let Some(value) = value else { continue };
+        // Older Google AI Live endpoints may recognize the SDK's languageCodes
+        // field yet reject it during websocket setup. Retry ONCE with the
+        // legacy auto-detect payload rather than disabling voice entirely.
+        if !ready
+            && !retried_without_language_hint
+            && !input_language_code.is_empty()
+            && rejected_transcription_language_hint(&value)
+        {
+            retried_without_language_hint = true;
+            input_language_code.clear();
+            let _ = socket.close(None);
+            let replacement = match connect_gemini_ws(url.as_str()) {
+                Ok((socket, _)) => socket,
+                Err(error) => {
+                    let _ = events.send(GeminiLiveVoiceEvent::Error(connect_error_reason(&error)));
+                    break;
+                }
+            };
+            socket = replacement;
+            set_read_timeout(&mut socket, SETUP_TIMEOUT);
+            if send_json(&mut socket, setup_message(&system_instruction, "")).is_err() {
+                let _ = events.send(GeminiLiveVoiceEvent::Error("live-voice-setup-send-failed"));
+                break;
+            }
+            continue;
+        }
         for event in parse_server_message(&value) {
             if event == GeminiLiveVoiceEvent::Ready {
                 ready = true;
@@ -224,6 +276,25 @@ fn run_worker(
     let _ = events.send(GeminiLiveVoiceEvent::Closed);
 }
 
+fn connect_error_reason(error: &GeminiConnectError) -> &'static str {
+    match error {
+        GeminiConnectError::ProxyAuthRequired => "live-voice-proxy-auth-required",
+        GeminiConnectError::ProxyConnectFailed => "live-voice-proxy-connect-failed",
+        GeminiConnectError::ProxyConfigInvalid => "live-voice-proxy-config-invalid",
+        GeminiConnectError::WebSocket(WebSocketError::Http(response))
+            if response.status().as_u16() == 429 =>
+        {
+            "live-voice-rate-limited"
+        }
+        GeminiConnectError::WebSocket(WebSocketError::Http(response))
+            if matches!(response.status().as_u16(), 401 | 403) =>
+        {
+            "live-voice-auth-failed"
+        }
+        _ => "live-voice-connect-failed",
+    }
+}
+
 fn send_command(
     socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
     command: Command,
@@ -242,11 +313,19 @@ fn send_command(
     }
 }
 
-fn setup_message(system_instruction: &str) -> Value {
+fn setup_message(system_instruction: &str, input_language_code: &str) -> Value {
     let instruction = if system_instruction.is_empty() {
         "You are the user's OCP desktop companion. Reply briefly and naturally."
     } else {
         system_instruction
+    };
+    // A BCP-47 input ASR hint is supported by the current schema, but the
+    // native-audio server may still auto-detect; never treat it as a guarantee.
+    // Keep the output transcription auto-detected and control spoken response
+    // language with the companion system instruction instead.
+    let input_transcription = match input_language_code {
+        "th-TH" | "en-US" => json!({"languageCodes": [input_language_code]}),
+        _ => json!({}),
     };
     json!({
         "setup": {
@@ -254,7 +333,7 @@ fn setup_message(system_instruction: &str) -> Value {
             "generationConfig": {"responseModalities": ["AUDIO"]},
             "systemInstruction": {"parts": [{"text": instruction}]},
             "realtimeInputConfig": {"automaticActivityDetection": {"disabled": true}},
-            "inputAudioTranscription": {},
+            "inputAudioTranscription": input_transcription,
             "outputAudioTranscription": {}
         }
     })
@@ -262,8 +341,8 @@ fn setup_message(system_instruction: &str) -> Value {
 
 fn parse_server_message(value: &Value) -> Vec<GeminiLiveVoiceEvent> {
     let mut events = Vec::new();
-    if provider_error_reason(value).is_some() {
-        events.push(GeminiLiveVoiceEvent::Error("live-voice-provider-error"));
+    if let Some(reason) = provider_error_reason(value) {
+        events.push(GeminiLiveVoiceEvent::Error(reason));
         return events;
     }
     if value.get("setupComplete").is_some() {
@@ -331,8 +410,44 @@ fn transcript_text(content: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn rejected_transcription_language_hint(value: &Value) -> bool {
+    let Some(message) = value
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    message.contains("languagecodes")
+        || message.contains("language_codes")
+        || (message.contains("inputaudiotranscription") && message.contains("language"))
+}
+
 fn provider_error_reason(value: &Value) -> Option<&'static str> {
-    (value.get("error").is_some()).then_some("live-voice-provider-error")
+    let error = value.get("error")?;
+    let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
+    let status = error
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if code == 429 || status == "RESOURCE_EXHAUSTED" {
+        // A 429 may be a per-minute rate limit, not necessarily a used-up daily
+        // quota. Only label quota exhaustion when the provider says so.
+        if message.contains("daily") || message.contains("quota") || message.contains("rpd") {
+            return Some("live-voice-quota-exceeded");
+        }
+        return Some("live-voice-rate-limited");
+    }
+    if matches!(code, 401 | 403) || matches!(status, "UNAUTHENTICATED" | "PERMISSION_DENIED") {
+        return Some("live-voice-auth-failed");
+    }
+    Some("live-voice-provider-error")
 }
 
 fn send_json(
@@ -364,7 +479,7 @@ mod tests {
 
     #[test]
     fn setup_uses_38_live_audio_and_manual_vad() {
-        let setup = setup_message("ตอบสั้น ๆ");
+        let setup = setup_message("ตอบสั้น ๆ", "th-TH");
         assert_eq!(setup["setup"]["model"], json!("models/gemini-3.8-live"));
         assert_eq!(
             setup["setup"]["generationConfig"]["responseModalities"],
@@ -374,6 +489,65 @@ mod tests {
             setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["disabled"],
             json!(true)
         );
+        assert_eq!(
+            setup["setup"]["inputAudioTranscription"]["languageCodes"],
+            json!(["th-TH"])
+        );
+        assert_eq!(setup["setup"]["outputAudioTranscription"], json!({}));
+    }
+
+    #[test]
+    fn setup_without_verified_language_uses_auto_detect() {
+        let setup = setup_message("Respond in Thai.", "");
+        assert_eq!(setup["setup"]["inputAudioTranscription"], json!({}));
+        let unsupported = setup_message("Respond in Thai.", "de-DE");
+        assert_eq!(unsupported["setup"]["inputAudioTranscription"], json!({}));
+        let english = setup_message("Respond in English.", "en-US");
+        assert_eq!(
+            english["setup"]["inputAudioTranscription"]["languageCodes"],
+            json!(["en-US"])
+        );
+    }
+
+    #[test]
+    fn retries_only_when_server_rejects_the_language_hint() {
+        assert!(rejected_transcription_language_hint(&json!({
+            "error": {"code": 400, "message":
+                "Invalid JSON payload: unknown field languageCodes at inputAudioTranscription"}
+        })));
+        assert!(rejected_transcription_language_hint(&json!({
+            "error": {"message": "unknown field language_codes"}
+        })));
+        assert!(!rejected_transcription_language_hint(&json!({
+            "error": {"message": "API key expired"}
+        })));
+    }
+
+    #[test]
+    fn classifies_gemini_live_quota_rate_limit_and_auth_without_leaking_provider_text() {
+        for (error, expected) in [
+            (
+                json!({"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "daily quota exceeded"}),
+                "live-voice-quota-exceeded",
+            ),
+            (
+                json!({"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "too many requests per minute"}),
+                "live-voice-rate-limited",
+            ),
+            (
+                json!({"code": 403, "status": "PERMISSION_DENIED", "message": "API key rejected"}),
+                "live-voice-auth-failed",
+            ),
+            (
+                json!({"code": 503, "status": "UNAVAILABLE", "message": "service unavailable"}),
+                "live-voice-provider-error",
+            ),
+        ] {
+            assert_eq!(
+                parse_server_message(&json!({"error": error})),
+                vec![GeminiLiveVoiceEvent::Error(expected)]
+            );
+        }
     }
 
     #[test]

@@ -141,14 +141,30 @@ pub struct Clip {
     pub loop_: bool,
 }
 
+/// How an expression asset composes with the body. Existing packages default
+/// to `full-character`, preserving the V1 replacement semantics. `face-overlay`
+/// keeps the body visible and is safe to compose during speech/movement.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExpressionPresentation {
+    #[default]
+    FullCharacter,
+    FaceOverlay,
+}
+
 /// An expression (RFC-0008 §4.1): frame indices the Expression module shows for
-/// an emotion.
+/// an emotion. `offsetPx` is only presentation metadata; it never affects the
+/// physics anchor, hitbox, or body position.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Expression {
     #[serde(default)]
     pub sprite: Option<String>,
     pub frames: Vec<u32>,
+    #[serde(default)]
+    pub presentation: ExpressionPresentation,
+    #[serde(default)]
+    pub offset_px: [i32; 2],
 }
 
 /// Per-component authorship + license (RFC-0007 §9).
@@ -272,7 +288,28 @@ mod tests {
         assert_eq!(entry.renderer, RENDERER_SPRITE_SHEET_2D);
         assert!(entry.animations["idle"].loop_);
         assert_eq!(entry.animations["wave"].frames, vec![2, 3, 4, 5]);
+        assert_eq!(
+            entry.expressions["happy"].presentation,
+            ExpressionPresentation::FullCharacter,
+            "legacy expressions must deterministically retain V1 replacement semantics",
+        );
+        assert_eq!(entry.expressions["happy"].offset_px, [0, 0]);
         validate(&entry, &declared()).expect("valid entry passes validation");
+    }
+
+    #[test]
+    fn a_face_overlay_expression_parses_without_changing_legacy_defaults() {
+        let overlay = VALID.replace(
+            "\"happy\": { \"frames\": [10] }",
+            "\"happy\": { \"frames\": [10], \"presentation\": \"face-overlay\", \"offsetPx\": [2, -3] }",
+        );
+        let entry =
+            parse_character_entry(overlay.as_bytes()).expect("face overlay expression parses");
+        let expression = &entry.expressions["happy"];
+        assert_eq!(expression.presentation, ExpressionPresentation::FaceOverlay);
+        assert_eq!(expression.offset_px, [2, -3]);
+        validate(&entry, &declared())
+            .expect("face overlay remains a data-only presentation contract");
     }
 
     #[test]

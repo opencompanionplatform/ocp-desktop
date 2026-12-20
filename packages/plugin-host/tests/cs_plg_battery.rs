@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use ed25519_dalek::rand_core::UnwrapErr;
 use ed25519_dalek::{Signer, SigningKey};
 use ocp_event_bus::InProcessBus;
 use ocp_plugin_host::battery::{sample_battery_once, BatterySampler};
 use ocp_plugin_host::manifest::TelemetryKind;
 use ocp_plugin_host::verify::TrustStore;
 use ocp_plugin_host::{HostConfig, PluginHost};
-use rand::rngs::OsRng;
+use rand::rngs::SysRng;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -81,7 +82,7 @@ fn sample_returns_sane_values_or_none_if_no_battery_present() {
 fn publish_battery_telemetry_respects_the_grant() {
     // Capability-gating logic only — doesn't require a real battery reading,
     // same style as cs_plg_telemetry.rs's cpu/memory grant test.
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let bus = InProcessBus::new();
     let mut trust = TrustStore::new();
     trust.add_key(KEY_ID, key.verifying_key());
@@ -120,7 +121,7 @@ fn sample_battery_once_never_panics_regardless_of_hardware() {
     // End-to-end plumbing check: with a real activated plugin holding the
     // battery grant, one sampling pass must complete without panicking
     // whether or not this machine actually has a battery.
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let bus = InProcessBus::new();
     let mut trust = TrustStore::new();
     trust.add_key(KEY_ID, key.verifying_key());

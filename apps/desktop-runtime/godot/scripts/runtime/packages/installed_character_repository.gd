@@ -15,6 +15,7 @@ class_name InstalledCharacterRepository
 const BASE_DIR   := "user://packages/characters"
 const STATE_FILE := "user://runtime/state.json"
 const Verification = preload("res://scripts/runtime/packages/installed_package_verification.gd")
+const StarterLease = preload("res://scripts/runtime/packages/embedded_starter_lease.gd")
 
 
 ## Return Array of info dictionaries for every installed character package.
@@ -52,7 +53,7 @@ func list_installed(verified_package_info: Dictionary = {}) -> Array:
 							and reusable_path == exact_path \
 							and DirAccess.dir_exists_absolute(exact_path)
 						var info: Dictionary = verified_package_info.duplicate(true) if can_reuse else find_exact(pkg_id, version)
-						if not info.is_empty():
+						if not info.is_empty() and str((info.get("manifest", {}) as Dictionary).get("type", "")) == "character":
 							results.append(info)
 					version = ver_dir.get_next()
 				ver_dir.list_dir_end()
@@ -89,6 +90,10 @@ func find_exact(package_id: String, version: String) -> Dictionary:
 		var trusted_manifest: Variant = JSON.parse_string(str(verification.get("manifest_json", "")))
 		if trusted_manifest is Dictionary:
 			manifest = trusted_manifest
+	# A previously misrouted Skill can exist under packages/characters. It is
+	# never a Character, even when native signature verification succeeds.
+	if str(manifest.get("type", "")) != "character":
+		return {}
 	return {
 		"packageId": package_id,
 		"version":   version,
@@ -133,17 +138,31 @@ func get_active_candidate() -> Dictionary:
 	var path := BASE_DIR.path_join(pkg_id).path_join(version)
 	if not DirAccess.dir_exists_absolute(path):
 		return {}
+	var manifest := _read_manifest(path)
+	if str(manifest.get("type", "")) != "character":
+		return {}
 	return {
 		"packageId": pkg_id,
 		"version": version,
 		"path": path,
-		"manifest": _read_manifest(path),
+		"manifest": manifest,
 	}
 
 
 ## Uninstall a specific packageId@version by deleting its directory.
 ## Returns true on success.
 func uninstall(package_id: String, version: String) -> bool:
+	if package_id != "character.bible" or version != "1.0.0":
+		return _uninstall_owned(package_id, version)
+	var lease := StarterLease.new()
+	if not lease.acquire():
+		return false
+	var removed := _uninstall_owned(package_id, version)
+	lease.release()
+	return removed
+
+
+func _uninstall_owned(package_id: String, version: String) -> bool:
 	var pkg_dir := BASE_DIR.path_join(package_id).path_join(version)
 	if not DirAccess.dir_exists_absolute(pkg_dir):
 		push_warning("InstalledCharacterRepository: not installed: %s@%s" % [package_id, version])

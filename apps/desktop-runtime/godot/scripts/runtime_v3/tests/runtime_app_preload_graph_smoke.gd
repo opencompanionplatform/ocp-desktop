@@ -28,4 +28,11 @@ func _initialize() -> void:
 	print("[PRELOAD-PROBE] before runtime_app.gd")
 	var runtime_script := load("res://scripts/runtime_v3/runtime_app.gd")
 	print("[PRELOAD-PROBE] after runtime_app.gd ok=", runtime_script != null)
-	quit(0 if runtime_script != null else 1)
+	# Branding regression: a 256x256 icon must be loadable from the source
+	# assets before the packager produces the PCK. The runtime applies it with
+	# DisplayServer.set_icon(), not only window_set_icon().
+	var icon_resource := load("res://assets/icons/ocp.png") as Texture2D
+	var icon_image := icon_resource.get_image() if icon_resource != null else Image.new()
+	var icon_ok: bool = ProjectSettings.get_setting("application/config/icon") == "res://assets/icons/ocp.png" and not icon_image.is_empty() and icon_image.get_width() >= 128 and icon_image.get_height() >= 128
+	print("[PRELOAD-PROBE] packaged OCP icon source ok=", icon_ok)
+	quit(0 if runtime_script != null and icon_ok else 1)

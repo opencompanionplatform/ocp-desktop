@@ -66,6 +66,7 @@ fn type_name(package_type: &PackageType) -> &'static str {
         PackageType::Plugin => "plugin",
         PackageType::Voice => "voice",
         PackageType::EffectPack => "effect-pack",
+        PackageType::Skill => "skill",
     }
 }
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PackageMetadata> {
@@ -201,13 +202,21 @@ mod tests {
         let key = key();
         let trust = trust(&key);
         let mut registry = SqliteRegistry::open_in_memory().unwrap();
-        for kind in [BuildType::Character, BuildType::Plugin, BuildType::Voice] {
+        for kind in [
+            BuildType::Character,
+            BuildType::Plugin,
+            BuildType::Voice,
+            BuildType::EffectPack,
+            BuildType::Skill,
+        ] {
             let bytes = archive(
                 kind,
                 match registry.list().unwrap().len() {
                     0 => "1.0.0",
                     1 => "1.0.1",
-                    _ => "1.0.2",
+                    2 => "1.0.2",
+                    3 => "1.0.3",
+                    _ => "1.0.4",
                 },
             );
             let published = registry.publish(&bytes, &trust).unwrap();
@@ -224,10 +233,12 @@ mod tests {
             );
         }
         let catalog = registry.list().unwrap();
-        assert_eq!(catalog.len(), 3);
+        assert_eq!(catalog.len(), 5);
         assert_eq!(catalog[0].package_type, "character");
         assert_eq!(catalog[1].package_type, "plugin");
         assert_eq!(catalog[2].package_type, "voice");
+        assert_eq!(catalog[3].package_type, "effect-pack");
+        assert_eq!(catalog[4].package_type, "skill");
         let metadata = registry.metadata("example.package", "1.0.1").unwrap();
         assert_eq!(metadata.package_type, "plugin");
     }

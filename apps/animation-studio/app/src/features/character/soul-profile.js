@@ -3,6 +3,9 @@ const SOUL_MODE = "auto";
 const SOUL_SOURCE = "studio-descriptions-v1";
 const CUSTOM_SOUL_MAX_CHARS = 2400;
 
+export const RELATIONSHIP_ARCHETYPES = Object.freeze(["desktop-pet", "friend", "assistant", "companion", "mentor", "mascot"]);
+const DEFAULT_RELATIONSHIP_ARCHETYPE = "companion";
+
 export const SOUL_TRAIT_KEYS = Object.freeze([
   "warmth",
   "humor",
@@ -29,6 +32,11 @@ function normalizeSoulMode(value) {
   return ["auto", "guided", "custom"].includes(value) ? value : SOUL_MODE;
 }
 
+function normalizeRelationshipArchetype(value) {
+  const normalized = String(value ?? "").trim().toLowerCase();
+  return RELATIONSHIP_ARCHETYPES.includes(normalized) ? normalized : DEFAULT_RELATIONSHIP_ARCHETYPE;
+}
+
 function includesAny(text, terms) {
   return terms.some((term) => text.includes(term));
 }
@@ -40,8 +48,20 @@ function tune(base, text, positive, negative, amount = 0.18) {
   return round2(value);
 }
 
-function behaviorFromTraits(traits) {
+function behaviorFromTraits(traits, relationshipArchetype = DEFAULT_RELATIONSHIP_ARCHETYPE) {
   const maxSentences = traits.talkativeness >= 0.65 ? 4 : (traits.talkativeness <= 0.3 ? 2 : 3);
+  const archetype = normalizeRelationshipArchetype(relationshipArchetype);
+  const modifiers = {
+    "desktop-pet": { rest: 0.9, walk: 1.1, hang: 0.95 },
+    friend: { rest: 1.0, walk: 1.0, hang: 1.0 },
+    assistant: { rest: 1.12, walk: 0.9, hang: 1.05 },
+    companion: { rest: 1.0, walk: 1.0, hang: 1.0 },
+    mentor: { rest: 1.18, walk: 0.85, hang: 1.08 },
+    mascot: { rest: 0.85, walk: 1.15, hang: 0.92 },
+  }[archetype];
+  const baseRest = 24 - traits.initiative * 8;
+  const baseWalk = 9 + traits.movement * 4;
+  const baseHang = 1.2 - traits.energy * 0.35;
   return {
     speakingStyle: {
       concise: true,
@@ -54,9 +74,10 @@ function behaviorFromTraits(traits) {
       initiative: traits.initiative,
       energy: traits.energy,
       movement: traits.movement,
-      restSeconds: Math.round((24 - traits.initiative * 8) * 10) / 10,
-      walkSeconds: Math.round((9 + traits.movement * 4) * 10) / 10,
-      hangSettleSeconds: Math.round((1.2 - traits.energy * 0.35) * 100) / 100,
+      relationshipArchetype: archetype,
+      restSeconds: Math.round(Math.max(8, Math.min(45, baseRest * modifiers.rest)) * 10) / 10,
+      walkSeconds: Math.round(Math.max(5, Math.min(20, baseWalk * modifiers.walk)) * 10) / 10,
+      hangSettleSeconds: Math.round(Math.max(0.4, Math.min(2, baseHang * modifiers.hang)) * 100) / 100,
     },
   };
 }
@@ -89,7 +110,8 @@ export function buildAutoSoulProfile(project = {}) {
       ["quiet", "concise", "reserved", "เงียบ", "พูดน้อย", "กระชับ"]),
   };
   traits.movement = round2((traits.energy * 0.65) + (traits.initiative * 0.35));
-  const derived = behaviorFromTraits(traits);
+  const relationshipArchetype = normalizeRelationshipArchetype(project.relationshipArchetype);
+  const derived = behaviorFromTraits(traits, relationshipArchetype);
 
   return {
     schema: SOUL_SCHEMA,
@@ -99,6 +121,7 @@ export function buildAutoSoulProfile(project = {}) {
       name: normalizeDescription(project.name) || "OCP Companion",
       descriptions,
     },
+    relationshipArchetype,
     traits,
     ...derived,
   };
@@ -124,7 +147,7 @@ export function buildSoulProfile(project = {}) {
     mode,
     source: mode === "guided" ? "studio-guided-v1" : "studio-custom-v1",
     traits,
-    ...behaviorFromTraits(traits),
+    ...behaviorFromTraits(traits, base.relationshipArchetype),
     ...(mode === "custom"
       ? { customText: String(project.soulCustomMarkdown ?? "").trim().slice(0, CUSTOM_SOUL_MAX_CHARS) }
       : {}),
@@ -146,6 +169,7 @@ export function renderSoulMarkdown(profile) {
     `Schema: ${profile?.schema || SOUL_SCHEMA}`,
     `Mode: ${profile?.mode || SOUL_MODE}`,
     `Source: ${profile?.source || SOUL_SOURCE}`,
+    `Relationship archetype: ${normalizeRelationshipArchetype(profile?.relationshipArchetype)}`,
     "",
     "## Identity",
   ];

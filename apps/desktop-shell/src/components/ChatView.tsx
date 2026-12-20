@@ -21,8 +21,11 @@ import {
   RefreshCw,
   Settings,
   Sparkles,
+  Square,
   Users,
   Volume2,
+  Captions,
+  History,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 
@@ -30,11 +33,19 @@ import type { RuntimeBridgeCommand, RuntimeChatPresentation, RuntimeSnapshot } f
 import type { LocaleName } from "../contracts/appearance";
 import { characterDisplayName } from "../contracts/character-presentation";
 import { buildPreviewFrameSource } from "../contracts/preview-frame";
+import { OcpDictationAdapter } from "../contracts/ocp-dictation-adapter";
 import { translate } from "../i18n";
 import { OcpAssistantRuntimeProvider } from "./OcpAssistantRuntimeProvider";
 import { AccountControl } from "./AccountControl";
+import "../live-voice.css";
 
-type ChatViewProps = Readonly<{ runtime: RuntimeSnapshot | null; locale: LocaleName; storeAvailable?: boolean }>;
+type ChatViewProps = Readonly<{ runtime: RuntimeSnapshot | null; locale: LocaleName; storeAvailable?: boolean; compact?: boolean }>;
+
+function isLiveTranscriptMessage(message: RuntimeSnapshot["chat"]["messages"][number]): boolean {
+  // Pre-provenance local QA messages used an immutable Runtime-owned Live turn ID.
+  // Preserve their visibility preference without tagging unrelated typed chat.
+  return message.origin === "live-voice" || /^live-\d+-\d+-turn-\d+(?::assistant)?$/.test(message.id);
+}
 
 function IconButton({ label, children, className = "", disabled = false, onClick }: Readonly<{
   label: string;
@@ -53,26 +64,55 @@ function EditComposer({ cancelLabel, saveLabel }: Readonly<{ cancelLabel: string
   </ComposerPrimitive.Root>;
 }
 
-function Composer({ placeholder, labels, dictationActive, dictationDisabled, onDictationToggle }: Readonly<{
+function DictationWaveform({ level }: Readonly<{ level: number }>): ReactElement {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const id = window.setInterval(() => setSeconds((value) => value + 1), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  const normalized = Math.min(1, Math.max(0.04, Math.sqrt(Math.max(level, 0)) * 3.2));
+  const elapsed = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+
+  return <div className="gpt-dictation-voice" data-recording="true" data-slot="composer-voice">
+    <i className="gpt-dictation-dot" aria-hidden="true" />
+    <div className="gpt-dictation-bars" aria-hidden="true">
+      {Array.from({ length: 14 }, (_, index) => {
+        const shape = 0.42 + Math.abs(Math.sin((index + 1) * 0.82)) * 0.58;
+        const height = 5 + Math.round(23 * normalized * shape);
+        return <span key={index} style={{ height }} />;
+      })}
+    </div>
+    <span className="gpt-dictation-time">{elapsed}</span>
+    <ComposerPrimitive.DictationTranscript className="gpt-dictation-transcript" />
+  </div>;
+}
+
+function Composer({ placeholder, labels, dictationLevel }: Readonly<{
   placeholder: string;
   labels: Readonly<Record<string, string>>;
-  dictationActive: boolean;
-  dictationDisabled: boolean;
-  onDictationToggle: () => void;
+  dictationLevel: number;
 }>): ReactElement {
   return <ComposerPrimitive.Root className="gpt-composer">
     <div className="gpt-composer-row">
       <IconButton disabled label={labels.attachment}><Plus size={20} /></IconButton>
-      <ComposerPrimitive.Input addAttachmentOnPaste={false} aria-label={labels.write} autoFocus placeholder={placeholder} rows={1} submitMode="enter" />
+      <AuiIf condition={(state) => state.composer.dictation == null}>
+        <ComposerPrimitive.Input addAttachmentOnPaste={false} aria-label={labels.write} autoFocus placeholder={placeholder} rows={1} submitMode="enter" />
+      </AuiIf>
+      <AuiIf condition={(state) => state.composer.dictation != null}>
+        <DictationWaveform level={dictationLevel} />
+      </AuiIf>
       <div className="gpt-composer-actions">
         <AuiIf condition={(state) => state.thread.isRunning}>
           <ComposerPrimitive.Cancel aria-label={labels.stop} className="gpt-primary-action" title={labels.stop}><span /></ComposerPrimitive.Cancel>
         </AuiIf>
-        <AuiIf condition={(state) => !state.thread.isRunning && !state.composer.isEmpty}>
+        <AuiIf condition={(state) => !state.thread.isRunning && state.composer.dictation != null}>
+          <ComposerPrimitive.StopDictation aria-label={labels.dictationStop} className={`gpt-icon-button is-current${dictationLevel >= 0.006 ? " has-input-signal" : ""}`} title={labels.dictationStop}><Square size={15} /></ComposerPrimitive.StopDictation>
+        </AuiIf>
+        <AuiIf condition={(state) => !state.thread.isRunning && state.composer.dictation == null && !state.composer.isEmpty}>
           <ComposerPrimitive.Send aria-label={labels.send} className="gpt-primary-action" title={labels.send}><ArrowUp size={21} /></ComposerPrimitive.Send>
         </AuiIf>
-        <AuiIf condition={(state) => !state.thread.isRunning && state.composer.isEmpty}>
-          <IconButton className={dictationActive ? "is-current" : ""} disabled={dictationDisabled} label={dictationActive ? labels.dictationStop : labels.dictationStart} onClick={onDictationToggle}><Mic size={19} /></IconButton>
+        <AuiIf condition={(state) => !state.thread.isRunning && state.composer.dictation == null && state.composer.isEmpty}>
+          <ComposerPrimitive.Dictate aria-label={labels.dictationStart} className="gpt-icon-button" title={labels.dictationStart}><Mic size={19} /></ComposerPrimitive.Dictate>
         </AuiIf>
       </div>
     </div>
@@ -92,9 +132,13 @@ function fallbackPresentation(runtime: RuntimeSnapshot | null): RuntimeChatPrese
   };
 }
 
-export function ChatView({ runtime, locale, storeAvailable = false }: ChatViewProps): ReactElement {
+export function ChatView({ runtime, locale, storeAvailable = false, compact = false }: ChatViewProps): ReactElement {
   const [panelCollapsed, setPanelCollapsed] = useState(false);
-  const messages = runtime?.chat.messages ?? [];
+  const [showLiveHistory, setShowLiveHistory] = useState(false);
+  const [showLiveCaptions, setShowLiveCaptions] = useState(false);
+  const allMessages = runtime?.chat.messages ?? [];
+  const liveMessages = allMessages.filter(isLiveTranscriptMessage);
+  const messages = showLiveHistory ? allMessages : allMessages.filter((message) => !isLiveTranscriptMessage(message));
   const isRunning = runtime?.chat.status === "thinking";
   const canSubmit = runtime?.chat.status === "ready";
   const revision = runtime?.chat.revision ?? 0;
@@ -103,6 +147,7 @@ export function ChatView({ runtime, locale, storeAvailable = false }: ChatViewPr
   const previewMatches = Boolean(activeCompanion && runtime && runtime.preview.packageId === activeCompanion.packageId && runtime.preview.version === activeCompanion.version);
   const companionFrame = runtime ? buildPreviewFrameSource(runtime.preview, previewMatches) : "";
   const t = useCallback((key: string, fallback: string, values: Readonly<Record<string, string | number>> = {}): string => translate(locale, key, fallback, values), [locale]);
+  const thai = locale.startsWith("th");
   const companionDisplayName = activeCompanion
     ? characterDisplayName(activeCompanion.name, activeCompanion.packageId)
     : t("chat.companion_name", "OCP Companion");
@@ -123,6 +168,18 @@ export function ChatView({ runtime, locale, storeAvailable = false }: ChatViewPr
         ? t("chat.voice_live", "Live Voice")
         : t("chat.voice_on_demand", "On demand");
   const voiceFailure = runtime?.voice?.status === "failed" ? runtime.voice.reasonCode : "";
+  const liveVoiceError = (chatVoiceMode === "live-voice" || liveMessages.length > 0) && runtime?.voice?.inputState === "degraded"
+    ? runtime.voice.inputReason ?? ""
+    : "";
+  const liveVoiceErrorLabel = liveVoiceError === "live-voice-quota-exceeded"
+    ? t("chat.live_quota_exceeded", thai ? "Gemini Live ใช้โควต้าครบแล้ว กรุณาตรวจสอบขีดจำกัดและรอบการรีเซ็ตใน Google AI Studio แชตข้อความยังใช้งานได้" : "Gemini Live usage quota is exhausted. Review your limits and reset time in Google AI Studio. Text chat still works.")
+    : liveVoiceError === "live-voice-rate-limited"
+      ? t("chat.live_rate_limited", thai ? "Gemini Live ถึงขีดจำกัดการใช้งานชั่วคราว (HTTP 429) ลองใหม่ภายหลังหรือตรวจสอบโควต้าใน Google AI Studio แชตข้อความยังใช้งานได้" : "Gemini Live reached a usage/rate limit (HTTP 429). Try again later or review your project limits in Google AI Studio. Text chat still works.")
+      : liveVoiceError === "live-voice-auth-failed"
+        ? t("chat.live_auth_failed", thai ? "Gemini Live ปฏิเสธ API key หรือสิทธิ์การเข้าถึง กรุณาตรวจสอบ Credential และสิทธิ์การใช้โมเดล" : "Gemini Live rejected the API key or access permissions. Check the Gemini API credential and enabled models.")
+        : liveVoiceError
+          ? t("chat.live_unavailable", thai ? "Gemini Live ไม่พร้อมใช้งาน กรุณาตรวจสอบการเชื่อมต่อและสถานะผู้ให้บริการ แชตข้อความยังใช้งานได้" : "Gemini Live is temporarily unavailable. Check your connection and provider status; text chat remains available.")
+          : "";
   const voiceRetryAtMs = runtime?.voice?.retryAtMs ?? 0;
   const [voiceClockMs, setVoiceClockMs] = useState(() => Date.now());
   useEffect(() => {
@@ -161,9 +218,9 @@ export function ChatView({ runtime, locale, storeAvailable = false }: ChatViewPr
       : voiceFailure === "provider-auth-failed"
         ? t("chat.voice_error.auth", "The voice provider rejected its credential.")
         : voiceFailure === "provider-rate-limited"
-          ? t("chat.voice_error.rate_limited", "Voice is temporarily rate-limited. Retry in {seconds}s.", { seconds: voiceRetrySeconds })
+          ? t("chat.voice_error.rate_limited", "Voice is temporarily rate-limited. OCP will use the fallback chain and retry the cloud provider after cooldown ({seconds}s).", { seconds: voiceRetrySeconds })
           : voiceFailure === "provider-quota-exceeded"
-            ? t("chat.voice_error.quota", "The voice provider quota is exhausted.")
+            ? t("chat.voice_error.quota", "The cloud voice quota is exhausted. OCP will use the Windows system voice as the emergency fallback for queued speech.")
             : voiceFailure
             ? t("chat.voice_error.unavailable", "Read aloud could not produce playable audio.")
             : chatVoiceMode === "off"
@@ -176,35 +233,71 @@ export function ChatView({ runtime, locale, storeAvailable = false }: ChatViewPr
   const send = useCallback(async (command: RuntimeBridgeCommand): Promise<void> => {
     await window.ocpShell.sendRuntimeCommand(command);
   }, []);
-  const [dictationActive, setDictationActive] = useState(false);
-  const [dictationBusy, setDictationBusy] = useState(false);
-  const toggleDictation = useCallback(async (): Promise<void> => {
-    if (!runtime || dictationBusy) return;
-    setDictationBusy(true);
-    try {
-      if (dictationActive) {
-        await send({ type: "voice.input.stop" });
-        setDictationActive(false);
-      } else {
-        await send({ type: "voice.input.start" });
-        setDictationActive(true);
-      }
-    } catch {
-      setDictationActive(false);
-    } finally {
-      setDictationBusy(false);
-    }
-  }, [dictationActive, dictationBusy, runtime, send]);
-  useEffect(() => () => {
-    void window.ocpShell.sendRuntimeCommand({ type: "voice.input.stop" }).catch(() => undefined);
-  }, []);
+  const dictationActive = (runtime?.voice?.captureActive ?? false) && runtime?.voice?.inputMode === "dictation";
+  const dictationLevel = dictationActive ? (runtime?.voice?.inputLevel ?? 0) : 0;
+  const microphoneInputState = runtime?.voice?.inputState ?? "idle";
+  const voiceInputReason = runtime?.voice?.inputReason ?? "";
+  // The microphone can be healthy even when Gemini Live/ASR fails to connect.
+  // Error codes are authoritative; do not guess proxy vs TLS from a generic failure.
+  const cloudVoiceErrorMessage = voiceInputReason === "live-voice-quota-exceeded"
+    ? t("chat.live_voice_quota_exceeded", thai ? "Gemini Live ใช้โควต้าครบแล้ว ตรวจสอบข้อจำกัดใน Google AI Studio" : "Gemini Live quota exceeded. Check Google AI Studio limits.")
+    : voiceInputReason === "live-voice-rate-limited"
+      ? t("chat.live_voice_rate_limited", thai ? "Gemini Live ถึงขีดจำกัดการใช้งานชั่วคราว (429)" : "Gemini Live is temporarily rate-limited (429).")
+      : voiceInputReason === "live-voice-auth-failed"
+        ? t("chat.live_voice_auth_failed", thai ? "Gemini Live ไม่ยอมรับ API key หรือสิทธิ์การใช้งาน" : "Gemini Live rejected the API key or permission.")
+        : /^(live-voice-|asr-)/.test(voiceInputReason)
+          ? t("chat.voice_cloud_connection_failed", thai ? "เชื่อมต่อบริการเสียง Cloud ไม่สำเร็จ ตรวจสอบ Proxy เครือข่าย และใบรับรอง TLS (ไมโครโฟนได้รับการตรวจพบแล้ว)" : "Cloud voice connection failed. Check proxy, network and TLS certificates (microphone was detected).")
+          : "";
+  const microphoneStateLabel = microphoneInputState === "permission-required"
+    ? t("chat.microphone_permission", "Microphone permission required")
+    : microphoneInputState === "starting"
+      ? t("chat.microphone_starting", "Starting microphone…")
+      : microphoneInputState === "transcribing"
+        ? t("chat.microphone_transcribing", "Transcribing…")
+      : microphoneInputState === "waiting-wake-word"
+        ? t("chat.microphone_wake_word", "Microphone active · waiting for the offline wake word")
+        : microphoneInputState === "no-signal"
+          ? t("chat.microphone_no_signal", "Microphone on · no audio signal detected")
+        : microphoneInputState === "unavailable"
+          ? t("chat.microphone_unavailable", "Microphone unavailable")
+      : microphoneInputState === "error" || microphoneInputState === "degraded"
+        ? cloudVoiceErrorMessage || t("chat.microphone_error", "Microphone needs attention")
+            : microphoneInputState === "speaking"
+              ? t("chat.microphone_hearing", "Hearing you…")
+              : microphoneInputState === "listening" || dictationActive
+                ? t("chat.microphone_listening", "Microphone active · listening")
+                : t("chat.microphone_off", "Microphone off");
+  const dictationAdapter = useMemo(() => new OcpDictationAdapter(send), [send]);
   useEffect(() => {
-    if (!runtime) setDictationActive(false);
-  }, [runtime]);
+    dictationAdapter.updateVoiceSnapshot(runtime?.voice ?? null);
+  }, [dictationAdapter, runtime?.voice]);
+  useEffect(() => () => dictationAdapter.dispose(), [dictationAdapter]);
   const onSubmit = useCallback(async (prompt: string): Promise<void> => {
     if (!canSubmit) throw new Error("OCP Runtime Chat is not ready");
     await send({ type: "chat.submit", prompt });
   }, [canSubmit, send]);
+  const liveInputCaption = runtime?.voice?.liveInputTranscript?.trim() ?? "";
+  const liveOutputCaption = runtime?.voice?.liveOutputTranscript?.trim() ?? "";
+  const lastInputCaption = [...liveMessages].reverse().find((message) => message.role === "user")?.text ?? "";
+  const lastOutputCaption = [...liveMessages].reverse().find((message) => message.role === "assistant")?.text ?? "";
+  const captionInput = liveInputCaption || lastInputCaption;
+  const captionOutput = liveOutputCaption || (liveInputCaption ? "" : lastOutputCaption);
+  const liveVoiceControls = (chatVoiceMode === "live-voice" || liveMessages.length > 0) ? <section className="gpt-live-voice-controls" aria-label={t("chat.live_controls", thai ? "การแสดงผล Live Voice" : "Live Voice display")}>
+    <div className="gpt-live-voice-heading"><Mic size={17} aria-hidden="true" /><strong>{t("chat.live_voice_label", "Live Voice · Gemini Live")}</strong><span>{microphoneStateLabel}</span></div>
+    <div className="gpt-live-voice-actions">
+      <button type="button" aria-pressed={showLiveCaptions} onClick={() => setShowLiveCaptions((value) => !value)}><Captions size={16} aria-hidden="true" />{showLiveCaptions ? t("chat.captions_hide", thai ? "ซ่อนคำบรรยาย" : "Hide captions") : t("chat.captions_show", thai ? "แสดงคำบรรยาย" : "Show captions")}</button>
+      <button type="button" aria-pressed={showLiveHistory} onClick={() => setShowLiveHistory((value) => !value)}><History size={16} aria-hidden="true" />{showLiveHistory ? t("chat.live_history_hide", thai ? "ซ่อนประวัติเสียง" : "Hide voice transcript history") : t("chat.live_history_show", thai ? "แสดงประวัติเสียง" : "Show voice transcript history")}{liveMessages.length > 0 ? ` (${liveMessages.length})` : ""}</button>
+    </div>
+    {liveVoiceErrorLabel && <p className="gpt-live-voice-error" role="alert">{liveVoiceErrorLabel}</p>}
+    {showLiveCaptions && <div className="gpt-live-voice-captions" role="status" aria-live="polite">
+      <p><strong>{t("chat.captions_you", thai ? "คุณ" : "You")}:</strong> {captionInput || t("chat.captions_wait", thai ? "รอเสียงพูด…" : "Waiting for speech…")}</p>
+      {captionOutput && <p><strong>{companionDisplayName}:</strong> {captionOutput}</p>}
+      <small>{t("chat.captions_disclaimer", thai ? "คำถอดเสียงจาก AI อาจไม่ตรงกับเสียงจริงทุกคำ เมื่อไม่มีเสียงใหม่จะแสดงรอบล่าสุด" : "AI-generated transcription may not match the spoken audio exactly. Last completed turn is shown when idle.")}</small>
+    </div>}
+    {showLiveHistory && liveMessages.length > 0 && <small className="gpt-live-transcript-warning">{t("chat.live_unverified", thai ? "ข้อความด้านล่างถอดจากเสียงด้วย AI และยังไม่ยืนยันความถูกต้อง ให้ยึดเสียงจริงเป็นหลัก" : "Voice transcripts below are AI-generated and unverified; spoken audio is the primary source.")}</small>}
+  </section> : null;
+  const preparationSession = runtime ? `${runtime.chat.sessionId ?? ""}|${runtime.account?.userId ?? ""}` : "";
+  const consumePreparation = useCallback((preparationId: string) => send({ type: "chat.preparation.consume", preparationId, sessionId: runtime?.chat.sessionId ?? "" }), [runtime?.chat.sessionId, send]);
   const onCancel = useCallback(() => send({ type: "chat.turn.cancel", expectedRevision: revision }), [revision, send]);
   const onEdit = useCallback((messageId: string, prompt: string) => send({ type: "chat.message.edit", messageId, prompt, expectedRevision: revision }), [revision, send]);
   const onReload = useCallback((messageId: string) => send({ type: "chat.message.regenerate", messageId, expectedRevision: revision }), [revision, send]);
@@ -239,7 +332,60 @@ export function ChatView({ runtime, locale, storeAvailable = false }: ChatViewPr
     ? t("chat.connect_to_write", "Connect the Runtime AI provider to write a message")
     : t("chat.ask_anything", "Ask anything");
 
+  if (compact) {
+    return <OcpAssistantRuntimeProvider
+      preparationDraft={runtime?.chat.preparationDraft}
+      preparationSession={preparationSession}
+      onPreparationConsumed={consumePreparation}
+      locale={locale}
+      dictation={runtime ? dictationAdapter : undefined}
+      isRunning={isRunning}
+      isSendDisabled={!canSubmit}
+      messages={messages}
+      onCancel={onCancel}
+      onEdit={onEdit}
+      onReload={onReload}
+      onSubmit={onSubmit}
+    >
+      <main className="gpt-mini-chat" data-presentation-owner={presentation.owner} data-presentation-state={presentation.state}>
+        <header className="gpt-mini-chat-header">
+          <div className="gpt-mini-chat-identity">
+            <span className={`gpt-mini-chat-state is-${presentation.state}`}><i />{stateLabel}</span>
+            <strong>{companionDisplayName}</strong>
+          </div>
+          <button className="gpt-mini-chat-expand" type="button" onClick={() => void window.ocpShell.openView("chat")} title={t("chat.open_full", "Open full chat")} aria-label={t("chat.open_full", "Open full chat")}>
+            <PanelLeftOpen size={18} />
+          </button>
+        </header>
+        {liveVoiceControls}
+        <ThreadPrimitive.Root className="gpt-mini-thread">
+          <ThreadPrimitive.Viewport className="gpt-mini-viewport">
+            <ThreadPrimitive.Messages>{({ message }) => {
+              const hasVisibleText = message.content.some((part) => part.type === "text" && part.text.trim().length > 0);
+              if (!hasVisibleText) return null;
+              return <MessagePrimitive.Root className={`gpt-mini-message is-${message.role}`}>
+                <div><MessagePrimitive.Parts>{({ part }) => part.type === "text" ? <p>{part.text}</p> : null}</MessagePrimitive.Parts></div>
+              </MessagePrimitive.Root>;
+            }}</ThreadPrimitive.Messages>
+            {isRunning && <div className="gpt-thinking gpt-mini-thinking" role="status"><span /><span /><span /></div>}
+            <ThreadPrimitive.ViewportFooter className="gpt-mini-footer">
+              <Composer dictationLevel={dictationLevel} labels={labels} placeholder={placeholder} />
+              <span aria-live="polite" className="gpt-mini-mic-state">{microphoneStateLabel}</span>
+            </ThreadPrimitive.ViewportFooter>
+          </ThreadPrimitive.Viewport>
+        </ThreadPrimitive.Root>
+        {runtime && (runtime.chat.status === "failed" || runtime.chat.status === "offline") && runtime.chat.providerId !== "offline" && <div className="gpt-runtime-alert gpt-mini-runtime-alert" role="status"><MessageSquare size={18} />{t("chat.retry_provider_hint", "Cloud AI is not ready. Check your provider limits or connection.")}<button className="button" type="button" onClick={reconnect}>{t("chat.retry_provider", "Reconnect AI")}</button></div>}
+        {!runtime && <div className="gpt-runtime-alert gpt-mini-runtime-alert" role="status"><MessageSquare size={18} />{t("chat.unavailable", "Runtime adapter unavailable. Start OCP Runtime to begin a conversation.")}</div>}
+      </main>
+    </OcpAssistantRuntimeProvider>;
+  }
+
   return <OcpAssistantRuntimeProvider
+    preparationDraft={runtime?.chat.preparationDraft}
+    preparationSession={preparationSession}
+    onPreparationConsumed={consumePreparation}
+    locale={locale}
+    dictation={runtime ? dictationAdapter : undefined}
     isRunning={isRunning}
     isSendDisabled={!canSubmit}
     messages={messages}
@@ -277,12 +423,13 @@ export function ChatView({ runtime, locale, storeAvailable = false }: ChatViewPr
           </div>
           <section className="gpt-companion-status">
             <span>{t("chat.provider", "AI provider")}</span>
-            <strong>{runtime ? `${runtime.chat.providerId} · ${runtime.chat.status}` : t("chat.offline", "Offline")}</strong>
+            <strong>{runtime ? `AI Chat: ${runtime.chat.providerId} · ${runtime.chat.status}` : t("chat.offline", "Offline")}</strong>
           </section>
           <section className="gpt-voice-mode-card">
             <div><Volume2 size={17} /><span>{t("chat.voice_mode", "Voice Mode")}</span></div>
             <strong>{voiceModeLabel}</strong>
             <p className={voiceFailure === "provider-rate-limited" ? "is-rate-limited" : voiceFailure ? "is-error" : ""}>{voiceHealthLabel}</p>
+            <p aria-live="polite">{microphoneStateLabel}</p>
           </section>
         </div>
       </aside>
@@ -292,31 +439,37 @@ export function ChatView({ runtime, locale, storeAvailable = false }: ChatViewPr
           <button className="gpt-model-button" type="button">OCP Companion <ChevronDown size={16} /></button>
           <div className="gpt-header-actions">
             <AccountControl locale={locale} runtime={runtime} storeAvailable={storeAvailable} />
-            <button className={`gpt-provider-state is-${runtime?.chat.status ?? "offline"}`} disabled={isRunning} onClick={runtime?.chat.status === "offline" || runtime?.chat.status === "failed" ? reconnect : undefined} title={runtime ? `${runtime.chat.providerId} Runtime provider status` : t("chat.offline", "Offline")} type="button"><i />{runtime ? `${runtime.chat.providerId} · ${runtime.chat.status}` : t("chat.offline", "Offline")}</button>
+            <button className={`gpt-provider-state is-${runtime?.chat.status ?? "offline"}`} disabled={isRunning} onClick={runtime?.chat.status === "offline" || runtime?.chat.status === "failed" ? reconnect : undefined} title={runtime ? `${runtime.chat.providerId} Runtime provider status` : t("chat.offline", "Offline")} type="button"><i />{runtime ? `AI Chat: ${runtime.chat.providerId} · ${runtime.chat.status}` : t("chat.offline", "Offline")}</button>
           </div>
         </header>
+        {runtime && (runtime.chat.status === "failed" || runtime.chat.status === "offline") && runtime.chat.providerId !== "offline" && <div className="gpt-runtime-alert" role="status"><MessageSquare size={18} />{t("chat.retry_provider_hint", "Cloud AI is not ready. Check your provider limits or connection.")}<button className="button" type="button" onClick={reconnect}>{t("chat.retry_provider", "Reconnect AI")}</button></div>}
+        {liveVoiceControls}
         <ThreadPrimitive.Root className="gpt-thread">
           {messages.length === 0 ? <section className="gpt-empty-state">
             <h1>{t("chat.empty_title_literal", "Where should we begin?")}</h1>
-            <Composer dictationActive={dictationActive} dictationDisabled={dictationBusy || !runtime} labels={labels} onDictationToggle={() => { void toggleDictation(); }} placeholder={placeholder} />
+            <Composer dictationLevel={dictationLevel} labels={labels} placeholder={placeholder} />
           </section> : <ThreadPrimitive.Viewport className="gpt-viewport">
             <ThreadPrimitive.Messages>{({ message }) => {
               if (message.composer.isEditing) return <EditComposer cancelLabel={t("common.cancel", "Cancel")} saveLabel={t("common.save", "Save")} />;
               const hasVisibleText = message.content.some((part) => part.type === "text" && part.text.trim().length > 0);
               if (message.role === "assistant" && !hasVisibleText) return null;
+              const isVoiceTranscript = liveMessages.some((item) => item.id === message.id);
               if (message.role === "user") return <MessagePrimitive.Root className="gpt-message gpt-user-message">
                 <div className="gpt-user-bubble"><MessagePrimitive.Parts /></div>
-                <ActionBarPrimitive.Root className="gpt-message-actions" hideWhenRunning>
+                {!isVoiceTranscript && <ActionBarPrimitive.Root className="gpt-message-actions" hideWhenRunning>
                   <ActionBarPrimitive.Copy aria-label={t("chat.copy", "Copy")} title={t("chat.copy", "Copy")}><Copy size={18} /></ActionBarPrimitive.Copy>
                   <ActionBarPrimitive.Edit aria-label={t("chat.edit", "Edit")} title={t("chat.edit", "Edit")}><Pencil size={18} /></ActionBarPrimitive.Edit>
-                </ActionBarPrimitive.Root>
+                </ActionBarPrimitive.Root>}
               </MessagePrimitive.Root>;
+              const usedSkill = messages.find((item) => item.id === message.id && item.role === "assistant" && item.status === "complete")?.usedSkill;
+              const usedSkillLabel = usedSkill === "translate_text" ? "Thai-English Translator" : usedSkill;
               const voiceActive = presentation.messageId === message.id && presentation.reasonCode.startsWith("voice-") && presentation.reasonCode !== "voice-failed";
               const voicePendingForMessage = readAloudPendingMessageId === message.id;
               const voicePreparingForMessage = voicePendingForMessage || (voiceActive && presentation.reasonCode === "voice-synthesizing");
               return <MessagePrimitive.Root className="gpt-message gpt-assistant-message">
                 <div className="gpt-assistant-copy"><MessagePrimitive.Parts>{({ part }) => part.type === "text" ? <p>{part.text}</p> : null}</MessagePrimitive.Parts></div>
-                <ActionBarPrimitive.Root className="gpt-message-actions gpt-assistant-actions" hideWhenRunning>
+                {usedSkillLabel && <div className="gpt-used-skill" role="status"><Check size={13} aria-hidden="true" />{t("chat.used_skill", "Used Skill")}: {usedSkillLabel}</div>}
+                {!isVoiceTranscript && <ActionBarPrimitive.Root className="gpt-message-actions gpt-assistant-actions" hideWhenRunning>
                   <ActionBarPrimitive.Copy aria-label={t("chat.copy", "Copy")} title={t("chat.copy", "Copy")}><AuiIf condition={(state) => state.message.isCopied}><Check size={18} /></AuiIf><AuiIf condition={(state) => !state.message.isCopied}><Copy size={18} /></AuiIf></ActionBarPrimitive.Copy>
                   <button aria-busy={voicePreparingForMessage || undefined} aria-label={voiceRateLimited ? readAloudCooldownLabel : voicePreparingForMessage ? t("chat.voice_preparing", "Preparing voice…") : voiceActive ? t("chat.reading_aloud", "Reading aloud") : t("chat.read_aloud", "Read aloud")} className={voicePreparingForMessage ? "is-active is-voice-progress" : voiceActive ? "is-active" : voiceRateLimited ? "is-cooldown" : ""} disabled={voiceTransportBusy || voiceRateLimited} onClick={() => readAloud(message.id)} title={voiceRateLimited ? readAloudCooldownLabel : voicePreparingForMessage ? t("chat.voice_preparing", "Preparing voice…") : voiceActive ? t("chat.reading_aloud", "Reading aloud") : t("chat.read_aloud", "Read aloud")} type="button">{voicePreparingForMessage ? <span aria-hidden="true" className="gpt-voice-spinner" /> : <Volume2 size={18} />}</button>
                   <ActionBarPrimitive.Reload aria-label={t("chat.regenerate", "Regenerate")} title={t("chat.regenerate", "Regenerate")}><RefreshCw size={18} /></ActionBarPrimitive.Reload>
@@ -326,13 +479,13 @@ export function ChatView({ runtime, locale, storeAvailable = false }: ChatViewPr
                       <ActionBarMorePrimitive.Item disabled>{t("chat.export_unavailable", "Export is not available in this build")}</ActionBarMorePrimitive.Item>
                     </ActionBarMorePrimitive.Content>
                   </ActionBarMorePrimitive.Root>
-                </ActionBarPrimitive.Root>
+                </ActionBarPrimitive.Root>}
               </MessagePrimitive.Root>;
             }}</ThreadPrimitive.Messages>
             {isRunning && !messages.some((message) => message.role === "assistant" && message.status === "streaming") && <div className="gpt-thinking" role="status"><span /><span /><span /></div>}
             <ThreadPrimitive.ViewportFooter className="gpt-viewport-footer">
               <ThreadPrimitive.ScrollToBottom aria-label={t("chat.scroll_bottom", "Scroll to bottom")} className="gpt-scroll-bottom" title={t("chat.scroll_bottom", "Scroll to bottom")}><ChevronDown size={19} /></ThreadPrimitive.ScrollToBottom>
-              <Composer dictationActive={dictationActive} dictationDisabled={dictationBusy || !runtime} labels={labels} onDictationToggle={() => { void toggleDictation(); }} placeholder={placeholder} />
+              <Composer dictationLevel={dictationLevel} labels={labels} placeholder={placeholder} />
               <p>{t("chat.disclaimer", "OCP can make mistakes. Check important info.")}</p>
             </ThreadPrimitive.ViewportFooter>
           </ThreadPrimitive.Viewport>}

@@ -27,6 +27,12 @@ describe("renderer preview frame boundary", () => {
     expect(buildPreviewFrameSource({ ...SAFE_PREVIEW, frameWidth: 513 }, true)).toBe("");
   });
 
+  it("explains how to migrate an unsupported SVG preview", () => {
+    const rejected: RuntimePreview = { ...SAFE_PREVIEW, status: "failed", errorCode: "svg-preview-requires-raster-export", framePngBase64: "", frameWidth: 0, frameHeight: 0 };
+    expect(previewFallbackText(rejected, true)).toBe("SVG preview exceeds supported vector limits. Export the sprite as PNG or WebP.");
+    expect(buildPreviewFrameSource(rejected, true)).toBe("");
+  });
+
   it("uses safe unavailable and failed presentation text without optimistic success", () => {
     expect(previewFallbackText({ ...SAFE_PREVIEW, status: "loading", framePngBase64: "", frameWidth: 0, frameHeight: 0 }, true)).toBe("Preparing Runtime preview…");
     expect(previewFallbackText({ ...SAFE_PREVIEW, status: "failed", errorCode: "package-not-installed", framePngBase64: "", frameWidth: 0, frameHeight: 0 }, true)).toBe("Preview unavailable: package-not-installed");

@@ -1,0 +1,48 @@
+const { chromium } = require('playwright');
+const assert = require('node:assert/strict');
+(async () => {
+  const browser = await chromium.launch({ channel: 'msedge', headless: true });
+  try {
+    const page = await browser.newPage();
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.goto('http://127.0.0.1:5188/qa/preparation-renderer.html');
+    const input = page.locator('textarea').first();
+    await input.waitFor();
+    const draft = { id: '019a1234-5678-7abc-8def-0123456789ab', source: 'proactive-companion-v1', skillId: 'meeting-notes', actionId: 'prepare', text: 'ฉันต้องการเตรียม Meeting Notes โดยยังไม่ส่ง', autoSubmit: false };
+    const render = (value, compact = true) => page.evaluate(({ value, compact }) => window.preparationTest.render(value, compact), { value, compact });
+    const valueIs = value => page.waitForFunction(value => document.querySelector('textarea')?.value === value, value);
+    await render(draft);
+    await valueIs(draft.text);
+    assert.equal(await input.isEditable(), true, 'Preparation must remain editable offline');
+    await input.fill('My edited draft');
+    await render(draft);
+    await valueIs('My edited draft');
+    await render(null, false);
+    await valueIs('My edited draft');
+    await input.fill('');
+    await render(draft, false);
+    await valueIs('');
+    const next = { ...draft, id: '019a1234-5678-7abc-8def-0123456789ac' };
+    await input.fill('Keep my work');
+    await render(next, false);
+    await page.getByRole('button', { name: 'Replace composer with Meeting Notes draft' }).waitFor();
+    await valueIs('Keep my work');
+    await page.getByRole('button', { name: 'Replace composer with Meeting Notes draft' }).click();
+    await valueIs(next.text);
+    await page.evaluate(() => { window.preparationTest.snapshot.chat.sessionId = 'new-session'; window.preparationTest.render(null, false); });
+    await valueIs('');
+    await page.evaluate(() => { window.preparationTest.snapshot.chat.status = 'ready'; });
+    await render({ ...next, id: '019a1234-5678-7abc-8def-0123456789ad' }, false);
+    await valueIs(next.text);
+    const commands = await page.evaluate(() => window.preparationTest.commands);
+    assert(commands.length >= 3);
+    assert(commands.every(c => c.type === 'chat.preparation.consume'), JSON.stringify(commands));
+    assert.equal(commands.filter(c => c.preparationId === draft.id).length, 1);
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    await page.waitForFunction(() => window.preparationTest.commands.filter(c => c.type === 'chat.submit').length === 1);
+    await page.waitForFunction(() => !document.querySelector('.preparation-draft-notice'));
+    assert.deepEqual(errors, []);
+    console.log('SPRINT3_RENDERER=PASS_OFFLINE_AND_READY_DRAFT_EDITS_CONFLICT_COMPACT_FULL_REPLAY_SESSION_NO_AUTO_SUBMIT_EXPLICIT_SEND_ONLY');
+  } finally { await browser.close(); }
+})().catch(e => { console.error(e); process.exitCode = 1; });

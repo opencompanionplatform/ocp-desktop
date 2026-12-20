@@ -66,6 +66,14 @@ base64 = "0.22"
 # API. Keep the blocking client on a dedicated Kernel worker thread; native-tls
 # uses the platform certificate store, matching the existing ureq cloud path.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "native-tls"] }
+# Parse trusted process proxy configuration safely, without allowing credentials
+# or API tokens into diagnostic logs or CONNECT request targets.
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+# Safe HKCU Internet Settings lookup when a packaged Windows app does not
+# inherit HTTPS_PROXY from a developer shell. No registry writes or unsafe code.
+winreg = "0.10"
 
 [dev-dependencies]
 # Only the `examples/store_credential.rs` CLI tool needs this (hides the

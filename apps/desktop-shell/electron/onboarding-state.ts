@@ -21,6 +21,12 @@ export function installHandoffShellView(state: OnboardingState): "home" | "chara
   return state.completed ? "characters" : "home";
 }
 
+// First Run is not a hidden warm window: a fresh user must see onboarding
+// without having to open Settings or wait for an additional Launcher request.
+export function shouldRevealOnboardingShell(state: OnboardingState, revealRequested: boolean): boolean {
+  return revealRequested || !state.completed;
+}
+
 export function sanitizeOnboardingState(value: unknown): OnboardingState | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const candidate = value as Record<string, unknown>;

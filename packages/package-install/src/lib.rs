@@ -296,6 +296,7 @@ mod tests {
             PackageType::Plugin,
             PackageType::Voice,
             PackageType::EffectPack,
+            PackageType::Skill,
         ] {
             let mut i = installer();
             i.install(

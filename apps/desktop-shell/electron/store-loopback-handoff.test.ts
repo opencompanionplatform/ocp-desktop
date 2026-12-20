@@ -89,6 +89,33 @@ describe("Store loopback install handoff", () => {
     expect(received).toEqual(authHandoff);
   });
 
+  it("routes a strict Store Skill uninstall only through the system loopback", async () => {
+    const uninstall = { packageId: "skill.calculator", version: "1.0.0" } as const;
+    let received: typeof uninstall | null = null;
+    active = await startStoreLoopbackHandoffServer({
+      port: 0,
+      allowedOrigins: new Set([ORIGIN]),
+      runtimeAvailable: () => true,
+      onHandoff: () => undefined,
+      onSkillUninstall: (value) => { received = value; },
+    });
+    const response = await fetch(`http://127.0.0.1:${active.port}/v1/uninstall-skill`, {
+      method: "POST",
+      headers: { Origin: ORIGIN, "Content-Type": "application/json" },
+      body: JSON.stringify(uninstall),
+    });
+    expect(response.status).toBe(202);
+    expect(await response.json()).toEqual({ ok: true });
+    expect(received).toEqual(uninstall);
+
+    const rejected = await fetch(`http://127.0.0.1:${active.port}/v1/uninstall-skill`, {
+      method: "POST",
+      headers: { Origin: ORIGIN, "Content-Type": "application/json" },
+      body: JSON.stringify({ packageId: "character.sabai-sompoo", version: "1.0.0" }),
+    });
+    expect(rejected.status).toBe(400);
+  });
+
   it("exposes a read-only compact Runtime state for post-install Store UX", async () => {
     active = await startStoreLoopbackHandoffServer({
       port: 0,
@@ -96,8 +123,11 @@ describe("Store loopback install handoff", () => {
       runtimeAvailable: () => true,
       runtimeState: () => ({
         runtimeAvailable: true,
+        account: { signedIn: true },
         characters: [{ packageId: "character.sabai-sompoo", version: "1.0.1", active: false }],
-        download: { status: "installed", packageId: "character.sabai-sompoo", version: "1.0.1" },
+        effectPacks: [{ packageId: "effect.neon", version: "1.0.0" }],
+        skills: [{ packageId: "skill.calculator", version: "1.0.0" }],
+        download: { status: "installed", packageId: "skill.calculator", version: "1.0.0" },
       }),
       onHandoff: () => undefined,
     });
@@ -109,8 +139,11 @@ describe("Store loopback install handoff", () => {
     expect(await response.json()).toEqual({
       ok: true,
       runtimeAvailable: true,
+      account: { signedIn: true },
       characters: [{ packageId: "character.sabai-sompoo", version: "1.0.1", active: false }],
-      download: { status: "installed", packageId: "character.sabai-sompoo", version: "1.0.1" },
+      effectPacks: [{ packageId: "effect.neon", version: "1.0.0" }],
+      skills: [{ packageId: "skill.calculator", version: "1.0.0" }],
+      download: { status: "installed", packageId: "skill.calculator", version: "1.0.0" },
     });
   });
 

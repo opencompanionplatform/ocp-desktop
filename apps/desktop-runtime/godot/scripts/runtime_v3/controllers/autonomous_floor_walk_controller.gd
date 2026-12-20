@@ -8,6 +8,25 @@ class_name RuntimeV3AutonomousFloorWalkController
 # A fixed seed selects a stable offset into these curated profiles. This is
 # variation without PRNG, wall-clock entropy, or LLM control.
 const BEHAVIOR_CYCLE_SEED := 1
+const QaMovementWorkload = preload("res://scripts/runtime_v3/core/qa_movement_workload.gd")
+var qa_movement_workload := false
+var walk_pose_prepare: Callable
+var walk_pose_wait_started_ms := -1
+var climb_pose_prepare: Callable
+var pending_climb_action := ""
+var climb_pose_wait_started_ms := -1
+var climb_pose_retry_seconds := 0.0
+
+func bind_climb_pose_prepare(callback: Callable) -> void:
+	climb_pose_prepare = callback
+const WALK_POSE_WAIT_LIMIT_MS := 3000
+const WALK_POSE_RETRY_SECONDS := 0.1
+
+func bind_walk_pose_prepare(callback: Callable) -> void:
+	walk_pose_prepare = callback
+# Normal patrol must not unexpectedly warp across the desktop. Preserve the
+# legacy fade/teleport path only for explicit QA opt-in.
+const AUTONOMOUS_TELEPORT_ENV := "OCP_AUTONOMOUS_TELEPORT"
 const BEHAVIOR_PROFILES := [
 	{"id": "patrol-right-long", "direction": "right", "walk_seconds": 13.0, "rest_seconds": 22.0, "hang_settle_seconds": 1.05, "teleport": false},
 	{"id": "patrol-left-medium", "direction": "left", "walk_seconds": 11.0, "rest_seconds": 18.0, "hang_settle_seconds": 0.85, "teleport": false},
@@ -17,6 +36,10 @@ const BEHAVIOR_PROFILES := [
 # Direct test/manual calls retain a simple alternating fallback; autonomous
 # scheduling always uses the profile cycle above.
 const DIRECT_WALK_DURATION_SECONDS := 15.0
+# Request acceptance means the intent entered the bridge, NOT that Canonical
+# Physics actually started walking. Bound this pending state to avoid a phantom
+# patrol lasting the entire 9-13 second profile.
+const WALK_START_ACK_TIMEOUT_SECONDS := 1.75
 # Climbing is solver-driven. This value is a *stall watchdog window*, not a
 # maximum journey duration. Active canonical Y progress refreshes the watchdog,
 # so tall/portrait monitors can take longer than 12s while a genuinely stalled
@@ -39,6 +62,14 @@ const AUTONOMOUS_COOLDOWN_SECONDS := 6.0
 const MANUAL_COOLDOWN_SECONDS := 8.0
 const CHAT_RELEASE_COOLDOWN_SECONDS := 3.0
 const HOVER_RELEASE_COOLDOWN_SECONDS := 2.0
+# A canonical stationary body on a monitor edge with no active route has no
+# owner left to advance it. Recover it back to the floor instead of allowing
+# the scheduler to reject patrol forever because start_next_action only starts
+# from desktop_floor.
+const ORPHANED_EDGE_RETRY_SECONDS := 1.0
+# A lost detach acknowledgement must never leave an attached companion at an
+# off-screen monitor corner indefinitely while autonomy is suppressed.
+const SUPPRESSED_EDGE_DETACH_RETRY_SECONDS := 3.0
 const COMPANION_ID := "default"
 
 var elapsed_seconds := 0.0
@@ -50,6 +81,8 @@ var active_profile_id := ""
 var direction_index := 0
 var action_cycle_index := 0
 var walking := false
+var walk_start_ack_pending := false
+var walk_start_ack_remaining_seconds := 0.0
 var last_walk_direction := "left"
 var last_surface_kind := ""
 var movement_phase := "idle"
@@ -68,12 +101,17 @@ var awaiting_post_drag_edge := false
 var cooldown_remaining_seconds := 0.0
 var policy_state := "Rest"
 var pending_teleport_profile: Dictionary = {}
+var autonomous_teleport_enabled := OS.get_environment(AUTONOMOUS_TELEPORT_ENV) == "1"
 var chat_focus_active := false
+var pet_mini_chat_active := false
 var hover_menu_active := false
+var presentation_suppressed := false
 var climb_progress_y := 0.0
 var climb_progress_y_valid := false
 var hang_progress_x := 0.0
 var hang_progress_x_valid := false
+var suppressed_edge_detach_pending := false
+var suppressed_edge_detach_retry_seconds := 0.0
 var embodiment_motion_scale := 1.0
 
 
@@ -93,11 +131,19 @@ func start() -> void:
 	event_bus.subscribe(&"character.physics_moved", _on_physics_moved)
 	event_bus.subscribe(&"character.hover_entered", _on_hover_entered)
 	event_bus.subscribe(&"character.hover_exited", _on_hover_exited)
+	event_bus.subscribe(&"companion.presentation_suppressed_changed", _on_presentation_suppressed_changed)
 	event_bus.subscribe(&"embodiment.state_changed", _on_embodiment_state_changed)
 	if context != null and not context.context_changed.is_connected(_on_context_changed):
 		context.context_changed.connect(_on_context_changed)
 	_sync_chat_focus()
-	behavior_rng.randomize()
+	qa_movement_workload = QaMovementWorkload.enabled()
+	if qa_movement_workload:
+		behavior_rng.seed = QaMovementWorkload.SEED
+		autonomous_teleport_enabled = false
+		rest_interval_seconds = QaMovementWorkload.REST_SECONDS
+		print("OCP_QA_MOVEMENT_WORKLOAD=deterministic-v1")
+	else:
+		behavior_rng.randomize()
 	set_process(true)
 
 
@@ -120,20 +166,56 @@ func stop() -> void:
 		event_bus.unsubscribe(&"character.physics_moved", _on_physics_moved)
 		event_bus.unsubscribe(&"character.hover_entered", _on_hover_entered)
 		event_bus.unsubscribe(&"character.hover_exited", _on_hover_exited)
+		event_bus.unsubscribe(&"companion.presentation_suppressed_changed", _on_presentation_suppressed_changed)
 		event_bus.unsubscribe(&"embodiment.state_changed", _on_embodiment_state_changed)
 
 
 func _process(delta: float) -> void:
+	# Retry via canonical Physics only: never move the native HWND directly.
+	# The first accepted detach can lose its acknowledgement during focus/hover
+	# suppression. Without a timer, suppressed_edge_detach_pending was permanent.
+	if suppressed_edge_detach_pending:
+		if last_surface_kind != "monitor_edge" or last_movement_state not in ["climb-ready", "climbing", "hanging"]:
+			suppressed_edge_detach_pending = false
+			suppressed_edge_detach_retry_seconds = 0.0
+		else:
+			suppressed_edge_detach_retry_seconds -= delta
+			if suppressed_edge_detach_retry_seconds <= 0.0 and not dragging:
+				if _request("detach"):
+					print("[AutonomousSurface] suppressed edge detach retry state=%s" % last_movement_state)
+				suppressed_edge_detach_retry_seconds = SUPPRESSED_EDGE_DETACH_RETRY_SECONDS
 	if not _is_allowed():
+		_clear_climb_pose_wait()
+		walk_pose_wait_started_ms = -1
 		elapsed_seconds = 0.0
-		_stop_movement("suppressed")
+		if not _recover_suppressed_edge_attachment("suppressed"):
+			_stop_movement("suppressed")
+		return
+	if movement_phase == "climb-pose-wait":
+		climb_pose_retry_seconds -= delta
+		if climb_pose_retry_seconds <= 0.0:
+			_poll_climb_pose()
 		return
 	if movement_phase == "idle" and cooldown_remaining_seconds > 0.0:
 		cooldown_remaining_seconds = maxf(0.0, cooldown_remaining_seconds - delta)
 		if cooldown_remaining_seconds <= 0.0:
 			_set_policy_state("Rest", "cooldown-complete")
 		return
+	if movement_phase == "idle" \
+	and last_surface_kind == "monitor_edge" \
+	and last_movement_state in ["stationary", "climb-ready", "hanging"]:
+		if _recover_orphaned_stationary_edge("idle-tick"):
+			return
+		_enter_cooldown("orphaned-edge-retry", ORPHANED_EDGE_RETRY_SECONDS)
+		return
 	if walking:
+		if walk_start_ack_pending:
+			walk_start_ack_remaining_seconds -= delta
+			if walk_start_ack_remaining_seconds <= 0.0:
+				_stop_walk("canonical-start-timeout")
+				movement_phase = "idle"
+				_enter_cooldown("walk-start-not-confirmed", AUTONOMOUS_COOLDOWN_SECONDS)
+				return
 		walk_remaining_seconds -= delta
 		if walk_remaining_seconds <= 0.0:
 			_stop_walk("duration-complete")
@@ -227,6 +309,8 @@ func _process(delta: float) -> void:
 		_start_next_action()
 
 func _behavior_profile(cycle_index: int) -> Dictionary:
+	if qa_movement_workload:
+		return QaMovementWorkload.profile(cycle_index)
 	var profile_index := posmod(BEHAVIOR_CYCLE_SEED + max(cycle_index, 0), BEHAVIOR_PROFILES.size())
 	var profile: Dictionary = BEHAVIOR_PROFILES[profile_index].duplicate(true)
 	var soul := _soul_behavior_profile()
@@ -270,6 +354,11 @@ func _start_next_action() -> bool:
 	if not _is_allowed() or hover_menu_active or cooldown_remaining_seconds > 0.0 or last_surface_kind != "desktop_floor":
 		return false
 	var profile := _behavior_profile(action_cycle_index)
+	if bool(profile.get("teleport", false)) and not autonomous_teleport_enabled:
+		# Keep the original timing/direction, but walk normally instead of
+		# disappearing during a standard autonomous patrol cycle.
+		profile["id"] = "patrol-left-recovery"
+		profile["teleport"] = false
 	if bool(profile.get("teleport", false)):
 		pending_teleport_profile = profile.duplicate(true)
 		movement_phase = "teleport-fade-out"
@@ -299,13 +388,42 @@ func _start_walk(profile: Dictionary = {}) -> bool:
 		}
 	else:
 		action = "walk-%s" % str(selected_profile.get("direction", "left"))
-	last_walk_direction = "left" if action == "walk-left" else "right"
+	var next_direction := "left" if action == "walk-left" else "right"
+	# Yield ambient ownership before checking readiness: playing idle can
+	# trim the animation cache, so the readiness check must be the last step.
+	event_bus.publish(&"animation.presentation_yield_requested", {
+		"owner": "autonomous-patrol",
+	})
+	if walk_pose_prepare.is_valid():
+		var readiness := str(walk_pose_prepare.call(next_direction))
+		var now := Time.get_ticks_msec()
+		if readiness == "pending":
+			if walk_pose_wait_started_ms < 0:
+				walk_pose_wait_started_ms = now
+				print("[WalkPoseGateQA] waiting direction=%s timestamp_ms=%d" % [next_direction,now])
+			if now - walk_pose_wait_started_ms >= WALK_POSE_WAIT_LIMIT_MS:
+				print("[WalkPoseGateQA] timeout direction=%s wait_ms=%d" % [next_direction,now-walk_pose_wait_started_ms])
+				walk_pose_wait_started_ms = -1
+				_enter_cooldown("walk-pose-timeout", AUTONOMOUS_COOLDOWN_SECONDS)
+			else:
+				# Retry this same profile, without advancing the behavior cycle.
+				elapsed_seconds = maxf(0.0, rest_interval_seconds - WALK_POSE_RETRY_SECONDS)
+			return false
+		if readiness not in ["ready", "legacy"]:
+			walk_pose_wait_started_ms = -1
+			_enter_cooldown("walk-pose-unavailable", AUTONOMOUS_COOLDOWN_SECONDS)
+			return false
+		print("[WalkPoseGateQA] ready direction=%s wait_ms=%d mode=%s timestamp_ms=%d" % [next_direction,0 if walk_pose_wait_started_ms < 0 else now-walk_pose_wait_started_ms,readiness,now])
+	walk_pose_wait_started_ms = -1
+	last_walk_direction = next_direction
 	if not _request(action):
 		return false
 	if profile.is_empty():
 		direction_index += 1
 	_activate_behavior_profile(selected_profile)
 	walking = true
+	walk_start_ack_pending = true
+	walk_start_ack_remaining_seconds = WALK_START_ACK_TIMEOUT_SECONDS
 	walk_remaining_seconds = float(selected_profile.get("walk_seconds", DIRECT_WALK_DURATION_SECONDS))
 	_set_policy_state("Patrol", "walk-started:%s" % active_profile_id)
 	print("[AutonomousFloorWalk] started action=%s profile=%s monitor=current edge=stop-at-edge" % [action, active_profile_id])
@@ -319,19 +437,69 @@ func _start_climb() -> bool:
 		return false
 	if movement_phase == "drag-edge-hold" and last_movement_state != "climb-ready":
 		return false
-	if not _request("climb-up"):
-		print("[AutonomousSurface] climb-up unavailable on current monitor")
+	return _begin_climb_pose_wait("climb-up")
+
+
+func _begin_climb_pose_wait(action: String) -> bool:
+	if not climb_pose_prepare.is_valid():
+		return _submit_climb(action)
+	pending_climb_action = action
+	climb_pose_wait_started_ms = Time.get_ticks_msec()
+	climb_pose_retry_seconds = 0.0
+	movement_phase = "climb-pose-wait"
+	_set_policy_state("Climb", "pose-wait:%s" % action)
+	# Wait until the current canonical snapshot and its idle/ready animation
+	# have been applied, before warming the successor and submitting the intent.
+	return true
+
+
+func _clear_climb_pose_wait() -> void:
+	pending_climb_action = ""
+	climb_pose_wait_started_ms = -1
+	climb_pose_retry_seconds = 0.0
+
+
+func _poll_climb_pose() -> void:
+	var action := pending_climb_action
+	var valid_surface := (last_surface_kind == "desktop_floor" and last_movement_state == "stationary") or (last_surface_kind == "monitor_edge" and last_movement_state in ["stationary", "climb-ready", "hanging"])
+	if action == "climb-down":
+		valid_surface = last_surface_kind == "monitor_edge" and last_movement_state in ["climb-ready", "hanging"]
+	if not _is_allowed() or not valid_surface or action not in ["climb-up", "climb-down"]:
+		_clear_climb_pose_wait()
+		# No command was submitted. Do not issue stop against new canonical motion.
+		movement_phase = "falling" if last_movement_state == "airborne-falling" else "idle"
+		return
+	var readiness := str(climb_pose_prepare.call(action))
+	var waited_ms := Time.get_ticks_msec() - climb_pose_wait_started_ms
+	if readiness == "pending" and waited_ms < WALK_POSE_WAIT_LIMIT_MS:
+		climb_pose_retry_seconds = WALK_POSE_RETRY_SECONDS
+		return
+	_clear_climb_pose_wait()
+	if readiness not in ["ready", "legacy"]:
+		print("[ClimbPoseGateQA] blocked action=%s wait_ms=%d mode=%s" % [action, waited_ms, readiness])
+		_stop_surface_behavior("climb-pose-unavailable")
+		_enter_cooldown("climb-pose-unavailable", AUTONOMOUS_COOLDOWN_SECONDS)
+		return
+	print("[ClimbPoseGateQA] ready action=%s wait_ms=%d mode=%s timestamp_ms=%d" % [action, waited_ms, readiness, Time.get_ticks_msec()])
+	if not _submit_climb(action):
+		_stop_surface_behavior("climb-pose-request-rejected")
+
+
+func _submit_climb(action: String) -> bool:
+	if not _request(action):
+		print("[AutonomousSurface] %s unavailable on current monitor" % action)
 		return false
-	movement_phase = "climb-requested"
+	movement_phase = "climb-down-requested" if action == "climb-down" else "climb-requested"
 	surface_remaining_seconds = CLIMB_TIMEOUT_SECONDS
 	climb_progress_y = 0.0
 	climb_progress_y_valid = false
-	_set_policy_state("Climb", "climb-requested")
-	print("[AutonomousSurface] requested climb-up monitor=current")
+	_set_policy_state("Climb", movement_phase)
+	print("[AutonomousSurface] requested %s monitor=current" % action)
 	return true
 
 
 func _stop_surface_behavior(reason: String) -> void:
+	_clear_climb_pose_wait()
 	_request("stop")
 	movement_phase = "idle"
 	surface_remaining_seconds = 0.0
@@ -348,9 +516,56 @@ func _stop_surface_behavior(reason: String) -> void:
 	print("[AutonomousSurface] stopped reason=%s" % reason)
 
 
+func _recover_orphaned_stationary_edge(reason: String) -> bool:
+	if movement_phase != "idle" \
+	or walking \
+	or dragging \
+	or last_surface_kind != "monitor_edge" \
+	or last_movement_state not in ["stationary", "climb-ready", "hanging"] \
+	or not _is_allowed():
+		return false
+	if not _request("detach"):
+		return false
+	movement_phase = "detaching"
+	surface_remaining_seconds = DETACH_TIMEOUT_SECONDS
+	elapsed_seconds = 0.0
+	_set_policy_state("FallRecovery", "orphaned-edge-detach:%s" % reason)
+	print("[AutonomousSurface] orphaned stationary edge -> detach reason=%s monitor=current" % reason)
+	return true
+
+
+func _recover_suppressed_edge_attachment(reason: String) -> bool:
+	if suppressed_edge_detach_pending:
+		return true
+	if last_surface_kind != "monitor_edge" or last_movement_state not in ["climb-ready", "climbing", "hanging"]:
+		return false
+	if not _request("detach"):
+		return false
+	suppressed_edge_detach_pending = true
+	suppressed_edge_detach_retry_seconds = SUPPRESSED_EDGE_DETACH_RETRY_SECONDS
+	walking = false
+	movement_phase = "idle"
+	surface_remaining_seconds = 0.0
+	awaiting_post_drag_edge = false
+	climb_progress_y = 0.0
+	climb_progress_y_valid = false
+	hang_progress_x = 0.0
+	hang_progress_x_valid = false
+	hang_route_moved = false
+	hang_exit_plan = ""
+	_set_policy_state("FallRecovery", "suppressed-edge-detach:%s" % reason)
+	print("[AutonomousSurface] suppressed edge attachment -> detach reason=%s state=%s" % [reason, last_movement_state])
+	return true
+
+
 func _stop_movement(reason: String) -> void:
+	_clear_climb_pose_wait()
+	walk_pose_wait_started_ms = -1
 	if movement_phase == "teleport-fade-out" or movement_phase == "teleport-awaiting-canonical":
 		_cancel_teleport_visual(reason)
+		return
+	if reason in ["suppressed", "context-change", "chat-focus", "pet-mini-chat", "ai-thinking", "lifecycle"] \
+	and _recover_suppressed_edge_attachment(reason):
 		return
 	if walking:
 		_stop_walk(reason)
@@ -363,6 +578,8 @@ func _stop_walk(reason: String) -> void:
 		return
 	_request("stop")
 	walking = false
+	walk_start_ack_pending = false
+	walk_start_ack_remaining_seconds = 0.0
 	walk_remaining_seconds = 0.0
 	print("[AutonomousFloorWalk] stopped reason=%s" % reason)
 
@@ -386,6 +603,8 @@ func _is_allowed() -> bool:
 	# user-intent paths that can interrupt autonomous behavior.
 	return not ai_thinking \
 		and not chat_focus_active \
+		and not pet_mini_chat_active \
+		and not presentation_suppressed \
 		and context != null \
 		and bool(context.settings.get("offline_presence_enabled", true)) \
 		and not dragging \
@@ -446,6 +665,36 @@ func _on_physics_moved(payload: Dictionary) -> void:
 		last_surface_kind = reported_surface_kind
 	var state := str(payload.get("movementState", payload.get("state", "")))
 	last_movement_state = state
+	# Pending climb is not yet a Kernel command. A canonical fall must cancel
+	# the pending intent without emitting Stop against gravity.
+	if movement_phase == "climb-pose-wait" and state == "airborne-falling":
+		_clear_climb_pose_wait()
+		movement_phase = "falling"
+		_set_policy_state("FallRecovery", "climb-pose-interrupted-by-fall")
+		return
+	if walking and walk_start_ack_pending and state == "walking" and last_surface_kind == "desktop_floor":
+		walk_start_ack_pending = false
+		walk_start_ack_remaining_seconds = 0.0
+		# Kernel may legitimately turn an autonomous profile inward at its
+		# authoritative current-monitor floor edge. Follow canonical velocity
+		# rather than the initially requested direction for subsequent routes.
+		var canonical_vx := _horizontal_velocity(payload)
+		if absf(canonical_vx) > 0.001:
+			var canonical_direction := "left" if canonical_vx < 0.0 else "right"
+			if canonical_direction != last_walk_direction:
+				print("[AutonomousFloorWalk] kernel-edge-direction-adjusted requested=%s canonical=%s" % [
+					last_walk_direction, canonical_direction,
+				])
+			last_walk_direction = canonical_direction
+		print("[AutonomousFloorWalk] canonical-walk-acknowledged")
+		if qa_movement_workload and absf(canonical_vx) > 0.001:
+			print("OCP_QA_MOVEMENT_ACK=" + JSON.stringify({
+				"timestamp_ms": Time.get_ticks_msec(), "direction": last_walk_direction,
+				"route": active_profile_id, "state": "walking",
+			}))
+	if state not in ["climb-ready", "climbing", "hanging"] or last_surface_kind != "monitor_edge":
+		suppressed_edge_detach_pending = false
+		suppressed_edge_detach_retry_seconds = 0.0
 	if dragging:
 		drag_release_state = state
 		drag_release_surface_kind = last_surface_kind
@@ -469,6 +718,7 @@ func _on_physics_moved(payload: Dictionary) -> void:
 				movement_phase = "idle"
 				_enter_cooldown("manual-drag", MANUAL_COOLDOWN_SECONDS)
 	if not _is_allowed():
+		_recover_suppressed_edge_attachment("physics-%s" % state)
 		return
 	if movement_phase == "teleport-awaiting-canonical" \
 	and str(payload.get("updateKind", "")) == "teleport":
@@ -528,7 +778,8 @@ func _on_physics_moved(payload: Dictionary) -> void:
 				elif hang_route_moved or str(payload.get("updateKind", "")) == "route-arrived":
 					_start_climb_down()
 		"airborne-falling":
-			if movement_phase in ["climb-requested", "climbing", "hanging-route", "hang-settling", "climb-down-routing", "climb-down-requested", "climbing-down", "detaching"]:
+			if movement_phase in ["climb-pose-wait", "climb-requested", "climbing", "hanging-route", "hang-settling", "climb-down-routing", "climb-down-requested", "climbing-down", "detaching"]:
+				_clear_climb_pose_wait()
 				movement_phase = "falling"
 				surface_remaining_seconds = 0.0
 				_set_policy_state("FallRecovery", "physics-falling")
@@ -641,6 +892,11 @@ func _begin_hang() -> bool:
 
 
 func _choose_hang_exit_plan() -> String:
+	# Isolated source QA exercises an otherwise rarely sampled solver branch.
+	# The production route selection remains unchanged.
+	if qa_movement_workload and OS.get_environment("OCP_SOURCE_QA_HARNESS") == "1" and OS.get_environment("OCP_QA_COVER_CLIMB_DOWN") == "1" and last_hang_exit_plan.is_empty():
+		last_hang_exit_plan = "climb-down"
+		return last_hang_exit_plan
 	var candidates: Array = HANG_EXIT_PLANS.duplicate()
 	# Randomize the route outcome, but avoid an immediate repeat so the companion
 	# feels varied rather than getting stuck in the same trick several times.
@@ -673,20 +929,12 @@ func _start_hang_plan(plan: String) -> bool:
 func _start_climb_down() -> bool:
 	if last_surface_kind != "monitor_edge":
 		return false
-	if not _request("climb-down"):
-		_stop_surface_behavior("climb-down-rejected")
-		return false
-	movement_phase = "climb-down-requested"
-	surface_remaining_seconds = CLIMB_TIMEOUT_SECONDS
-	climb_progress_y = 0.0
-	climb_progress_y_valid = false
-	_set_policy_state("Climb", "climb-down-requested")
-	print("[AutonomousSurface] climb-down requested monitor=current")
-	return true
+	return _begin_climb_pose_wait("climb-down")
 
 
 func _on_drag_started(_payload: Dictionary) -> void:
 	dragging = true
+	suppressed_edge_detach_pending = false
 	elapsed_seconds = 0.0
 	drag_release_state = ""
 	drag_release_surface_kind = ""
@@ -711,7 +959,18 @@ func _on_drag_finished(_payload: Dictionary) -> void:
 		surface_remaining_seconds = POST_DRAG_EDGE_CONFIRM_SECONDS
 
 
+func _on_presentation_suppressed_changed(payload: Dictionary) -> void:
+	presentation_suppressed = bool(payload.get("suppressed", false))
+	if presentation_suppressed:
+		# The hidden native dock cannot own a hover session. Clear locally
+		# as well as waiting for the native event, which can arrive late.
+		hover_menu_active = false
+		elapsed_seconds = 0.0
+
+
 func _on_hover_entered(_payload: Dictionary) -> void:
+	if presentation_suppressed:
+		return
 	# Hover is not user intent. The character may simply move underneath a
 	# stationary cursor, so entering the hitbox must never stop locomotion.
 	# Native hover UI can still open; only starting a *new* autonomous action is
@@ -772,6 +1031,7 @@ func _on_animation_requested(payload: Dictionary) -> void:
 func _has_active_autonomous_motion() -> bool:
 	return walking or movement_phase in [
 		"walk-awaiting-edge",
+		"climb-pose-wait",
 		"climb-requested",
 		"climbing",
 		"drag-edge-await",
@@ -808,15 +1068,19 @@ func _on_context_changed(section: StringName) -> void:
 
 
 func _sync_chat_focus() -> void:
-	var requested := bool(context.runtime_config.get("chat_focus_active", false)) if context != null else false
-	if requested == chat_focus_active:
+	var requested_chat := bool(context.runtime_config.get("chat_focus_active", false)) if context != null else false
+	var requested_mini := bool(context.runtime_config.get("pet_mini_chat_active", false)) if context != null else false
+	if requested_chat == chat_focus_active and requested_mini == pet_mini_chat_active:
 		return
-	chat_focus_active = requested
+	var was_blocked := chat_focus_active or pet_mini_chat_active
+	chat_focus_active = requested_chat
+	pet_mini_chat_active = requested_mini
 	elapsed_seconds = 0.0
-	if chat_focus_active:
-		_stop_movement("chat-focus")
-		_set_policy_state("Rest", "chat-focus")
-	else:
+	if chat_focus_active or pet_mini_chat_active:
+		var reason := "chat-focus" if chat_focus_active else "pet-mini-chat"
+		_stop_movement(reason)
+		_set_policy_state("Rest", reason)
+	elif was_blocked:
 		_enter_cooldown("chat-focus-released", CHAT_RELEASE_COOLDOWN_SECONDS)
 
 

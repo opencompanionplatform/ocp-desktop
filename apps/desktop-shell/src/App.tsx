@@ -1,7 +1,7 @@
 import { fontFamilyStacks, textScaleValues, themes } from "@ocp/design-system-core";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { createPortal } from "react-dom";
-import { ArrowDown, ArrowUp, Bell, Bot, ChevronLeft, ChevronRight, CircleDot, EllipsisVertical, Footprints, Gamepad2, Gift, Hand, Heart, Home, ImageOff, Info, ListFilter, LoaderCircle, MessageSquare, Moon, NotebookTabs, PackagePlus, Pause, Play, RefreshCw, Search, Settings as SettingsIcon, Sparkles, Square, Store, Trash2, UsersRound, X, Zap } from "lucide-react";
+import { ArrowDown, ArrowUp, Bell, Bot, ChevronLeft, ChevronRight, CircleDot, EllipsisVertical, Maximize2, Minimize2, Footprints, Gamepad2, Gift, Hand, Heart, Home, ImageOff, Info, ListFilter, LoaderCircle, MessageSquare, Moon, NotebookTabs, PackagePlus, Pause, Play, RefreshCw, Search, Settings as SettingsIcon, Sparkles, Square, Store, Trash2, UsersRound, X, Zap } from "lucide-react";
 import { DEFAULT_SHELL_APPEARANCE, type LocaleName, type ShellAppearance } from "./contracts/appearance";
 import { controlPageForShellView, type ControlCenterPage, type ControlFontFamily } from "./contracts/control-center";
 import type { ShellIntent, ShellView } from "./contracts/shell-intent";
@@ -10,12 +10,15 @@ import type { RuntimeSnapshot } from "../electron/runtime-bridge";
 import type { OnboardingCompletionReason, OnboardingState } from "../electron/onboarding-state";
 import { characterDisplayName, characterInitials, cloudCharacterThumbnailUrl, previewStatusLabel } from "./contracts/character-presentation";
 import { buildPreviewFrameSource, previewFallbackText } from "./contracts/preview-frame";
+import { selectInstalledStoreSkills } from "./contracts/store-skill-inventory";
 import { effectSelectionOutcome } from "./contracts/effect-selection";
 import { ControlCenter } from "./components/ControlCenter";
 import { ChatView } from "./components/ChatView";
+import { ActionReviewPanel, type ActionReviewPreview } from "./components/ActionReviewPanel";
+import type { NativeApprovalPreview } from "../electron/native-action-review";
 import { AccountControl } from "./components/AccountControl";
 import { FirstRunWizard } from "./components/FirstRunWizard";
-import { shouldMigrateExistingLibrary, shouldShowFirstRunWizard } from "./contracts/first-run";
+import { shouldMigrateExistingLibrary, shouldRenderFirstRunWizard } from "./contracts/first-run";
 export { ChatView as Chat } from "./components/ChatView";
 import { localeFromSettings, translate } from "./i18n";
 import ocpBrandIcon from "./assets/ocp-brand.svg";
@@ -81,7 +84,7 @@ function Header({ view, locale, runtime, storeAvailable }: Readonly<{ view: Shel
     <span className="logo" aria-hidden="true"><img alt="" src={ocpBrandIcon} /></span>
     <div className="brand-copy"><strong>{translate(locale, "app.name")}</strong><span>{translate(locale, "app.subtitle")} · {translate(locale, labelKeys[visibleView], visibleView)}</span></div>
     <nav className="shell-nav" aria-label="OCP windows">{nativeNavigation.map((target) => <button aria-current={visibleView === target ? "page" : undefined} className={visibleView === target ? "active" : ""} key={target} onClick={() => void window.ocpShell.openView(target)} type="button"><i aria-hidden="true">{navIcons[target]}</i>{translate(locale, navLabelKeys[target], target)}</button>)}<button className="studio-nav-button" onClick={() => void window.ocpShell.openAnimationStudio().catch(() => undefined)} type="button"><i aria-hidden="true"><NotebookTabs size={16} strokeWidth={1.9} /></i>{locale === "th" ? "สตูดิโอแอนิเมชัน" : "Animation Studio"}</button></nav>
-    <div className="topbar-actions"><AccountControl locale={locale} runtime={runtime} storeAvailable={storeAvailable} /><div className="runtime-pill"><i /> {translate(locale, "runtime.active")}</div></div>
+    <div className="topbar-actions"><AccountControl locale={locale} runtime={runtime} storeAvailable={storeAvailable} /><div className={`runtime-pill${runtime ? "" : " offline"}`}><i /> {runtime ? translate(locale, "runtime.active") : translate(locale, "control.runtime.unavailable")}</div></div>
   </header>;
 }
 
@@ -136,7 +139,11 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
   const [moreOpen, setMoreOpen] = useState(false);
   const [moreMenuPosition, setMoreMenuPosition] = useState<{ top: number; left: number } | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [previewFocus, setPreviewFocus] = useState(false);
   const [shortcutPage, setShortcutPage] = useState(0);
+  const [storeSkillsManagerOpen, setStoreSkillsManagerOpen] = useState(false);
+  const [storeSkillsSearch, setStoreSkillsSearch] = useState("");
+  const [storeSkillsPage, setStoreSkillsPage] = useState(0);
   const [previewRequest, setPreviewRequest] = useState<{ animation: string; kind: "select" | "play" } | null>(null);
   const [previewLoadingVisible, setPreviewLoadingVisible] = useState(false);
   const [effectPreviewMode, setEffectPreviewMode] = useState<"" | "all" | "bodyAura" | "groundRune" | "levelUpBurst">("");
@@ -196,6 +203,18 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
     { id: "reminder", label: "Reminder", level: skillLevels.get("reminder") ?? 0, icon: Bell },
     { id: "entertainment", label: "Entertainment", level: skillLevels.get("entertainment") ?? 0, icon: Gamepad2 },
   ];
+  // Installed Store Skills belong to Runtime's verified Skill registry, not
+  // the Character inventory or the companion's progression-level skills.
+  const installedStoreSkills = (runtime?.skills ?? []).filter((skill) => skill.packageId.startsWith("skill."));
+  // The dashboard deliberately stays one row high even with hundreds of Skills.
+  // The searchable, paged inventory lives in a separate dialog.
+  const visibleStoreSkills = installedStoreSkills.slice(0, 1);
+  const storeSkillsPageSize = 8;
+  const storeSkillsInventory = selectInstalledStoreSkills(installedStoreSkills, storeSkillsSearch, storeSkillsPage, storeSkillsPageSize);
+  const storeSkillsPages = storeSkillsInventory.pages;
+  const currentStoreSkillsPage = storeSkillsInventory.page;
+  const pagedStoreSkills = storeSkillsInventory.items;
+  const filteredStoreSkillsCount = storeSkillsInventory.total;
 
   useEffect(() => { setTab(initialTab); }, [initialTab]);
   useEffect(() => { setEffectTuneDraft(effectPreviewTuningFromConfig(effectTuneSlot, effectTuneConfig)); }, [effectTuneSlot, effectTuneConfigKey]);
@@ -490,7 +509,7 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
     const target = { packageId: selected.packageId, version: selected.version, name: selectedDisplayName };
     let confirmed = false;
     try {
-      confirmed = await window.ocpShell.confirmCharacterUninstall(target.name, selected.active, locale);
+      confirmed = await window.ocpShell.confirmCharacterUninstall(target.packageId, target.version, locale);
     } catch {
       setInstallNotice(t("characters.uninstall_failed", "Unable to uninstall {name}. Please try again.", { name: target.name }) + " (confirm-unavailable)");
       return;
@@ -759,7 +778,7 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
     document.body,
   ) : null;
 
-  return <main className="characters-layout">
+  return <><main className={`characters-layout${previewFocus ? " preview-focus-mode" : ""}`}>
     <aside className="character-list panel">
       <div className="character-list-heading"><h2>{t("characters.my")}</h2><button className="store-link" disabled={!storeAvailable} onClick={openStore} type="button">{t("characters.explore")}</button></div>
       <div className="tabs"><button className="selected" type="button">{t("characters.installed")}</button><button onClick={() => setTab("library")} type="button">{t("characters.library")}</button></div>
@@ -771,7 +790,7 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
       {installNotice && <p className="install-notice">{installNotice}</p>}
     </aside>
     <section className="character-stage panel">
-      <div className="stage-heading"><div><span>{t("characters.selected")}</span><h1>{selectedDisplayName}</h1><p><i className="status-dot" /> {t("characters.installed")} · {selected.active ? t("characters.active") : t("characters.ready")}</p><small className="version-chip">{selected.packageId} · v{selected.version}</small></div><div className="stage-heading-actions"><button className="button primary" disabled={selected.active || Boolean(activationTarget)} onClick={() => activateCharacter(selected.packageId, selected.version)} type="button">{selectedActivationBusy ? <><LoaderCircle className="spin" size={16} />{t("characters.activating", "Switching…")}</> : selected.active ? t("characters.active_button") : t("characters.use")}</button><button className="button secondary" onClick={() => setDetailsOpen((value) => !value)} type="button"><Info size={16} />{t("characters.details")}</button><div className="character-more-wrap"><button ref={moreButtonRef} className="icon-button" aria-expanded={moreOpen} aria-label={t("characters.more")} onClick={toggleMoreMenu} type="button"><EllipsisVertical size={18} /></button>{moreMenu}</div></div></div>
+      <div className="stage-heading"><div><span>{t("characters.selected")}</span><h1>{selectedDisplayName}</h1><p><i className="status-dot" /> {t("characters.installed")} · {selected.active ? t("characters.active") : t("characters.ready")}</p><small className="version-chip">{selected.packageId} · v{selected.version}</small></div><div className="stage-heading-actions"><button className="button primary" disabled={selected.active || Boolean(activationTarget)} onClick={() => activateCharacter(selected.packageId, selected.version)} type="button">{selectedActivationBusy ? <><LoaderCircle className="spin" size={16} />{t("characters.activating", "Switching…")}</> : selected.active ? t("characters.active_button") : t("characters.use")}</button><button aria-label={previewFocus ? "Exit large preview" : "Enlarge character and FX preview"} aria-pressed={previewFocus} className={`button secondary preview-focus-button${previewFocus ? " active" : ""}`} onClick={() => setPreviewFocus((value) => !value)} title={previewFocus ? "Exit large preview" : "Enlarge character and FX preview"} type="button">{previewFocus ? <Minimize2 size={16} /> : <Maximize2 size={16} />}{previewFocus ? "Exit Preview" : "Large Preview"}</button><button className="button secondary" onClick={() => setDetailsOpen((value) => !value)} type="button"><Info size={16} />{t("characters.details")}</button><div className="character-more-wrap"><button ref={moreButtonRef} className="icon-button" aria-expanded={moreOpen} aria-label={t("characters.more")} onClick={toggleMoreMenu} type="button"><EllipsisVertical size={18} /></button>{moreMenu}</div></div></div>
       {detailsOpen && <section className="character-details-sheet"><div><span>{t("characters.details_eyebrow")}</span><h3>{selectedDisplayName}</h3><button aria-label={t("common.cancel")} onClick={() => setDetailsOpen(false)} type="button"><X size={16} /></button></div><dl><div><dt>{t("characters.package")}</dt><dd>{selected.packageId}</dd></div><div><dt>{t("characters.version")}</dt><dd>{selected.version}</dd></div><div><dt>{t("characters.status")}</dt><dd>{selected.active ? t("characters.active") : t("characters.ready")}</dd></div><div><dt>{t("characters.library_count_short")}</dt><dd>{previewMatches ? preview.clips.length : selected.animations.length}</dd></div></dl><p>{t("characters.details_note")}</p><button className="details-uninstall" disabled={Boolean(pendingUninstall)} onClick={() => void requestUninstall()} type="button"><Trash2 size={15} />{pendingUninstall ? t("characters.uninstalling", "Removing…") : t("characters.uninstall", "Uninstall")}</button></section>}
       <div className="stage-canvas"><div className={`runtime-preview-stage${effectPreviewMode ? " is-effect-preview" : ""}`} aria-busy={previewDisplayLoading} aria-live="polite">{previewDisplayLoading && stagePlaceholderSource ? <img className="static-preview-image preview-loading-placeholder" alt={`${selectedDisplayName} ${loadingAnimation} loading preview`} src={stagePlaceholderSource} /> : frameSource ? <img className="live-preview-image" alt={`${selectedDisplayName} ${preview.selectedAnimation} preview`} height={preview.frameHeight} src={frameSource} width={preview.frameWidth} /> : stagePlaceholderSource ? <img className="static-preview-image" alt={`${selectedDisplayName} static preview`} src={stagePlaceholderSource} /> : <p>{previewFallbackText(preview, previewMatches)}</p>}{effectPreviewMode && <span className="effect-preview-badge"><Sparkles size={13} />FX Preview · {effectPreviewMode === "all" ? "All" : effectPreviewMode === "bodyAura" ? "Aura" : effectPreviewMode === "groundRune" ? "Ground Rune" : "Burst"}</span>}{previewDisplayLoading && <div className="preview-loading-overlay"><span aria-hidden="true" className="preview-spinner" /><span>{t("characters.preview_loading", "Loading animation…")}</span></div>}</div></div>
       <button className="stage-preview-status" onClick={openPreview} type="button">{statusLabel}<i className={previewAvailable ? "ready" : ""} /></button>
@@ -823,6 +842,7 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
       </article>
       <article className="skills-card">
         <h3>{t("characters.skills", "Skills")}</h3>
+        <div className="companion-skills-heading">{t("characters.companion_skills", "Companion Skills")}</div>
         <div className="skills-grid">
           {dashboardSkills.map((skill) => {
             const SkillIcon = skill.icon;
@@ -833,10 +853,30 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
             </div>;
           })}
         </div>
-        <button className="view-skills-button" disabled type="button">{t("characters.view_all_skills", "View All Skills")}</button>
+        <div className="store-skills-heading"><span>{t("characters.installed_store_skills", "Installed Store Skills")} ({installedStoreSkills.length})</span><button type="button" onClick={() => setStoreSkillsManagerOpen(true)}>{t("characters.view_all_skills", "View All Skills")}</button></div>
+        {visibleStoreSkills.length ? <div className="store-skills-list" aria-label={t("characters.installed_store_skills", "Installed Store Skills")}>
+          {visibleStoreSkills.map((skill) => <div className="store-skill-row" key={`${skill.packageId}@${skill.version}`}>
+            <PackagePlus size={17} aria-hidden="true" />
+            <span className="store-skill-identity"><b>{skill.packageId.slice("skill.".length).split("-").map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(" ")}</b><small>v{skill.version} · Store Skill</small></span>
+            <span className="store-skill-installed" aria-label={t("characters.installed", "Installed")}>✓</span>
+          </div>)}
+        </div> : <p className="store-skills-empty">{t("characters.no_store_skills", "No Store Skills installed yet")}</p>}
+        {installedStoreSkills.length > 1 ? <span className="store-skills-overflow-count">+{installedStoreSkills.length - 1} {t("characters.more_installed_skills", "more installed Skills")}</span> : null}
       </article>
     </section>
-  </main>;
+  </main>
+  {storeSkillsManagerOpen ? createPortal(<div className="store-skills-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setStoreSkillsManagerOpen(false); }}>
+    <section aria-label={t("characters.installed_store_skills", "Installed Store Skills")} aria-modal="true" className="store-skills-modal" onKeyDown={(event) => { if (event.key === "Escape") setStoreSkillsManagerOpen(false); }} role="dialog">
+      <header className="store-skills-modal-header"><div><h2>{t("characters.installed_store_skills", "Installed Store Skills")}</h2><p>{installedStoreSkills.length} {t("characters.installed", "installed")}</p></div><button aria-label={t("common.close", "Close")} className="store-skills-modal-close" onClick={() => setStoreSkillsManagerOpen(false)} type="button"><X size={20} /></button></header>
+      <label className="store-skills-modal-search"><Search size={18} /><input aria-label={t("characters.search_installed_skills", "Search installed Skills")} autoFocus onChange={(event) => { setStoreSkillsSearch(event.target.value); setStoreSkillsPage(0); }} placeholder={t("characters.search_installed_skills", "Search installed Skills")} type="search" value={storeSkillsSearch} /></label>
+      <div className="store-skills-modal-items">
+        {pagedStoreSkills.map((skill) => <div className="store-skills-modal-item" key={`${skill.packageId}@${skill.version}`}><PackagePlus size={20} /><span><strong>{skill.packageId.slice("skill.".length).split("-").map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(" ")}</strong><small>{skill.packageId} · v{skill.version}</small></span><span className="store-skill-installed">✓</span></div>)}
+        {!pagedStoreSkills.length ? <p className="store-skills-modal-empty">{t("characters.no_matching_skills", "No matching installed Skills")}</p> : null}
+      </div>
+      <footer className="store-skills-modal-footer"><span>{filteredStoreSkillsCount ? `${currentStoreSkillsPage * storeSkillsPageSize + 1}–${Math.min((currentStoreSkillsPage + 1) * storeSkillsPageSize, filteredStoreSkillsCount)} / ${filteredStoreSkillsCount}` : "0 / 0"}</span><div><button disabled={currentStoreSkillsPage === 0} onClick={() => setStoreSkillsPage((page) => Math.max(0, page - 1))} type="button"><ChevronLeft size={17} />{t("common.previous", "Previous")}</button><button disabled={currentStoreSkillsPage + 1 >= storeSkillsPages} onClick={() => setStoreSkillsPage((page) => Math.min(storeSkillsPages - 1, page + 1))} type="button">{t("common.next", "Next")}<ChevronRight size={17} /></button></div>{storeAvailable ? <button className="store-skills-open-store" onClick={openStore} type="button"><Store size={16} />{t("characters.manage_in_store", "Manage in Store")}</button> : null}</footer>
+    </section>
+  </div>, document.body) : null}
+  </>;
 }
 /*
  * Pre-ADR-0053 chat implementation retained only as migration history. It is
@@ -945,6 +985,7 @@ export function LegacyChat({ runtime, locale }: Readonly<{ runtime: RuntimeSnaps
 }
 export function App(): ReactElement {
   const [view, setView] = useState<ShellView>("home");
+  const [chatCompact, setChatCompact] = useState(false);
   const [controlPage, setControlPage] = useState<ControlCenterPage>("settings");
   const [appearance, setAppearance] = useState<ShellAppearance>(DEFAULT_SHELL_APPEARANCE);
   const [appearancePreview, setAppearancePreview] = useState<ShellAppearance | null>(null);
@@ -953,6 +994,7 @@ export function App(): ReactElement {
   const [storeLink, setStoreLink] = useState<StoreDeepLink | null>(null);
   const [storeAvailable, setStoreAvailable] = useState(false);
   const [onboarding, setOnboarding] = useState<OnboardingState | null>(null);
+  const [nativeApprovalPreview, setNativeApprovalPreview] = useState<NativeApprovalPreview | null>(null);
   const [manualFirstRun, setManualFirstRun] = useState(false);
   // Existing-library migration is a bootstrap-only compatibility decision.
   // Once a clean First Run session starts, installing Sabai must not later
@@ -961,10 +1003,12 @@ export function App(): ReactElement {
   const applyIntent = (intent: ShellIntent): void => {
     const page = controlPageForShellView(intent.view);
     if (page) {
+      setChatCompact(false);
       setView("home");
       setControlPage(page);
       return;
     }
+    setChatCompact(intent.view === "chat" && intent.source === "hover-menu");
     setView(intent.view);
   };
   useEffect(() => {
@@ -972,6 +1016,7 @@ export function App(): ReactElement {
     let offAppearance = (): void => undefined;
     let offRuntime = (): void => undefined;
     let offStoreLink = (): void => undefined;
+    const offNativeApproval = window.ocpShell.onNativeApprovalPreview(setNativeApprovalPreview);
     let runtimeConnected = false;
     const applyRuntimeState = (state: RuntimeSnapshot | null): void => {
       runtimeConnected = state !== null;
@@ -993,7 +1038,7 @@ export function App(): ReactElement {
       if (runtimeConnected) return;
       void window.ocpShell.getRuntimeState().then((state) => { if (state) applyRuntimeState(state); }).catch(() => undefined);
     }, 500);
-    return () => { window.clearInterval(runtimeRecoveryTimer); offIntent(); offStoreLink(); offAppearance(); offRuntime(); };
+    return () => { window.clearInterval(runtimeRecoveryTimer); offIntent(); offStoreLink(); offAppearance(); offRuntime(); offNativeApproval(); };
   }, []);
   const retryRuntimeConnection = useCallback(async (): Promise<boolean> => {
     try {
@@ -1019,7 +1064,7 @@ export function App(): ReactElement {
     setOnboarding(next);
     setManualFirstRun(false);
   }, []);
-  const firstRunVisible = view === "home" && (manualFirstRun || shouldShowFirstRunWizard(onboarding, runtime));
+  const firstRunVisible = shouldRenderFirstRunWizard(manualFirstRun, onboarding, runtime);
   const controlSettings = runtime?.controlCenter?.settings;
   const runtimeAppearance: ShellAppearance = {
     ...appearance,
@@ -1048,11 +1093,30 @@ export function App(): ReactElement {
   }, [appearance]);
   const variables = useMemo(() => { const token = themes[effectiveTheme]; return { "--canvas": token.canvas, "--canvas-raised": token.canvasRaised, "--panel": token.panel, "--panel-strong": token.panelStrong, "--border": token.border, "--border-bright": token.borderBright, "--text": token.text, "--text-muted": token.textMuted, "--cyan": token.cyan, "--blue": token.blue, "--violet": token.violet, "--danger": token.danger, "--success": token.success, "--shadow": token.shadow, "--blur": token.blur, "--font-stack": effectiveFont, "--text-scale": String(effectiveScale) } as React.CSSProperties; }, [effectiveTheme, effectiveFont, effectiveScale]);
   const reduceMotion = effectiveAppearance.reduceMotion;
+  const verifiedReadOnlyProposal: ActionReviewPreview | null = nativeApprovalPreview ? {
+    proposalId: nativeApprovalPreview.proposalId,
+    taskId: nativeApprovalPreview.taskId,
+    risk: nativeApprovalPreview.risk,
+    action: nativeApprovalPreview.action,
+    resource: nativeApprovalPreview.resource,
+    reason: nativeApprovalPreview.reason,
+    policyVersion: nativeApprovalPreview.policyVersion,
+    reversible: false,
+    expiresAt: nativeApprovalPreview.expiresAt,
+    importantParameters: nativeApprovalPreview.importantParameters,
+  } : null;
   return <div className={reduceMotion ? "shell reduce-motion" : "shell"} data-theme={effectiveTheme} style={variables}>
     {view !== "chat" && <Header locale={locale} runtime={runtime} storeAvailable={storeAvailable} view={view} />}
     {view === "home" && <ControlCenter locale={locale} onAppearancePreview={previewSettings} onRunSetup={() => setManualFirstRun(true)} page={controlPage} runtime={runtime} setPage={setControlPage} />}
     {(view === "characters" || view === "library") && <Characters initialTab={view === "library" ? "library" : "installed"} locale={locale} onRetryRuntime={retryRuntimeConnection} runtime={runtime} storeAvailable={storeAvailable} storeLink={storeLink} />}
-    {view === "chat" && <ChatView locale={locale} runtime={runtime} storeAvailable={storeAvailable} />}
+    {view === "chat" && <ChatView compact={chatCompact} locale={locale} runtime={runtime} storeAvailable={storeAvailable} />}
+    {verifiedReadOnlyProposal && <aside aria-label="Kernel Action Review preview" style={{
+      position: "fixed", right: 18, bottom: 18, zIndex: 100, width: "min(440px, 92vw)",
+      maxHeight: "70vh", overflow: "auto", borderRadius: 12,
+      background: "var(--panel)", border: "1px solid var(--border)",
+    }}>
+      <ActionReviewPanel proposal={verifiedReadOnlyProposal} locale={locale} nativeDialogActive />
+    </aside>}
     {firstRunVisible && runtime && <FirstRunWizard initialLanguage={runtime.controlCenter?.settings.language ?? "en"} onComplete={completeFirstRun} runtime={runtime} storeAvailable={storeAvailable} />}
   </div>;
 }

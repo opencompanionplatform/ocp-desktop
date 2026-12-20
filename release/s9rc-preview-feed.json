@@ -1,0 +1,8 @@
+{
+  "schema": "ocp.preview-feed-configuration/1",
+  "channel": "preview",
+  "manifestUrl": "https://github.com/opencompanionplatform/ocp-releases/releases/download/preview/update-manifest.json",
+  "keyId": "ocp-update-prod-1-f428850f3863d954",
+  "publicKeyBase64": "zIY6Sq6QCnTkNBGpTRk+CB/x5IcvT0tKV0Qv5yCaHvo=",
+  "automaticChecks": true
+}

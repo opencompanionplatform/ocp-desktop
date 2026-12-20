@@ -5,12 +5,22 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Explicit opt-in only until the integrated security/physical exit gate passes.
+agent-host-bootstrap = ["dep:ocp-ipc", "dep:tokio", "dep:zeroize"]
+# Optional: launcher proves real Godot-spawned Electron MAIN process to Kernel.
+agent-native-approval = ["agent-host-bootstrap", "ocp-ipc/agent-native-approval"]
+
 [dependencies]
+ocp-ipc = { path = "../../packages/ipc", features = ["agent-peer-async"], optional = true }
+tokio = { version = "1.53", features = ["rt", "time", "net", "io-util"], optional = true }
+zeroize = { version = "1.9", optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 uuid.workspace = true
 url = "2"
 semver = "1"
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
