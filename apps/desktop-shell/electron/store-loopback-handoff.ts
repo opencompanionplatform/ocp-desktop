@@ -33,6 +33,10 @@ export type StoreRuntimeState = Readonly<{
 export type StoreLoopbackServerOptions = Readonly<{
   port: number;
   allowedOrigins: ReadonlySet<string>;
+  // Packaged Windows supplies the OS verifier and an ephemeral browser
+  // pairing key together. Without this mode, development retains legacy tests.
+  authorizePeer?: (serverPort: number, clientPort: number, nativeOnly: boolean) => Promise<boolean>;
+  browserPairingKey?: string;
   runtimeAvailable: () => boolean;
   runtimeState?: () => StoreRuntimeState;
   onHandoff: (handoff: InstallHandoff) => void;
@@ -43,7 +47,7 @@ export type StoreLoopbackServerOptions = Readonly<{
 function setCors(response: ServerResponse, origin: string): void {
   response.setHeader("Access-Control-Allow-Origin", origin);
   response.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  response.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  response.setHeader("Access-Control-Allow-Headers", "Content-Type, X-OCP-Store-Pairing");
   // Keep compatibility with Chromium's local/private-network preflight model.
   // Chrome 142+ uses Local Network Access permission for public HTTPS ->
   // loopback requests; older PNA-capable clients still require this opt-in.
@@ -106,6 +110,7 @@ function readJsonBody(request: IncomingMessage): Promise<unknown> {
 }
 
 export async function startStoreLoopbackHandoffServer(options: StoreLoopbackServerOptions): Promise<StoreLoopbackServer> {
+  if (Boolean(options.authorizePeer) !== Boolean(options.browserPairingKey)) throw new Error("Incomplete Store session authorization");
   const allowedOrigins = new Set(options.allowedOrigins);
   const server = http.createServer(async (request, response) => {
     const origin = typeof request.headers.origin === "string" ? request.headers.origin : "";
@@ -124,6 +129,28 @@ export async function startStoreLoopbackHandoffServer(options: StoreLoopbackServ
       response.statusCode = 204;
       response.end();
       return;
+    }
+
+    if (options.authorizePeer) {
+      const pairing = request.headers["x-ocp-store-pairing"];
+      const browser = typeof pairing === "string" && pairing === options.browserPairingKey;
+      // A browser may read status or uninstall only after explicit pairing.
+      // Bearer grants are native-launcher only, even on a paired connection.
+      if ((pairing !== undefined && !browser) || (request.url === SKILL_UNINSTALL_PATH && !browser)) {
+        respondJson(response, 403, { ok: false });
+        return;
+      }
+      const nativeOnly = !browser || request.url === HANDOFF_PATH || request.url === AUTH_HANDOFF_PATH;
+      const serverPort = request.socket.localPort;
+      const clientPort = request.socket.remotePort;
+      let verified = false;
+      if (request.socket.remoteAddress === LOOPBACK_HOST && serverPort && clientPort) {
+        try { verified = await options.authorizePeer(serverPort, clientPort, nativeOnly); } catch { /* fail closed */ }
+      }
+      if (!verified || request.socket.destroyed) {
+        respondJson(response, 403, { ok: false });
+        return;
+      }
     }
 
     if (request.url === RUNTIME_STATE_PATH) {

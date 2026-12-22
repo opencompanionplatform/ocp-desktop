@@ -182,6 +182,16 @@ function Copy-InstalledUninstaller {
     }
 }
 
+function Enter-OcpProfileSwap {
+    # Managed launchers pass the resolved root, even with custom staging paths.
+    # Legacy standalone callers use the parent of the updates directory.
+    $root = $env:OCP_DATA_ROOT
+    if ([string]::IsNullOrWhiteSpace($root)) { $root = Split-Path -Parent $staging }
+    $path = Join-Path $root '.ocp-launcher.lock'
+    try { return [IO.File]::Open($path, 'OpenOrCreate', 'Write', 'None') }
+    catch { throw 'Cannot acquire exclusive OCP profile access. Close OCP before updating.' }
+}
+
 function Wait-ForOcpProcesses {
     param([Parameter(Mandatory = $true)][int]$TimeoutSeconds)
     $ids = @($ProcessIds -split ',' | ForEach-Object {
@@ -327,6 +337,7 @@ $pendingOld = Join-Path $transactionRoot 'previous-install'
 $previous = Join-Path $recovery 'previous'
 $launcher = $null
 $swapped = $false
+$committed = $false
 
 try {
     # Portable mode keeps live Data and coordination files within the
@@ -385,17 +396,20 @@ try {
     }
     Copy-InstalledUninstaller -Source $install -Destination $incoming
 
-    New-Item -ItemType Directory -Force -Path $recovery | Out-Null
-    Write-ApplyStatus 'swapping' 'Switching the per-user installation transactionally'
-    Move-Item -LiteralPath $install -Destination $pendingOld
+    $profileGuard = Enter-OcpProfileSwap
     try {
-        Move-Item -LiteralPath $incoming -Destination $install
-        $swapped = $true
-    }
-    catch {
-        if (Test-Path -LiteralPath $pendingOld) { Move-Item -LiteralPath $pendingOld -Destination $install -Force }
-        throw
-    }
+        New-Item -ItemType Directory -Force -Path $recovery | Out-Null
+        Write-ApplyStatus 'swapping' 'Switching the per-user installation transactionally'
+        Move-Item -LiteralPath $install -Destination $pendingOld
+        try {
+            Move-Item -LiteralPath $incoming -Destination $install
+            $swapped = $true
+        }
+        catch {
+            if (Test-Path -LiteralPath $pendingOld) { [IO.Directory]::Move($pendingOld, $install) }
+            throw
+        }
+    } finally { $profileGuard.Dispose() }
 
     Write-ApplyStatus 'restarting' "Starting OCP $TargetVersion and waiting for its health marker"
     $launcher = Start-OcpLauncher -LauncherPath (Join-Path $install $startLeaf) -ExpectedVersion $TargetVersion
@@ -403,19 +417,39 @@ try {
 
     if (Test-Path -LiteralPath $previous) { Remove-Item -LiteralPath $previous -Recurse -Force }
     Move-Item -LiteralPath $pendingOld -Destination $previous
+    # The healthy installation is committed once recovery is archived.
+    $committed = $true
     Write-ApplyStatus 'applied' "Update $TargetVersion applied and passed startup health"
     Remove-Item -LiteralPath $transactionRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 catch {
     $failure = $_.Exception.Message
+    if ($committed) {
+        throw "Update committed after successful health check, but final reporting failed: $failure"
+    }
     if ($null -ne $launcher) { Stop-LauncherTree $launcher }
     if ($swapped) {
         try {
-            if (Test-Path -LiteralPath $install) { Remove-Item -LiteralPath $install -Recurse -Force }
-            if (Test-Path -LiteralPath $pendingOld) { Move-Item -LiteralPath $pendingOld -Destination $install -Force }
+            $profileGuard = Enter-OcpProfileSwap
+            try {
+                if (-not (Test-Path -LiteralPath $pendingOld -PathType Container)) {
+                    throw 'Rollback source missing. Keeping current installation.'
+                }
+                # Keep both directories until the previous version is back in place.
+                $failedInstall = Join-Path $transactionRoot 'failed-install'
+                if (Test-Path -LiteralPath $install) { [IO.Directory]::Move($install, $failedInstall) }
+                try { [IO.Directory]::Move($pendingOld, $install) }
+                catch {
+                    if ((Test-Path -LiteralPath $failedInstall) -and -not (Test-Path -LiteralPath $install)) {
+                        [IO.Directory]::Move($failedInstall, $install)
+                    }
+                    throw
+                }
+            } finally { $profileGuard.Dispose() }
+
             $rollbackLauncher = Start-OcpLauncher -LauncherPath (Join-Path $install $startLeaf) -ExpectedVersion $CurrentVersion
             try { Wait-ForHealth -Launcher $rollbackLauncher -ExpectedVersion $CurrentVersion -TimeoutSeconds $HealthTimeoutSeconds }
-            catch { Stop-LauncherTree $rollbackLauncher }
+            catch { Stop-LauncherTree $rollbackLauncher; throw }
             Write-ApplyStatus 'rolled_back' "Update $TargetVersion failed and the previous version was restored: $failure" $CurrentVersion $TargetVersion
         }
         catch {
@@ -425,6 +459,10 @@ catch {
         }
     }
     else {
+        if (Test-Path -LiteralPath $pendingOld) {
+            Write-ApplyStatus 'rollback_failed' "Swap interrupted. Previous installation retained at $pendingOld"
+            throw
+        }
         Write-ApplyStatus 'failed' "Update $TargetVersion was rejected; installation was not modified: $failure"
     }
     Remove-Item -LiteralPath $transactionRoot -Recurse -Force -ErrorAction SilentlyContinue

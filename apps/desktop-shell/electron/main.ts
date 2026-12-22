@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, net, Notification, safeStorage, screen, session, shell, type IpcMainInvokeEvent, type Session } from "electron";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -84,6 +85,7 @@ const STUDIO_OAUTH_LOOPBACK_PORT = 47833;
 const GEMINI_API_KEYS_URL = "https://aistudio.google.com/api-keys";
 const shellProcessStartedAtMs = Date.now();
 let storeLoopbackServer: StoreLoopbackServer | null = null;
+let storeBrowserPairingKey: string | null = null;
 let studioOAuthLoopback: StudioOAuthLoopback | null = null;
 const initialWarmLaunch = isWarmShellLaunch(process.argv.slice(1));
 const initialRuntimeOwnerShutdown = isRuntimeOwnerShutdownLaunch(process.argv.slice(1));
@@ -1128,9 +1130,25 @@ function configuredStoreLoopbackOrigins(): Set<string> {
 async function startStoreLoopbackReceiver(): Promise<void> {
   const allowedOrigins = configuredStoreLoopbackOrigins();
   if (allowedOrigins.size === 0) return;
+  const sessionScoped = process.platform === "win32" && app.isPackaged;
+  const descriptor = process.env.OCP_STORE_BRIDGE_DESCRIPTOR;
+  const verifier = process.env.OCP_STORE_PEER_VERIFIER;
+  // Never bind a machine-wide legacy listener in the packaged Windows app.
+  if (sessionScoped && (!descriptor || !verifier || !path.isAbsolute(descriptor) || !path.isAbsolute(verifier))) {
+    console.warn("[DesktopShell] Store session bridge configuration unavailable");
+    return;
+  }
+  const pairingKey = sessionScoped ? randomBytes(32).toString("hex") : null;
   try {
     storeLoopbackServer = await startStoreLoopbackHandoffServer({
-      port: STORE_LOOPBACK_PORT,
+      port: sessionScoped ? 0 : STORE_LOOPBACK_PORT,
+      ...(sessionScoped && verifier && pairingKey ? {
+        browserPairingKey: pairingKey,
+        authorizePeer: (serverPort: number, clientPort: number, nativeOnly: boolean) => new Promise<boolean>((resolve) => {
+          execFile(verifier, ["--ocp-verify-store-peer", String(serverPort), String(clientPort), nativeOnly ? "native" : "session"],
+            { windowsHide: true, timeout: 3000, maxBuffer: 1024 }, (error) => resolve(!error));
+        }),
+      } : {}),
       allowedOrigins,
       runtimeAvailable: () => runtimeBridgeClient?.isCommandChannelLive() === true,
       runtimeState: () => ({
@@ -1159,10 +1177,39 @@ async function startStoreLoopbackReceiver(): Promise<void> {
       onAuthHandoff: routeDesktopAuthHandoff,
       onSkillUninstall: routeStoreSkillUninstall,
     });
+    if (sessionScoped && descriptor) {
+      // Only the non-secret port is published to the launcher rendezvous.
+      const temporary = descriptor + "." + process.pid + ".tmp";
+      mkdirSync(path.dirname(descriptor), { recursive: true });
+      try {
+        writeFileSync(temporary, JSON.stringify({ version: 1, port: storeLoopbackServer.port }), { encoding: "utf8", mode: 0o600, flag: "wx" });
+        renameSync(temporary, descriptor);
+      } finally {
+        rmSync(temporary, { force: true });
+      }
+      storeBrowserPairingKey = pairingKey;
+    }
     console.info(`[DesktopShell] store-loopback-ready port=${storeLoopbackServer.port}`);
-  } catch (error) {
-    console.warn("[DesktopShell] store-loopback-unavailable", error instanceof Error ? error.message : "unknown");
+  } catch {
+    storeBrowserPairingKey = null;
+    const failed = storeLoopbackServer;
+    storeLoopbackServer = null;
+    if (failed) await failed.close().catch(() => undefined);
+    console.warn("[DesktopShell] store-loopback-unavailable");
   }
+}
+
+// The browser receives the ephemeral pairing only in the URL fragment,
+// never in query parameters, renderer bootstrap, logs or persistent storage.
+function pairedStoreUrl(raw: string): string {
+  const url = new URL(raw);
+  if (storeLoopbackServer && storeBrowserPairingKey) {
+    const fragment = new URLSearchParams(url.hash.slice(1));
+    fragment.set("ocp_bridge_port", String(storeLoopbackServer.port));
+    fragment.set("ocp_bridge_key", storeBrowserPairingKey);
+    url.hash = fragment.toString();
+  }
+  return url.toString();
 }
 function focusWindow(record: ShellWindow, intent: ShellIntent, requestedAtMs = Date.now()): void {
   closingShellWindows.delete(record.window);
@@ -1794,7 +1841,7 @@ ipcMain.handle("ocp:studio:install-last-signed-skill", async (event, candidate: 
   if (result.status !== "succeeded") return { status: "failed", error: result.errorCode || "Runtime rejected the signed Skill package", requestId };
   return { status: "installed", sha256, requestId };
 });
-ipcMain.handle("ocp:open-store", async (event) => { if (!senderWindow(event) || !storeUrl) throw new Error("store unavailable"); await shell.openExternal(storeUrl); });
+ipcMain.handle("ocp:open-store", async (event) => { if (!senderWindow(event) || !storeUrl) throw new Error("store unavailable"); await shell.openExternal(pairedStoreUrl(storeUrl)); });
 ipcMain.handle("ocp:confirm-character-uninstall", async (event, candidate: unknown) => {
   const record = senderWindow(event);
   if (!record || record.view !== "characters" || !candidate || typeof candidate !== "object") return false;
@@ -1841,7 +1888,7 @@ ipcMain.handle("ocp:open-account", async (event, connectDesktop: unknown) => {
   accountUrl.searchParams.set("view", "account");
   if (connectDesktop) accountUrl.searchParams.set("desktop", "1");
   else accountUrl.searchParams.delete("desktop");
-  await shell.openExternal(accountUrl.toString());
+  await shell.openExternal(pairedStoreUrl(accountUrl.toString()));
 });
 ipcMain.handle("ocp:open-gemini-api-keys", async (event) => {
   if (!senderWindow(event)) throw new Error("untrusted renderer");

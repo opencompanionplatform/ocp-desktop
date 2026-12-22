@@ -39,7 +39,12 @@ mod windows_launcher {
     use url::Url;
     use uuid::Uuid;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
+        HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_ESTAB,
+        TCP_TABLE_OWNER_PID_ALL,
     };
     use windows_sys::Win32::Security::{
         EqualSid, GetTokenInformation, TokenSessionId, TokenUser, TOKEN_QUERY, TOKEN_USER,
@@ -63,6 +68,7 @@ mod windows_launcher {
     const MANAGED_ENV: &[&str] = &[
         "OCP_IPC_SOCKET",
         "OCP_IPC_TOKEN",
+        "OCP_RUNTIME_INSTANCE_SCOPE",
         "OCP_AGENT_BOOTSTRAP_PIPE",
         "OCP_AGENT_RUNTIME_PIN_PIPE",
         "OCP_AGENT_DESKTOP_PIN_PIPE",
@@ -93,6 +99,8 @@ mod windows_launcher {
         "OCP_DESKTOP_SHELL_USER_DATA",
         "OCP_DATA_ROOT",
         "OCP_STORE_LOOPBACK_ORIGINS",
+        "OCP_STORE_BRIDGE_DESCRIPTOR",
+        "OCP_STORE_PEER_VERIFIER",
         "OCP_STORE_URL",
         "OCP_UPDATER_EXE",
         "OCP_UPDATE_STAGING_DIR",
@@ -488,6 +496,19 @@ mod windows_launcher {
             }
         }
         Err("No writable per-user OCP data root is available".to_owned())
+    }
+
+    // Windows releases the exclusive handle on exit, including a crash.
+    // Never delete the file or treat its mere presence as an active owner.
+    fn lock_profile(root: &Path) -> io::Result<fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(root.join(".ocp-launcher.lock"))
     }
 
     fn portable_data_root(root: &Path) -> Option<PathBuf> {
@@ -1347,14 +1368,190 @@ mod windows_launcher {
         predicate()
     }
 
-    fn store_loopback_primary_ready_at(origin: Option<&str>, port: u16) -> bool {
-        let Some(origin) = origin else { return false };
+    // Query the server side of the actual established IPv4 loopback
+    // connection. Checking a listening port or process list alone is not
+    // sufficient: a different Windows login may own the listener.
+    fn established_store_peer_pid(stream: &TcpStream) -> Option<u32> {
+        let (SocketAddr::V4(local), SocketAddr::V4(peer)) =
+            (stream.local_addr().ok()?, stream.peer_addr().ok()?)
+        else {
+            return None;
+        };
+        if local.ip().octets() != [127, 0, 0, 1] || peer.ip().octets() != [127, 0, 0, 1] {
+            return None;
+        }
+        established_loopback_pid(peer.port(), local.port())
+    }
+
+    fn established_loopback_pid(local_port: u16, remote_port: u16) -> Option<u32> {
+        if local_port == 0 || remote_port == 0 || local_port == remote_port {
+            return None;
+        }
+        let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
+        const AF_INET: u32 = 2;
+        const MAX_TABLE_BYTES: u32 = 16 * 1024 * 1024;
+        let mut bytes = 0u32;
+        let status = unsafe {
+            GetExtendedTcpTable(
+                std::ptr::null_mut(),
+                &mut bytes,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if status != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        // IP Helper returns a variable-size table. Use aligned storage, bound
+        // the allocation and validate the count against the returned bytes.
+        for _ in 0..3 {
+            if !(4..=MAX_TABLE_BYTES).contains(&bytes) {
+                return None;
+            }
+            let mut storage = vec![0u32; (bytes as usize).div_ceil(4)];
+            let capacity = storage.len() * 4;
+            let status = unsafe {
+                GetExtendedTcpTable(
+                    storage.as_mut_ptr().cast(),
+                    &mut bytes,
+                    0,
+                    AF_INET,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                )
+            };
+            if status == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if status != 0 || bytes as usize > capacity {
+                return None;
+            }
+            let start = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+            let row_size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+            let count = storage[0] as usize;
+            if start > bytes as usize || count > (bytes as usize - start) / row_size {
+                return None;
+            }
+            let mut found = None;
+            for i in 0..count {
+                let row = unsafe {
+                    std::ptr::read_unaligned(
+                        storage
+                            .as_ptr()
+                            .cast::<u8>()
+                            .add(start + i * row_size)
+                            .cast::<MIB_TCPROW_OWNER_PID>(),
+                    )
+                };
+                if row.dwState != MIB_TCP_STATE_ESTAB as u32
+                    || row.dwLocalAddr != loopback
+                    || row.dwRemoteAddr != loopback
+                    || u16::from_be(row.dwLocalPort as u16) != local_port
+                    || u16::from_be(row.dwRemotePort as u16) != remote_port
+                    || row.dwOwningPid == 0
+                {
+                    continue;
+                }
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(row.dwOwningPid);
+            }
+            return found;
+        }
+        None
+    }
+
+    // Invoked only by the packaged Shell's main process via execFile. The
+    // numeric tuple is not trusted: both sides must exist in the OS table.
+    // The listener must be our exact Shell in the same login and the client
+    // must belong to that SID + session as well. No grant passes on this CLI.
+    fn verify_incoming_store_connection(
+        server_port: u16,
+        client_port: u16,
+        expected_shell: &Path,
+        expected_client: Option<&Path>,
+    ) -> bool {
+        let (Some(server_pid), Some(client_pid)) = (
+            established_loopback_pid(server_port, client_port),
+            established_loopback_pid(client_port, server_port),
+        ) else {
+            return false;
+        };
+        let server = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid) };
+        if server.is_null() {
+            return false;
+        }
+        let client = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, client_pid) };
+        let matches = !client.is_null()
+            && process_image_path_from_handle(server)
+                .is_some_and(|path| normalize_path(&path) == normalize_path(expected_shell))
+            && same_user_session(server)
+            && same_user_session(client)
+            && expected_client.is_none_or(|expected| {
+                process_image_path_from_handle(client)
+                    .is_some_and(|path| normalize_path(&path) == normalize_path(expected))
+            })
+            && established_loopback_pid(server_port, client_port) == Some(server_pid)
+            && established_loopback_pid(client_port, server_port) == Some(client_pid);
+        unsafe {
+            if !client.is_null() {
+                CloseHandle(client);
+            }
+            CloseHandle(server);
+        }
+        matches
+    }
+
+    fn verify_store_peer(stream: &TcpStream, expected_image: &Path) -> bool {
+        let Some(pid) = established_store_peer_pid(stream) else {
+            return false;
+        };
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return false;
+        }
+        let matches = process_image_path_from_handle(process)
+            .is_some_and(|path| normalize_path(&path) == normalize_path(expected_image))
+            && same_user_session(process)
+            && established_store_peer_pid(stream) == Some(pid);
+        unsafe { CloseHandle(process) };
+        matches
+    }
+
+    fn connect_verified_store(
+        port: u16,
+        expected_image: &Path,
+        timeout: Duration,
+    ) -> Result<TcpStream, String> {
         let address = SocketAddr::from(([127, 0, 0, 1], port));
-        let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(150))
+        let stream = TcpStream::connect_timeout(&address, timeout)
+            .map_err(|_| "OCP Desktop Store bridge is unavailable".to_owned())?;
+        // No HTTP request, Origin or grant is written until the peer identity
+        // for this exact socket has been checked.
+        if !verify_store_peer(&stream, expected_image) {
+            return Err(
+                "OCP Desktop Store bridge peer identity does not match this Windows login"
+                    .to_owned(),
+            );
+        }
+        Ok(stream)
+    }
+
+    fn store_loopback_primary_ready_at(
+        origin: Option<&str>,
+        port: u16,
+        expected_image: &Path,
+    ) -> bool {
+        let Some(origin) = origin else { return false };
+        let Ok(mut stream) =
+            connect_verified_store(port, expected_image, Duration::from_millis(150))
         else {
             return false;
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
         let request = format!(
             "GET /v1/runtime-state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
@@ -1372,28 +1569,96 @@ mod windows_launcher {
             && text.contains("\"runtimeAvailable\":true")
     }
 
-    fn store_loopback_primary_ready(origin: Option<&str>) -> bool {
-        store_loopback_primary_ready_at(origin, 47_832)
+    fn current_windows_session_id() -> Result<u32, String> {
+        let mut token = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err("Cannot open Windows login token".into());
+        }
+        let mut session = 0u32;
+        let mut returned = 0u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenSessionId,
+                (&mut session as *mut u32).cast(),
+                4,
+                &mut returned,
+            )
+        } != 0
+            && returned == 4;
+        unsafe {
+            CloseHandle(token);
+        }
+        if ok && session != 0 {
+            Ok(session)
+        } else {
+            Err("Interactive Windows session identity is unavailable".into())
+        }
     }
 
-    fn runtime_single_instance_ready_at(port: u16) -> bool {
-        let address = SocketAddr::from(([127, 0, 0, 1], port));
-        TcpStream::connect_timeout(&address, Duration::from_millis(150)).is_ok()
+    fn store_bridge_descriptor(layout: &Layout) -> Result<PathBuf, String> {
+        // No grants or capabilities are stored in this rendezvous descriptor.
+        // LocalAppData keeps it out of potentially shared portable Data roots.
+        let local = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .ok_or_else(|| "LOCALAPPDATA is unavailable".to_owned())?;
+        let install = format!(
+            "{:x}",
+            Sha256::digest(normalize_path(&layout.root).as_bytes())
+        );
+        Ok(local
+            .join("OCP")
+            .join("windows-session-bridge")
+            .join(install)
+            .join(format!("session-{}.json", current_windows_session_id()?)))
     }
 
-    fn runtime_single_instance_ready() -> bool {
-        runtime_single_instance_ready_at(47_831)
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StoreBridgeDescriptor {
+        version: u8,
+        port: u16,
+    }
+
+    fn read_store_bridge_port(path: &Path) -> Option<u16> {
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .ok()?
+            .take(1025)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > 1024 {
+            return None;
+        }
+        let endpoint: StoreBridgeDescriptor = serde_json::from_slice(&bytes).ok()?;
+        (endpoint.version == 1 && endpoint.port != 0).then_some(endpoint.port)
+    }
+
+    fn store_loopback_primary_ready(layout: &Layout, origin: Option<&str>) -> bool {
+        let Some(port) = store_bridge_descriptor(layout)
+            .ok()
+            .and_then(|path| read_store_bridge_port(&path))
+        else {
+            return false;
+        };
+        store_loopback_primary_ready_at(origin, port, &layout.shell)
+    }
+
+    // The installed Windows launcher holds a Local mutex for its entire
+    // child lifetime. A machine-wide TCP port is neither a session identity
+    // nor proof that the installed Runtime is present in this login.
+    fn runtime_process_present(layout: &Layout) -> bool {
+        !process_ids_by_path(&layout.runtime).is_empty()
     }
 
     fn relay_install_handoff_at(
         origin: &str,
         handoff: &InstallHandoff,
         port: u16,
+        expected_image: &Path,
     ) -> Result<(), String> {
-        let address = SocketAddr::from(([127, 0, 0, 1], port));
-        let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500))
-            .map_err(|_| "OCP Desktop install bridge is unavailable".to_owned())?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut stream = connect_verified_store(port, expected_image, Duration::from_millis(500))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let body = serde_json::json!({
             "packageId": handoff.package_id,
@@ -1420,15 +1685,24 @@ mod windows_launcher {
         }
     }
 
-    fn relay_install_handoff(origin: &str, handoff: &InstallHandoff) -> Result<(), String> {
-        relay_install_handoff_at(origin, handoff, 47_832)
+    fn relay_install_handoff(
+        layout: &Layout,
+        origin: &str,
+        handoff: &InstallHandoff,
+    ) -> Result<(), String> {
+        let port = read_store_bridge_port(&store_bridge_descriptor(layout)?)
+            .ok_or_else(|| "OCP Desktop Store session endpoint is unavailable".to_owned())?;
+        relay_install_handoff_at(origin, handoff, port, &layout.shell)
     }
 
-    fn relay_auth_handoff_at(origin: &str, handoff: &AuthHandoff, port: u16) -> Result<(), String> {
-        let address = SocketAddr::from(([127, 0, 0, 1], port));
-        let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500))
-            .map_err(|_| "OCP Desktop auth bridge is unavailable".to_owned())?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    fn relay_auth_handoff_at(
+        origin: &str,
+        handoff: &AuthHandoff,
+        port: u16,
+        expected_image: &Path,
+    ) -> Result<(), String> {
+        let mut stream = connect_verified_store(port, expected_image, Duration::from_millis(500))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let body = serde_json::json!({ "grant": handoff.grant }).to_string();
         let request = format!(
@@ -1450,8 +1724,14 @@ mod windows_launcher {
         }
     }
 
-    fn relay_auth_handoff(origin: &str, handoff: &AuthHandoff) -> Result<(), String> {
-        relay_auth_handoff_at(origin, handoff, 47_832)
+    fn relay_auth_handoff(
+        layout: &Layout,
+        origin: &str,
+        handoff: &AuthHandoff,
+    ) -> Result<(), String> {
+        let port = read_store_bridge_port(&store_bridge_descriptor(layout)?)
+            .ok_or_else(|| "OCP Desktop Store session endpoint is unavailable".to_owned())?;
+        relay_auth_handoff_at(origin, handoff, port, &layout.shell)
     }
 
     fn exit_code(status: ExitStatus) -> i32 {
@@ -1480,6 +1760,10 @@ mod windows_launcher {
             format!("ocp-runtime-{}", &session[..12]),
         );
         envs.insert("OCP_IPC_TOKEN".into(), token.into());
+        envs.insert(
+            "OCP_RUNTIME_INSTANCE_SCOPE".into(),
+            "launcher-session-v1".into(),
+        );
         envs.insert(
             "OCP_NATIVE_HOST_HANDOFF_PATH".into(),
             paths[0].to_string_lossy().into_owned(),
@@ -1775,50 +2059,13 @@ mod windows_launcher {
             None => None,
         };
 
-        // An install/auth deep link can arrive while a development Runtime (or a Runtime
-        // owned by another launcher generation) is already alive. Starting another
-        // Runtime only makes the single-instance guard kill the duplicate before
-        // Electron receives the grant. Prefer the existing authenticated Desktop
-        // Store bridge and do not create a second process tree.
-        if let (Some(handoff), Some(origin)) = (install_handoff.as_ref(), store_origin.as_deref()) {
-            if store_loopback_primary_ready(Some(origin)) {
-                relay_install_handoff(origin, handoff)?;
-                return Ok(());
-            }
-            if runtime_single_instance_ready() {
-                let ready = wait_until(Duration::from_secs(20), || {
-                    store_loopback_primary_ready(Some(origin))
-                });
-                if !ready {
-                    return Err(
-                        "OCP Runtime is already running, but its Desktop install bridge did not become ready within 20 seconds"
-                            .to_owned(),
-                    );
-                }
-                relay_install_handoff(origin, handoff)?;
-                return Ok(());
-            }
-        }
-        if let (Some(handoff), Some(origin)) = (auth_handoff.as_ref(), store_origin.as_deref()) {
-            if store_loopback_primary_ready(Some(origin)) {
-                relay_auth_handoff(origin, handoff)?;
-                return Ok(());
-            }
-            if runtime_single_instance_ready() {
-                let ready = wait_until(Duration::from_secs(20), || {
-                    store_loopback_primary_ready(Some(origin))
-                });
-                if !ready {
-                    return Err(
-                        "OCP Runtime is already running, but its Desktop auth bridge did not become ready within 20 seconds"
-                            .to_owned(),
-                    );
-                }
-                relay_auth_handoff(origin, handoff)?;
-                return Ok(());
-            }
+        if (install_handoff.is_some() || auth_handoff.is_some()) && store_origin.is_none() {
+            return Err("Store handoff requires a configured trusted origin".into());
         }
 
+        // Always acquire the Windows session-local launcher lock before
+        // forwarding or starting children. Never adopt a Runtime merely
+        // because some other login (or another application) opened a port.
         let (_mutex, already_running) = acquire_launcher_mutex()
             .map_err(|e| format!("Cannot acquire OCP launcher lock: {e}"))?;
 
@@ -1837,26 +2084,26 @@ mod windows_launcher {
             if let Some(origin) = store_origin.as_deref() {
                 if let Some(handoff) = install_handoff.as_ref() {
                     if !wait_until(Duration::from_secs(20), || {
-                        store_loopback_primary_ready(Some(origin))
+                        store_loopback_primary_ready(&layout, Some(origin))
                     }) {
                         return Err(
                             "OCP Desktop install bridge did not become ready within 20 seconds"
                                 .to_owned(),
                         );
                     }
-                    relay_install_handoff(origin, handoff)?;
+                    relay_install_handoff(&layout, origin, handoff)?;
                     return Ok(());
                 }
                 if let Some(handoff) = auth_handoff.as_ref() {
                     if !wait_until(Duration::from_secs(20), || {
-                        store_loopback_primary_ready(Some(origin))
+                        store_loopback_primary_ready(&layout, Some(origin))
                     }) {
                         return Err(
                             "OCP Desktop auth bridge did not become ready within 20 seconds"
                                 .to_owned(),
                         );
                     }
-                    relay_auth_handoff(origin, handoff)?;
+                    relay_auth_handoff(&layout, origin, handoff)?;
                     return Ok(());
                 }
             }
@@ -1866,6 +2113,24 @@ mod windows_launcher {
                 forward_shell(&layout, "--ocp-open=home")?;
             }
             return Ok(());
+        }
+
+        // Only the primary writes profile state. Keep the handle through
+        // shutdown. This also serializes portable launches sharing one Data root.
+        let _profile_guard = lock_profile(&layout.data_root).map_err(|error| {
+            if error.raw_os_error() == Some(32) {
+                "OCP is using this profile in another session. Exit that instance and retry."
+                    .to_owned()
+            } else {
+                format!("Cannot lock the OCP data directory: {error}")
+            }
+        })?;
+
+        // If the previous launcher died without its child, do not create a
+        // second Runtime or adopt an unverified process. The user can exit
+        // the existing same-user/session Runtime and retry.
+        if runtime_process_present(&layout) {
+            return Err("A Runtime from this Windows login is still running without its launcher. Exit OCP in this login and retry.".to_owned());
         }
 
         fs::create_dir_all(&layout.log_root)
@@ -1903,8 +2168,24 @@ mod windows_launcher {
             temp.join(format!("ocp-ui-command-{session}.json")),
             temp.join(format!("ocp-bubble-{session}.json")),
         ];
+        let descriptor = store_bridge_descriptor(&layout)?;
+        if let Some(parent) = descriptor.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|_| "Cannot create Store session rendezvous directory".to_owned())?;
+        }
+        // Only the primary launcher removes its own stale descriptor. A
+        // secondary invocation never deletes or replaces the live endpoint.
+        if let Err(error) = fs::remove_file(&descriptor) {
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err("Cannot clear stale Store session endpoint".into());
+            }
+        }
         let _temp_guard = TempFiles {
-            paths: paths.to_vec(),
+            paths: paths
+                .iter()
+                .cloned()
+                .chain(std::iter::once(descriptor.clone()))
+                .collect(),
         };
         let update_config = update_config_from_info(&build_info)?;
         let mut envs = prepare_environment(
@@ -1915,6 +2196,15 @@ mod windows_launcher {
             update_config.as_ref(),
             runtime_version.as_deref(),
             &paths,
+        );
+
+        envs.insert(
+            "OCP_STORE_BRIDGE_DESCRIPTOR".into(),
+            descriptor.to_string_lossy().into_owned(),
+        );
+        envs.insert(
+            "OCP_STORE_PEER_VERIFIER".into(),
+            layout.launcher.to_string_lossy().into_owned(),
         );
 
         // A stale packaged Shell from an abnormal previous Runtime termination
@@ -2248,47 +2538,11 @@ mod windows_launcher {
                         return false;
                     }
                     match store_origin.as_deref() {
-                        Some(_) => store_loopback_primary_ready(store_origin.as_deref()),
+                        Some(_) => store_loopback_primary_ready(&layout, store_origin.as_deref()),
                         None => protocol_uri.is_none(),
                     }
                 });
                 if runtime.try_wait().map_err(|e| e.to_string())?.is_some() {
-                    // The Runtime can legitimately exit here when another Runtime V3
-                    // primary owns the single-instance port. This is especially common
-                    // when a Store/install handoff arrives while OCP is already open.
-                    // Reuse that primary instead of surfacing a false crash dialog.
-                    if runtime_single_instance_ready() {
-                        log.write("[launcher] spawned Runtime yielded to an existing Runtime V3 primary; reusing existing instance");
-                        let existing_ready = wait_until(COLD_SHELL_READY_TIMEOUT, || {
-                            match store_origin.as_deref() {
-                                Some(origin) => store_loopback_primary_ready(Some(origin)),
-                                None => !process_ids_by_path(&layout.shell).is_empty(),
-                            }
-                        });
-                        if !existing_ready {
-                            log.write(
-                                "[launcher] cold-start existing Runtime bridge timeout after 75s",
-                            );
-                            return Err(
-                                "OCP Runtime is already running, but its Desktop Shell bridge did not become ready within 75 seconds"
-                                    .to_owned(),
-                            );
-                        }
-                        if let (Some(handoff), Some(origin)) =
-                            (install_handoff.as_ref(), store_origin.as_deref())
-                        {
-                            relay_install_handoff(origin, handoff)?;
-                        } else if let (Some(handoff), Some(origin)) =
-                            (auth_handoff.as_ref(), store_origin.as_deref())
-                        {
-                            relay_auth_handoff(origin, handoff)?;
-                        } else if let Some(uri) = protocol_uri.as_deref() {
-                            forward_shell(&layout, uri)?;
-                        } else if open_home {
-                            forward_shell(&layout, "--ocp-open=home")?;
-                        }
-                        return Ok(());
-                    }
                     return Err(format!(
                         "OCP Runtime exited before Desktop Shell handoff. See {}",
                         runtime_log.display()
@@ -2296,10 +2550,10 @@ mod windows_launcher {
                 }
                 if !ready {
                     log.write(format!(
-                        "[launcher] cold-start timeout=75s shell_processes={} runtime_port_open={} store_loopback_ready={}; runtime_log={}",
+                        "[launcher] cold-start timeout=75s shell_processes={} runtime_process_present={} store_loopback_ready={}; runtime_log={}",
                         process_ids_by_path(&layout.shell).len(),
-                        runtime_single_instance_ready(),
-                        store_loopback_primary_ready(store_origin.as_deref()),
+                        runtime_process_present(&layout),
+                        store_loopback_primary_ready(&layout, store_origin.as_deref()),
                         runtime_log.display()
                     ));
                     return Err(format!(
@@ -2308,18 +2562,19 @@ mod windows_launcher {
                     ));
                 }
                 log.write("[launcher] Desktop Shell primary ready after cold start");
-                if protocol_uri.is_some() && !store_loopback_primary_ready(store_origin.as_deref())
+                if protocol_uri.is_some()
+                    && !store_loopback_primary_ready(&layout, store_origin.as_deref())
                 {
                     return Err("OCP Desktop Shell primary did not expose the authenticated Store loopback within 75 seconds".to_owned());
                 }
                 if let (Some(handoff), Some(origin)) =
                     (install_handoff.as_ref(), store_origin.as_deref())
                 {
-                    relay_install_handoff(origin, handoff)?;
+                    relay_install_handoff(&layout, origin, handoff)?;
                 } else if let (Some(handoff), Some(origin)) =
                     (auth_handoff.as_ref(), store_origin.as_deref())
                 {
-                    relay_auth_handoff(origin, handoff)?;
+                    relay_auth_handoff(&layout, origin, handoff)?;
                 } else if let Some(uri) = protocol_uri.as_deref() {
                     forward_shell(&layout, uri)?;
                 } else {
@@ -2335,11 +2590,10 @@ mod windows_launcher {
             let mut startup_reconciled_after_ready = false;
             loop {
                 if !startup_reconciled_after_ready
-                    && store_origin
-                        .as_deref()
-                        .map_or_else(runtime_single_instance_ready, |origin| {
-                            store_loopback_primary_ready(Some(origin))
-                        })
+                    && store_origin.as_deref().map_or_else(
+                        || runtime_process_present(&layout),
+                        |origin| store_loopback_primary_ready(&layout, Some(origin)),
+                    )
                 {
                     if let Err(error) = reconcile_installed_startup(&layout, &log) {
                         log.write(format!(
@@ -2447,6 +2701,21 @@ mod windows_launcher {
         use std::thread;
 
         #[test]
+        fn shared_profile_rejects_concurrent_writer_and_allows_relaunch() {
+            let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let other = root.join("other");
+            std::fs::create_dir_all(&other).unwrap();
+            let first = super::lock_profile(&root).unwrap();
+            let second = super::lock_profile(&root).unwrap_err();
+            assert_eq!(second.raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
+            let independent = super::lock_profile(&other).unwrap();
+            drop(first);
+            drop(super::lock_profile(&root).unwrap());
+            drop(independent);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
         fn desktop_shell_forwarding_uses_runtime_owned_profile() {
             use super::{apply_managed_env, shell_profile_environment};
             use std::process::Command;
@@ -2471,6 +2740,7 @@ mod windows_launcher {
             for key in [
                 "OCP_DESKTOP_SHELL_FUNCTIONAL_ADAPTER",
                 "OCP_NATIVE_HOST_TOKEN",
+                "OCP_RUNTIME_INSTANCE_SCOPE",
             ] {
                 assert!(command.get_envs().any(|(k, v)| k == key && v.is_none()));
             }
@@ -2804,13 +3074,68 @@ mod windows_launcher {
         }
 
         #[test]
+        fn incoming_store_peer_requires_both_live_endpoints_and_exact_shell_path() {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let client_port = client.local_addr().unwrap().port();
+            let own = std::env::current_exe().unwrap();
+            assert!(super::verify_incoming_store_connection(
+                port,
+                client_port,
+                &own,
+                Some(&own)
+            ));
+            assert!(!super::verify_incoming_store_connection(
+                port,
+                client_port,
+                &own.with_file_name("wrong.exe"),
+                None
+            ));
+            assert!(!super::verify_incoming_store_connection(
+                port, port, &own, None
+            ));
+            drop(server);
+            drop(client);
+        }
+
+        #[test]
+        fn unverified_store_peer_receives_no_auth_grant() {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let receiver = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                    .unwrap();
+                let mut received = Vec::new();
+                socket.read_to_end(&mut received).unwrap();
+                assert!(received.is_empty(), "unverified peer must receive no bytes");
+            });
+            let handoff = AuthHandoff {
+                grant: "D".repeat(64),
+            };
+            let wrong = std::env::current_exe()
+                .unwrap()
+                .with_file_name("not-ocp-shell.exe");
+            assert!(relay_auth_handoff_at("https://ocp.example", &handoff, port, &wrong).is_err());
+            receiver.join().unwrap();
+        }
+
+        #[test]
         fn existing_desktop_auth_bridge_accepts_native_launcher_handoff() {
             let port = serve_auth_handoff_once("https://ocp.example");
             let handoff = AuthHandoff {
                 grant: "D".repeat(64),
             };
-            relay_auth_handoff_at("https://ocp.example", &handoff, port)
-                .expect("existing Desktop bridge should accept auth handoff");
+            relay_auth_handoff_at(
+                "https://ocp.example",
+                &handoff,
+                port,
+                &std::env::current_exe().unwrap(),
+            )
+            .expect("existing Desktop bridge should accept auth handoff");
         }
 
         #[test]
@@ -2821,8 +3146,13 @@ mod windows_launcher {
                 version: "1.0.1".to_owned(),
                 grant: "B".repeat(43),
             };
-            relay_install_handoff_at("https://ocp.example", &handoff, port)
-                .expect("existing Desktop bridge should accept install handoff");
+            relay_install_handoff_at(
+                "https://ocp.example",
+                &handoff,
+                port,
+                &std::env::current_exe().unwrap(),
+            )
+            .expect("existing Desktop bridge should accept install handoff");
         }
 
         #[test]
@@ -2830,20 +3160,27 @@ mod windows_launcher {
             let port = serve_loopback_once("https://ocp.example");
             assert!(store_loopback_primary_ready_at(
                 Some("https://ocp.example"),
-                port
+                port,
+                &std::env::current_exe().unwrap()
             ));
 
             let port = serve_loopback_once("https://ocp.example");
             assert!(!store_loopback_primary_ready_at(
                 Some("https://wrong.example"),
-                port
+                port,
+                &std::env::current_exe().unwrap()
             ));
-            assert!(!store_loopback_primary_ready_at(None, port));
+            assert!(!store_loopback_primary_ready_at(
+                None,
+                port,
+                &std::env::current_exe().unwrap()
+            ));
 
             let port = serve_loopback_once_with_runtime("https://ocp.example", false);
             assert!(!store_loopback_primary_ready_at(
                 Some("https://ocp.example"),
-                port
+                port,
+                &std::env::current_exe().unwrap()
             ));
         }
 
@@ -3036,6 +3373,36 @@ mod windows_launcher {
     }
 
     pub fn main() {
+        // Narrow, noninteractive helper: no GUI, profile mutation, mutex or
+        // fallback to normal launch on a malformed verifier invocation.
+        let args: Vec<String> = env::args().skip(1).collect();
+        if args
+            .first()
+            .is_some_and(|arg| arg == "--ocp-verify-store-peer")
+        {
+            let valid = (|| {
+                if args.len() != 4 {
+                    return None;
+                }
+                let server_port = args[1].parse::<u16>().ok()?;
+                let client_port = args[2].parse::<u16>().ok()?;
+                let exe = env::current_exe().ok()?;
+                let shell = exe.parent()?.join("desktop-shell").join("OCP.exe");
+                let expected_client = match args[3].as_str() {
+                    "native" => Some(exe.as_path()),
+                    "session" => None,
+                    _ => return None,
+                };
+                Some(verify_incoming_store_connection(
+                    server_port,
+                    client_port,
+                    &shell,
+                    expected_client,
+                ))
+            })()
+            .unwrap_or(false);
+            std::process::exit(if valid { 0 } else { 1 });
+        }
         if let Err(error) = run() {
             if let Ok(layout) = layout() {
                 let _ = fs::create_dir_all(&layout.log_root);

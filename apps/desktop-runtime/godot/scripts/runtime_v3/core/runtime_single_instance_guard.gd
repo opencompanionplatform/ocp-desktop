@@ -1,10 +1,10 @@
 extends Node
 class_name RuntimeV3SingleInstanceGuard
-## Process-level single-instance guard.
+## Runtime instance ownership.
 ##
-## A TCP listener is retained for the lifetime of the primary Runtime process.
-## A second Runtime cannot bind the same localhost port and exits before
-## services, controllers, tray or character UI are initialized.
+## The packaged Windows Native Launcher owns the session-local mutex and
+## manages the Runtime child lifetime. Standalone development keeps its
+## legacy TCP guard; it must not gate launcher-managed Windows sessions.
 
 signal duplicate_launch_received
 
@@ -17,6 +17,13 @@ var _port: int = DEFAULT_PORT
 
 
 func acquire(port: int = DEFAULT_PORT) -> bool:
+	if OS.get_name() == "Windows" and OS.get_environment("OCP_RUNTIME_INSTANCE_SCOPE") == "launcher-session-v1" and OS.get_environment("OCP_IPC_SOCKET").begins_with("ocp-runtime-") and not OS.get_environment("OCP_IPC_TOKEN").is_empty():
+		# Mode selection only, not authentication. The launcher retains the
+		# Windows Local mutex while its child runs; do not bind a global port.
+		_is_primary = true
+		set_process(false)
+		print("[RuntimeV3] Instance ownership delegated to Windows session launcher.")
+		return true
 	_port = port
 	_server = TCPServer.new()
 

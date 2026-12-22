@@ -171,3 +171,54 @@ describe("Store loopback install handoff", () => {
     expect(options.headers.get("access-control-allow-private-network")).toBe("true");
   });
 });
+
+describe("M03 Windows session authorization", () => {
+  const pairingKey = "a".repeat(64);
+  it("rejects an otherwise valid request from an unverified session before routing", async () => {
+    let called = 0;
+    active = await startStoreLoopbackHandoffServer({
+      port: 0,
+      allowedOrigins: new Set([ORIGIN]),
+      browserPairingKey: pairingKey,
+      authorizePeer: async () => false,
+      runtimeAvailable: () => true,
+      onHandoff: () => { called++; },
+      onAuthHandoff: () => { called++; },
+      onSkillUninstall: () => { called++; },
+    });
+    const base = "http://127.0.0.1:" + active.port;
+    const headers = { Origin: ORIGIN, "Content-Type": "application/json", "X-OCP-Store-Pairing": pairingKey };
+    assertStatus(await fetch(base + "/v1/runtime-state", { headers }), 403);
+    assertStatus(await fetch(base + "/v1/install-handoff", { method: "POST", headers, body: JSON.stringify(HANDOFF) }), 403);
+    assertStatus(await fetch(base + "/v1/auth-handoff", { method: "POST", headers, body: JSON.stringify({ grant: GRANT }) }), 403);
+    assertStatus(await fetch(base + "/v1/uninstall-skill", { method: "POST", headers, body: JSON.stringify({ packageId: "skill.calculator", version: "1.0.0" }) }), 403);
+    expect(called).toBe(0);
+  });
+
+  it("allows paired browser status but requires native identity for grants", async () => {
+    let called = 0;
+    const modes: boolean[] = [];
+    active = await startStoreLoopbackHandoffServer({
+      port: 0,
+      allowedOrigins: new Set([ORIGIN]),
+      browserPairingKey: pairingKey,
+      authorizePeer: async (_server, _client, nativeOnly) => { modes.push(nativeOnly); return !nativeOnly; },
+      runtimeAvailable: () => true,
+      onHandoff: () => { called++; },
+      onAuthHandoff: () => { called++; },
+      onSkillUninstall: () => { called++; },
+    });
+    const base = "http://127.0.0.1:" + active.port;
+    const headers = { Origin: ORIGIN, "Content-Type": "application/json", "X-OCP-Store-Pairing": pairingKey };
+    assertStatus(await fetch(base + "/v1/runtime-state", { headers }), 200);
+    assertStatus(await fetch(base + "/v1/runtime-state", { headers: { Origin: ORIGIN } }), 403);
+    assertStatus(await fetch(base + "/v1/auth-handoff", { method: "POST", headers, body: JSON.stringify({ grant: GRANT }) }), 403);
+    assertStatus(await fetch(base + "/v1/uninstall-skill", { method: "POST", headers, body: JSON.stringify({ packageId: "skill.calculator", version: "1.0.0" }) }), 202);
+    assertStatus(await fetch(base + "/v1/uninstall-skill", { method: "POST", headers: { ...headers, "X-OCP-Store-Pairing": "bad" }, body: JSON.stringify({ packageId: "skill.calculator", version: "1.0.0" }) }), 403);
+    expect(modes).toEqual([false, true, true, false]);
+    expect(called).toBe(1);
+  });
+});
+function assertStatus(response: Response, expected: number): void {
+  expect(response.status).toBe(expected);
+}
