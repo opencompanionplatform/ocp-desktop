@@ -2,7 +2,7 @@
     "schema":  "ocp-public-desktop-source/1",
     "sourceRepository":  "opencompanionplatform/ocp-platform",
     "publicRepository":  "opencompanionplatform/ocp-desktop",
-    "sourceCommit":  "62f7bbb80faf04e6bd67d8f8ff860d78986104a5",
+    "sourceCommit":  "48bde4654d505af8a801dbb401b33c33ea0a8107",
     "exportPolicy":  "desktop-client-allowlist-v2",
     "includedRoots":  [
                           ".cargo",
@@ -59,7 +59,7 @@
                           "CODE_SIGNING.md",
                           "docs/public-desktop"
                       ],
-    "createdAt":  "2026-12-22T15:35:29Z",
+    "createdAt":  "2026-12-23T08:35:22Z",
     "fileCount":  1654,
-    "contentTreeSha256":  "fd5223b82a0d66dc2e32db42a84081f07341e7851942a75cfbaefdf20d73670d"
+    "contentTreeSha256":  "fa92854e12c93372843fd7c00e878023359c248462853ffa86c507823d5062fe"
 }

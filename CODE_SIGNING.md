@@ -1,110 +1,76 @@
-# Open Companion Platform Code Signing Policy
+# OCP Code Signing & Release Integrity Policy
 
-This document defines the code-signing policy for official Open Companion Platform (OCP) Windows releases.
+This document describes the release-integrity and Windows code-signing status of Open Companion Platform (OCP). The [official release integrity policy](https://github.com/opencompanionplatform/ocp-releases/blob/main/CODE_SIGNING.md) and the notes for each release describe the status of its exact artifacts.
 
-## Code signing policy
+> [!IMPORTANT]
+> **OCP v0.1.0** is the first official Stable Windows release (December 23, 2026). Its Stable update manifest is Ed25519-signed; the Windows x64 and ARM64 installers and OCP distribution are Authenticode unsigned. The project Owner explicitly accepted this status for v0.1.0 only. These are different trust mechanisms. See the [v0.1.0 release notes](https://github.com/opencompanionplatform/ocp-releases/releases/tag/v0.1.0) for the exact published SHA-256 digests and acceptance scope.
 
-**Free code signing provided by SignPath.io, certificate by SignPath Foundation.**
+## Project and distribution
 
-This is the project's target Production signing policy while the SignPath Foundation application is being completed. No OCP artifact may be described as SignPath-signed until it has actually been processed by the approved OCP SignPath configuration.
+- Public Desktop source: [opencompanionplatform/ocp-desktop](https://github.com/opencompanionplatform/ocp-desktop)
+- Official release distribution: [opencompanionplatform/ocp-releases](https://github.com/opencompanionplatform/ocp-releases/releases)
+- License: [Apache License 2.0](LICENSE)
+- Project maintainer and current release approver: Watchara Warin
 
-The purpose of code signing is to give users a verifiable connection between the public OCP source repository, the automated build that produced a release, and the Windows binaries distributed by the project.
+Preview, RC, local and test artifacts are not approved Stable releases. The earlier SignPath Foundation application was not approved; OCP does not claim that SignPath provides a certificate, sponsorship or signing for its releases. No provider is mandatory in the current release plan. A future publicly trusted Authenticode provider and RFC 3161 timestamping may be adopted after review and authorization.
 
-## Covered project
+## Signatures and integrity
 
-- Project: **Open Companion Platform (OCP)**
-- Source repository: https://github.com/opencompanionplatform/ocp-desktop
-- Official release repository: https://github.com/opencompanionplatform/ocp-releases
-- Official releases: https://github.com/opencompanionplatform/ocp-releases/releases
-- License: Apache License 2.0
+| Control | Verifies | Does not establish |
+| --- | --- | --- |
+| SHA-256 digest | Artifact bytes match the published checksum | Publisher identity |
+| Ed25519 update-manifest signature | Authenticity and integrity of a manifest under the trusted update key, including the listed artifact digests | Authenticode identity of the Windows executables |
+| Authenticode | Windows binary signature and certificate identity/chain, when present and valid | Product acceptance or reproducibility |
+| Source and build provenance | Traceability to the exact approved source and build | Byte-for-byte reproducibility unless independently demonstrated |
 
-Only OCP artifacts built from source controlled by the Open Companion Platform project may be submitted under the OCP signing configuration.
+The Stable updater must verify the signed manifest and the exact artifact bytes against its authenticated metadata before applying an update. An unsigned manifest is not trusted production update metadata.
 
-## Release provenance
+For v0.1.0, the signed update manifest digest is `db9608fa313a839333c4e65c6b07399e4e5bfa495d3e1df6f1d443a2a6701ba9`. The release notes identify the exact public source revision, approved asset digests and acceptance scope. Do not describe an unsigned installer as Authenticode-signed or imply its checksum establishes publisher identity.
 
-Official signed artifacts must:
+## Release provenance and acceptance
 
-1. originate from the public OCP source repository;
-2. correspond to an approved release revision/tag;
-3. be built by the project's approved automated GitHub Actions workflow;
-4. preserve enough build metadata to trace the artifact to its source revision and build run;
-5. pass the release validation gates required by the repository;
-6. be manually approved for signing by an authorized OCP approver;
-7. be published only through an official Open Companion Platform release channel.
+- Bind the exact approved source revision, public source export, release tag and build inputs to each release architecture.
+- Verify the required CI, package, security, and product-acceptance evidence against that candidate. Reuse earlier valid evidence only when the approved release policy permits it.
+- Record exceptions explicitly; a skipped test is not a passing test. The v0.1.0 performance soak was `NOT_RUN_OWNER_ACCEPTED`, not a performance PASS.
+- Independently verify signatures, artifact digests and release provenance.
+- Keep release preparation, signing authorization and final publication authorization distinct.
+- Publish Stable artifacts only through the official release repository after the required approvals. Exceptions accepted for v0.1.0 do not automatically authorize future releases.
 
-Release and signing workflow changes are security-sensitive changes and must be reviewed accordingly.
+The public source revision used for v0.1.0 is [a806cccf4632c2ce902b2ba7860e218139a9d2f8](https://github.com/opencompanionplatform/ocp-desktop/tree/a806cccf4632c2ce902b2ba7860e218139a9d2f8). Later source or documentation revisions do not change the contents or provenance of that existing release.
 
-## Signing roles
+## Signing and account security
 
-OCP is currently maintained as an independent community project.
+The project maintainer reviews changes to release workflows, trust roots, signing rules and signing configuration. Contributions from other authors require maintainer review before merging. Signing privileges may only be delegated through documented authorization.
 
-### Committer and reviewer
+- Maintainers with release access must use multi-factor authentication.
+- Production private keys and signing credentials must remain under protected Owner-controlled custody and must never be committed or included in public artifacts.
+- Verify an artifact's actual Authenticode status before making any claims about its publisher.
+- Never sign or publish a build that has not passed its applicable release gates. Do not disable endpoint protection.
 
-**Watchara Warin** — project maintainer.
+## Signing scope and Godot Runtime boundary
 
-Committers are trusted to make changes to the OCP source repository. Contributions from people who are not trusted committers must be reviewed by an OCP maintainer before they are merged.
+OCP-owned components include the launcher, kernel, native companion host, update checker, OCP GDExtension, Desktop Shell and Windows setup executable. Any future Authenticode signing must be limited to the reviewed, approved signing scope. Third-party components retain their own licenses, provenance and identity.
 
-GitHub organization:
+OCP uses an official Godot executable to host its Godot project/PCK and applies the Windows Per-Monitor-V2 manifest required for multi-monitor DPI behavior. The resource edit invalidates the original upstream Authenticode signature; the invalid signature is removed before the manifest is embedded.
 
-https://github.com/opencompanionplatform
+The resulting `ocp-runtime.exe` retains Godot's upstream product identity, is recorded as `godot-upstream-derivative-pmv2`, remains unsigned after the patch and is excluded from the OCP-owned signing selection. It must not be represented as an OCP-authored or OCP-signed executable.
 
-### Approver
+## User verification
 
-**Watchara Warin** — project maintainer and current release signing approver.
+Download the architecture matching your computer from the [official release page](https://github.com/opencompanionplatform/ocp-releases/releases). Compare the file's SHA-256 with the corresponding digest in the release notes:
 
-The approver is responsible for checking that a signing request corresponds to the intended OCP release source revision and approved build before authorizing signing.
+```powershell
+Get-FileHash .\<downloaded-file> -Algorithm SHA256
+Get-AuthenticodeSignature .\<downloaded-installer.exe> |
+    Select-Object Status, SignerCertificate
+```
 
-As the maintainer team grows, these roles may be delegated to documented GitHub organization teams. This policy must be updated when signing responsibilities change.
+For the exact v0.1.0 unsigned distribution, an unsigned Authenticode status is expected; it is not a Windows publisher identity verification. Do not run an artifact whose digest or signature status conflicts with its release documentation.
 
-## Account security
+Installed builds support normal Windows uninstallation. For portable builds, exit OCP before deleting the extracted application directory. User data can be removed separately if a complete reset is desired.
 
-Maintainers with source-code or signing access must use multi-factor authentication for GitHub and SignPath accounts.
+## Security and privacy
 
-Signing credentials or approval secrets must not be committed to the source repository.
+Report vulnerabilities privately via the [Security Policy](SECURITY.md). See [PRIVACY.md](PRIVACY.md) and the [public Privacy Policy](https://ocp-store-prd.pages.dev/privacy/) for optional hosted and network-service features.
 
-## Artifact identity
-
-Signed OCP binaries must use project/product metadata identifying them as **Open Companion Platform** and must use the release version associated with the approved build.
-
-Third-party/upstream binaries must not be presented as if they were built or authored by OCP. Any upstream components included in OCP distributions remain subject to their own licenses and provenance.
-
-### Godot Runtime boundary
-
-OCP uses the official Godot Windows executable as the process that hosts the OCP Godot project/PCK. The release build copies that upstream executable and applies only the Windows Per-Monitor-V2 manifest required by OCP's multi-monitor DPI behavior. Because a PE resource edit invalidates the original upstream Authenticode signature, the copied derivative is stripped of that invalid signature before the PMv2 manifest is embedded.
-
-The resulting `ocp-runtime.exe`:
-
-- retains the upstream `Godot Engine` FileDescription, ProductName, and CompanyName;
-- is recorded in release metadata as `godot-upstream-derivative-pmv2`;
-- remains unsigned after the PMv2 patch; and
-- is explicitly excluded from the OCP/SignPath Authenticode signing selection.
-
-The OCP signing identity is reserved for OCP-owned binaries: the native launcher, kernel, native companion host, update checker, OCP GDExtension, Desktop Shell executable, and final Windows installer. This boundary prevents OCP from presenting the upstream Godot executable as an OCP-authored binary while preserving the PMv2 behavior required by the product.
-
-## Privacy
-
-OCP's privacy policy is documented in [PRIVACY.md](PRIVACY.md).
-
-Public privacy policy:
-
-https://ocp-store-prd.pages.dev/privacy/
-
-OCP may communicate with network services when the user specifically requests or enables online functions such as account sign-in, the Store, cloud synchronization, updates, purchases, or optional AI/voice services. The privacy policy describes these behaviors and the relevant categories of third-party services.
-
-## Installation and uninstallation
-
-The official download location must describe the application and provide an installable or portable release as appropriate.
-
-Installed builds must support normal Windows uninstallation. Portable builds can be removed by exiting OCP and deleting the extracted application directory; user data may be removed separately if the user wants a complete reset.
-
-## Publication
-
-Signed artifacts must be published through the official release repository:
-
-https://github.com/opencompanionplatform/ocp-releases/releases
-
-Release pages should include or link to this **Code signing policy** and retain the required SignPath attribution above.
-
-## Policy changes
-
-Changes to this document, release workflows, or signing configuration are treated as security-sensitive project changes and should be reviewed before they take effect.
+Documentation updated: **December 23, 2026**.

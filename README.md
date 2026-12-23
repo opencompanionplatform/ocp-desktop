@@ -4,6 +4,8 @@ This repository contains the public Desktop/client source for **Open Companion P
 
 OCP Desktop is an open-source desktop companion runtime with character packages, animation, native desktop interaction, a Desktop Shell, local runtime services, package verification, update verification, and the embedded Animation Studio used by the Desktop application.
 
+> **v0.1.0 — First Official Stable Windows Release.** [Download x64 / ARM64 and read the release notes](https://github.com/opencompanionplatform/ocp-releases/releases/tag/v0.1.0). Its Stable update manifest is Ed25519-signed; the Windows installers are Authenticode unsigned, explicitly accepted by the Owner for this exact version. See [CODE_SIGNING.md](CODE_SIGNING.md) for release-integrity details.
+
 ## Official repositories
 
 - Public Desktop source: https://github.com/opencompanionplatform/ocp-desktop
@@ -62,7 +64,7 @@ Do not report vulnerabilities through public issues. Follow `SECURITY.md` for co
 
 ## Code signing policy
 
-See `CODE_SIGNING.md`. OCP-owned release binaries are signed only through the approved release process. The PMv2-patched Godot runtime keeps upstream Godot identity and is outside the OCP Authenticode signing scope.
+See [CODE_SIGNING.md](CODE_SIGNING.md). The Ed25519-signed Stable update manifest authenticates the update descriptor and binds the listed artifact digests; it does not establish Windows Authenticode publisher identity. Any future Authenticode signing of OCP-owned binaries requires the approved release process. The PMv2-patched Godot runtime retains its upstream Godot identity and remains outside the OCP Authenticode signing scope.
 
 OCP's SignPath Foundation application was not approved. The Foundation program is therefore not part of the current release dependency chain. Public artifacts must state their actual signing status explicitly; unsigned builds must never be presented as Authenticode-signed. A future commercial certificate or Foundation reapplication remains optional.
 
