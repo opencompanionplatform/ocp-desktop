@@ -5,6 +5,7 @@ import {
   DEFAULT_OCP_STUDIO_SUPABASE_URL,
   resolveStudioCloudApiBase,
   resolveStudioSupabaseAuthBase,
+  resolveStudioNetworkBases,
   sanitizeStudioAuthRequest,
   sanitizeStudioCloudRequest,
   sanitizeStudioPresignedUploadInput,
@@ -16,6 +17,24 @@ const AUTH_BASE = new URL(DEFAULT_OCP_STUDIO_SUPABASE_URL);
 const ACCESS = "account-session-token";
 
 describe("Desktop Studio network boundary", () => {
+  it("binds isolated DEV Studio Auth and API to the same exact staging project", () => {
+    const origin = "https://gopybdpdngmsmzncehme.supabase.co";
+    const api = origin + "/functions/v1/cloud-api-staging-v2";
+    const { cloud, auth } = resolveStudioNetworkBases(false, api, origin);
+    expect(cloud.toString()).toBe(api);
+    const request = { url: origin + "/auth/v1/settings", method: "GET", apiKey: "public-anon-key-demo-1234567890", authorization: null, contentType: null, xClientInfo: "supabase-js-web/2.57.0", body: null };
+    expect(sanitizeStudioAuthRequest(request, auth)).not.toBeNull();
+    expect(sanitizeStudioAuthRequest({...request,url: DEFAULT_OCP_STUDIO_SUPABASE_URL + "/auth/v1/settings"}, auth)).toBeNull();
+    expect(sanitizeStudioCloudRequest({url: api + "/v1/creator/profile",method:"GET",accessToken:ACCESS,body:null}, cloud)).not.toBeNull();
+    expect(() => resolveStudioNetworkBases(false, api, DEFAULT_OCP_STUDIO_SUPABASE_URL)).toThrow("environment mismatch");
+    expect(() => resolveStudioNetworkBases(false, origin + "/functions/v1/cloud-api", origin)).toThrow("environment mismatch");
+  });
+  it("ignores Staging environment overrides inside packaged Production", () => {
+    const origin = "https://gopybdpdngmsmzncehme.supabase.co";
+    const { cloud, auth } = resolveStudioNetworkBases(true, origin + "/functions/v1/cloud-api-staging-v2", origin);
+    expect(cloud.toString()).toBe(DEFAULT_OCP_STUDIO_CLOUD_API_URL);
+    expect(auth.origin).toBe(DEFAULT_OCP_STUDIO_SUPABASE_URL);
+  });
   it("pins Cloud requests to the OCP API and explicit creator routes", () => {
     expect(resolveStudioCloudApiBase(undefined).toString()).toBe(DEFAULT_OCP_STUDIO_CLOUD_API_URL);
 

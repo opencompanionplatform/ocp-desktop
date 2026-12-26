@@ -24,7 +24,7 @@ $requiredFiles = @(
     'ocp-runtime.pck',
     'fonts\NotoSansThai-VF.ttf',
     'fonts\OFL-NotoSansThai.txt',
-    'starter\character.bible-1.0.0.ocp',
+    'starter\character.bible-1.0.1.ocp',
     'starter\effect.starter-neon-1.0.0.ocp',
     'bin\ocp-kernel.exe',
     'bin\ocp-skill-worker.exe',
@@ -47,7 +47,7 @@ if ($buildInfo.format -eq 'portable-desktop') {
         throw 'Portable desktop bundle is missing: desktop-shell\OCP.exe'
     }
     $starterRelative = [string]$buildInfo.embeddedStarter
-    if ($starterRelative -ne 'starter/character.bible-1.0.0.ocp') {
+    if ($starterRelative -ne 'starter/character.bible-1.0.1.ocp') {
         throw "Portable desktop bundle has invalid embeddedStarter: $starterRelative"
     }
     $starterPath = Join-Path $bundle ($starterRelative -replace '/', '\\')

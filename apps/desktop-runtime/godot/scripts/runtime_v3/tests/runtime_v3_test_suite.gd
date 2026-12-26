@@ -1668,10 +1668,18 @@ func _test_native_drag_animation_bridge() -> bool:
 		requested.append(StringName(payload.get("name", "")))
 	)
 
+	# Owner regression: a native drag may interrupt an unfinished Appear.
+	controller.lifecycle_animation = &"appear"
+	controller.appear_playback_requested = true
 	controller._on_character_drag_started({"source": "native-host"})
 	var hold_ok: bool = controller.native_drag_visual_active \
+		and controller.lifecycle_animation == &"" \
+		and not controller.appear_playback_requested \
 		and controller.physics_last_animation == &"drag_hold" \
 		and requested == [&"drag_hold"]
+	# An interrupted one-shot cannot later replace the valid Drag Hold pose.
+	controller._on_animation_finished({"name": &"appear"})
+	hold_ok = hold_ok and requested == [&"drag_hold"]
 	var before_hold_physics := requested.size()
 	controller._apply_physics_animation("airborne-falling", Vector2(0.0, 120.0))
 	var hold_locked := requested.size() == before_hold_physics

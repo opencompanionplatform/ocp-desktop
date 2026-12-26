@@ -3,11 +3,33 @@ extends RefCounted
 ## separately establish that native verification classifies the target as local.
 const ZipPath = preload("res://scripts/runtime/packages/ocp_zip_path_util.gd")
 const ID := "character.bible"
-const VERSION := "1.0.0"
+const VERSION := "1.0.1"
+const PREVIOUS_VERSION := "1.0.0"
+
+static func is_protected_identity(id: String, version: String) -> bool:
+	# Both historical and current Bible installs share the same cross-process lease.
+	return id == ID and version in [PREVIOUS_VERSION, VERSION]
 const MAX_JSON_BYTES := 4 * 1024 * 1024
 const MAX_ASSETS := 1024
 
-static func inspect(root_path: String, canceled: Callable = Callable()) -> String:
+# Exact manifest fingerprints extracted from the SHA-256-pinned starter archives
+# in release/starter-artifacts.json (current and prior revision). A self-declared
+# ID or a local manifest whose assets merely hash consistently is not provenance.
+const PINNED_STARTER_MANIFEST_SHA256 := {
+	PREVIOUS_VERSION: "8592fd4f40093f7dd631ce5ef850b433c5d15059b44d31f7a306f4fb1c30eb35",
+	VERSION: "00105b35c221ab78a641af1fe698779f13b7947f459e3beb027452b463870289",
+}
+
+static func matches_pinned_starter(root_path: String, version: String) -> bool:
+	var expected := str(PINNED_STARTER_MANIFEST_SHA256.get(version, ""))
+	if expected.is_empty() or root_path.is_empty() or _has_link(root_path):
+		return false
+	var manifest_path := root_path.path_join("manifest.json")
+	if _has_link(manifest_path) or not FileAccess.file_exists(manifest_path) or FileAccess.get_sha256(manifest_path) != expected:
+		return false
+	return inspect(root_path, Callable(), version) == "valid" and FileAccess.get_sha256(manifest_path) == expected
+
+static func inspect(root_path: String, canceled: Callable = Callable(), expected_version: String = VERSION) -> String:
 	if not DirAccess.dir_exists_absolute(root_path):
 		return "unknown"
 	if _has_link(root_path):
@@ -21,7 +43,7 @@ static func inspect(root_path: String, canceled: Callable = Callable()) -> Strin
 	var kind := str(manifest.get("type", ""))
 	# A different valid identity or a possible managed package is never ours
 	# to repair. An incomplete/corrupted Bible manifest is repairable.
-	if (not id.is_empty() and id != ID) or (not version.is_empty() and version != VERSION) or (not kind.is_empty() and kind != "character"):
+	if (not id.is_empty() and id != ID) or (not version.is_empty() and version != expected_version) or (not kind.is_empty() and kind != "character"):
 		return "unknown"
 	if id.is_empty() or version.is_empty() or kind.is_empty():
 		return "invalid"

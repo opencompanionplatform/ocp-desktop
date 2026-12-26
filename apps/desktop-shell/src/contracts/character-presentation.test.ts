@@ -5,12 +5,40 @@ import {
   chatAnimationForPresentation,
   characterDisplayName,
   characterInitials,
+  characterVersionIdentity,
+  selectInstalledCharacter,
+  matchCloudInstalledCharacter,
   cloudCharacterThumbnailUrl,
   previewStatusLabel,
   visibleAnimationShortcuts,
 } from "./character-presentation";
 
 describe("character presentation helpers", () => {
+  const bibleOld = { packageId: "character.bible", version: "1.0.0", active: true };
+  const bibleNew = { packageId: "character.bible", version: "1.0.1", active: false };
+  const nene = { packageId: "character.nene", version: "1.0.1", active: false };
+  const installed = [bibleOld, bibleNew, nene];
+
+  it("selects the exact Bible version instead of the first matching package ID", () => {
+    const identity = characterVersionIdentity(bibleNew);
+    expect(identity).toBe("character.bible@1.0.1");
+    expect(selectInstalledCharacter(installed, identity)).toBe(bibleNew);
+    expect(installed.filter((character) => characterVersionIdentity(character) === identity)).toEqual([bibleNew]);
+    expect(selectInstalledCharacter([...installed].reverse(), identity)).toBe(bibleNew);
+  });
+
+  it("matches the exact Store version even when an older version is active", () => {
+    expect(matchCloudInstalledCharacter(installed, "character.bible", "1.0.1")).toBe(bibleNew);
+    expect(matchCloudInstalledCharacter(installed, "character.bible", "1.0.2")).toBe(bibleOld);
+    expect(matchCloudInstalledCharacter(installed, "character.unknown", "1.0.1")).toBeUndefined();
+  });
+
+  it("retains active version by default and falls back safely when a version is removed", () => {
+    expect(selectInstalledCharacter(installed, "")).toBe(bibleOld);
+    expect(selectInstalledCharacter([bibleOld, nene], characterVersionIdentity(bibleNew))).toBe(bibleOld);
+    expect(selectInstalledCharacter([nene], characterVersionIdentity(bibleNew))).toBe(nene);
+    expect(selectInstalledCharacter([], "")).toBeUndefined();
+  });
   it("derives bounded plain-text initials without inventing artwork", () => {
     expect(characterInitials("Meow Som")).toBe("MS");
     expect(characterInitials("  น้องส้ม  ")).toBe("น้");

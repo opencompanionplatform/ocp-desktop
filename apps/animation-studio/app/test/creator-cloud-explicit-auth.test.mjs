@@ -303,6 +303,11 @@ test("G4-R4-02 onboarding handles concurrent session switch after deferred works
   assert.equal(guard.capture({user:{id:"A"},accessToken:"token-aaaa"}),null);
 });
 
+test("Creator identity facade preserves the Supabase auth event and session",()=>{
+  const source=readFileSync(new URL("../src/creator-cloud.js",import.meta.url),"utf8");
+  assert.match(source,/onAuthStateChange\(callback\)\s*\{\s*return defaultCreatorIdentity\.onAuthStateChange\(callback\);/);
+});
+
 test("G4-R4 source wiring routes both Auth event arguments, completes explicit auth, and guards onboard awaits",()=>{
   const source=readFileSync(new URL("../src/main.jsx",import.meta.url),"utf8");
   assert.match(source,/onAuthStateChange\(\(event, session\) =>/);

@@ -109,11 +109,11 @@ export function resolveStudioCloudApiBase(value: unknown): URL {
     || url.password
     || url.search
     || url.hash
-    || url.pathname.replace(/\/+$/, "") !== "/functions/v1/cloud-api"
+    || !["/functions/v1/cloud-api", "/functions/v1/cloud-api-staging-v2"].includes(url.pathname.replace(/\/+$/, ""))
   ) {
     throw new Error("OCP Studio Cloud API URL is invalid");
   }
-  url.pathname = "/functions/v1/cloud-api";
+  url.pathname = url.pathname.replace(/\/+$/, "");
   return url;
 }
 
@@ -134,6 +134,26 @@ export function resolveStudioSupabaseAuthBase(value: unknown): URL {
   }
   url.pathname = "/";
   return url;
+}
+
+export function resolveStudioNetworkBases(
+  packaged: boolean,
+  cloudApiOverride: unknown,
+  authOverride: unknown,
+): { cloud: URL; auth: URL } {
+  if (packaged) {
+    return { cloud: resolveStudioCloudApiBase(undefined), auth: resolveStudioSupabaseAuthBase(undefined) };
+  }
+  const cloud = resolveStudioCloudApiBase(cloudApiOverride);
+  const auth = resolveStudioSupabaseAuthBase(authOverride);
+  const production = DEFAULT_OCP_STUDIO_SUPABASE_URL;
+  const isolated = "https://gopybdpdngmsmzncehme.supabase.co";
+  const exactPair = cloud.origin === auth.origin && (
+    (auth.origin === production && ["/functions/v1/cloud-api", "/functions/v1/cloud-api-staging-v2"].includes(cloud.pathname)) ||
+    (auth.origin === isolated && cloud.pathname === "/functions/v1/cloud-api-staging-v2")
+  );
+  if (!exactPair) throw new Error("OCP Studio Cloud/Auth environment mismatch");
+  return { cloud, auth };
 }
 
 function allowedStudioAuthRoute(method: "GET" | "POST", url: URL): boolean {

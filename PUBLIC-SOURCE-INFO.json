@@ -2,7 +2,7 @@
     "schema":  "ocp-public-desktop-source/1",
     "sourceRepository":  "opencompanionplatform/ocp-platform",
     "publicRepository":  "opencompanionplatform/ocp-desktop",
-    "sourceCommit":  "48bde4654d505af8a801dbb401b33c33ea0a8107",
+    "sourceCommit":  "ccc41bc13eca589d2b384476623a069d184379da",
     "exportPolicy":  "desktop-client-allowlist-v2",
     "includedRoots":  [
                           ".cargo",
@@ -34,6 +34,8 @@
                           "release/preview-update-feed.json",
                           "release/s9rc-preview-feed.json",
                           "release/Resolve-OcpWindowsMovementTransport.ps1",
+                          "release/Resolve-OcpProductionCloudConfig.ps1",
+                          "release/production-cloud-public.json",
                           "release/Verify-OcpMovementReleaseBundle.ps1",
                           "release/Prepare-OcpWindowsRuntime.ps1",
                           "release/Test-OcpWindowsReleasePreflight.ps1",
@@ -59,7 +61,7 @@
                           "CODE_SIGNING.md",
                           "docs/public-desktop"
                       ],
-    "createdAt":  "2026-12-23T08:35:22Z",
-    "fileCount":  1654,
-    "contentTreeSha256":  "fa92854e12c93372843fd7c00e878023359c248462853ffa86c507823d5062fe"
+    "createdAt":  "2026-12-26T18:52:35Z",
+    "fileCount":  1702,
+    "contentTreeSha256":  "3b75e24828ad19bc80576d968e19bbbff62d4847db2d10fc6705c44ad5a3ff06"
 }

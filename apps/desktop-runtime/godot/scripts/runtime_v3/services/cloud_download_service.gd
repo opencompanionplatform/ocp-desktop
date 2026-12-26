@@ -353,6 +353,9 @@ func _on_desktop_transfer_started(payload: Dictionary) -> void:
 	if request_id != str(_pending.get("desktopTransferRequestId", "")):
 		return
 	_state = "desktop-downloading"
+	_pending["progressPath"] = str(payload.get("progressPath", ""))
+	_pending["downloadedBytes"] = 0
+	_pending["totalBytes"] = 0
 	_publish("downloading", {
 		"packageId": _pending.get("packageId"),
 		"version": _pending.get("version"),
@@ -393,6 +396,8 @@ func _start_godot_download(download_url: String, target: String) -> void:
 		_fail("download-request-failed")
 		return
 	_download_request.download_file = target
+	_pending["downloadedBytes"] = 0
+	_pending["totalBytes"] = 0
 	_begin_download_watchdog()
 	_state = "downloading"
 	_publish("downloading", {
@@ -421,11 +426,33 @@ func _reset_download_watchdog() -> void:
 	_last_downloaded_bytes = 0
 
 
+func _report_progress(bytes: int, total: int) -> void:
+	if bytes < 0 or total < 0 or bytes > 134217728 or total > 134217728:
+		return
+	if total > 0 and bytes > total:
+		total = 0
+	if bytes == int(_pending.get("downloadedBytes", 0)) and total == int(_pending.get("totalBytes", 0)):
+		return
+	_pending["downloadedBytes"] = bytes
+	_pending["totalBytes"] = total
+	_publish("downloading", {"phase": "transfer"})
+
+
 func _on_download_watchdog_timeout() -> void:
+	if _state == "desktop-downloading":
+		var progress_path := str(_pending.get("progressPath", ""))
+		if not progress_path.is_empty() and FileAccess.file_exists(progress_path):
+			var file := FileAccess.open(progress_path, FileAccess.READ)
+			if file != null and file.get_length() <= 256:
+				var progress: Variant = JSON.parse_string(file.get_as_text())
+				if progress is Dictionary:
+					_report_progress(int(progress.get("bytes", 0)), int(progress.get("totalBytes", 0)))
+		return
 	if _state != "downloading" or not is_instance_valid(_download_request):
 		return
 	var now := Time.get_ticks_msec()
 	var downloaded_bytes := maxi(0, int(_download_request.get_downloaded_bytes()))
+	_report_progress(downloaded_bytes, maxi(0, int(_download_request.get_body_size())))
 	var progressed := downloaded_bytes > _last_downloaded_bytes
 	if progressed:
 		_last_downloaded_bytes = downloaded_bytes
@@ -541,6 +568,9 @@ func _install_downloaded_package(downloaded_path: String) -> void:
 	var trust_bundle := ""
 	if _pending.get("trust") is Dictionary:
 		trust_bundle = str((_pending.get("trust") as Dictionary).get("bundle", ""))
+	# Native verification and installation are one synchronous operation.
+	# Do not invent intermediate percentages or claim success before activation.
+	_publish("downloading", {"phase": "verifying"})
 	var install_method := "install_cloud_agent_pack" if package_type == "plugin" else "install_cloud_package"
 	var install_result: Variant = _bridge.call(
 		install_method,
@@ -693,7 +723,7 @@ func _fail(status: String, extra: Dictionary = {}) -> void:
 
 
 func _publish(status: String, extra: Dictionary = {}) -> void:
-	var payload := {"status": status}
+	var payload := {"status": status, "packageId": _pending.get("packageId", ""), "version": _pending.get("version", "")}
 	payload.merge(extra, true)
 	var projected_status := "error"
 	if status in ["authorizing", "handoff-redeeming", "device-registering"]:
@@ -714,11 +744,18 @@ func _publish(status: String, extra: Dictionary = {}) -> void:
 				"trustedPublishers": maxi(0, int(payload.get("trustedPublishers", 0))),
 				"revocationStale": bool(payload.get("revocationStale", false)),
 			}
+	var phase := str(payload.get("phase", "transfer")) if projected_status == "downloading" else projected_status
+	var reason := ""
+	if projected_status == "error":
+		reason = status
+		if status == "package-verification-failed" and str(payload.get("error", "")) in ["trust-validity-rejected", "root-pin-mismatch", "revocation-stale"]:
+			reason = str(payload.get("error"))
 	_public_status = {
 		"status": projected_status,
 		"packageId": str(payload.get("packageId", "")),
 		"version": str(payload.get("version", "")),
 		"trust": trust,
+		"feedback": {"phase": phase, "bytes": int(_pending.get("downloadedBytes", 0)), "totalBytes": int(_pending.get("totalBytes", 0)), "reason": reason},
 	}
 	# Keep the Store -> Desktop handoff observable without ever logging the
 	# one-time grant, bearer tokens, signatures, or signed R2 URLs.

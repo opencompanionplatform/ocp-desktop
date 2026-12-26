@@ -51,6 +51,7 @@ var physics_last_velocity: Vector2 = Vector2.ZERO
 var physics_last_facing: String = "unchanged"
 var physics_last_logged_state: String = ""
 var lifecycle_animation: StringName = &""
+var appear_playback_requested := false
 var last_stable_native_hitbox: Rect2 = Rect2()
 # Native presentation must keep the same contact anchor while Kernel owns a
 # wall/ledge attachment. Climb/hang sprites can have very different alpha
@@ -112,6 +113,7 @@ func start() -> void:
 	event_bus.subscribe_first(&"character.physics_moved", Callable(self, "_on_physics_moved"))
 	event_bus.subscribe(&"animation.finished", Callable(self, "_on_animation_finished"))
 	event_bus.subscribe(&"animation.started", Callable(self, "_on_animation_started"))
+	event_bus.subscribe(&"animation.missing", Callable(self, "_on_animation_missing"))
 	event_bus.subscribe(&"character.appear_requested", Callable(self, "_on_appear_requested"))
 	event_bus.subscribe(&"character.disappear_requested", Callable(self, "_on_disappear_requested"))
 	event_bus.subscribe(&"character.teleport_visual_requested", Callable(self, "_on_teleport_visual_requested"))
@@ -135,6 +137,7 @@ func stop() -> void:
 	event_bus.unsubscribe(&"character.physics_moved", Callable(self, "_on_physics_moved"))
 	event_bus.unsubscribe(&"animation.finished", Callable(self, "_on_animation_finished"))
 	event_bus.unsubscribe(&"animation.started", Callable(self, "_on_animation_started"))
+	event_bus.unsubscribe(&"animation.missing", Callable(self, "_on_animation_missing"))
 	event_bus.unsubscribe(&"character.appear_requested", Callable(self, "_on_appear_requested"))
 	event_bus.unsubscribe(&"character.disappear_requested", Callable(self, "_on_disappear_requested"))
 	event_bus.unsubscribe(&"character.teleport_visual_requested", Callable(self, "_on_teleport_visual_requested"))
@@ -463,7 +466,25 @@ func _on_character_drag_finished(payload: Dictionary) -> void:
 	_play_drag_release_visual()
 
 
+func _cancel_appear_visual(reason: String) -> void:
+	if lifecycle_animation != &"appear":
+		return
+	# Interrupted AnimatedSprite2D one-shots do not emit animation_finished.
+	# Release only the appear lock; disappear/teleport retain their ownership.
+	lifecycle_animation = &""
+	appear_playback_requested = false
+	physics_last_animation = &""
+	print("[PhysicsAnimation] lifecycle=appear interrupted reason=%s" % reason)
+
+
+func _on_animation_missing(payload: Dictionary) -> void:
+	var source := str(payload.get("source", ""))
+	if StringName(payload.get("name", "")) == &"appear" and source in ["lifecycle", "character-load-deferred"]:
+		_cancel_appear_visual("animation-missing")
+
+
 func _play_drag_hold_visual() -> void:
+	_cancel_appear_visual("drag-start")
 	drag_release_resolution_pending = false
 	drag_release_started_us = 0
 	drag_release_requested_feet = Vector2.ZERO
@@ -694,6 +715,7 @@ func _on_character_loaded(payload: Dictionary) -> void:
 
 	if frames.has_animation(&"appear"):
 		lifecycle_animation = &"appear"
+		appear_playback_requested = false
 		print("[PhysicsAnimation] lifecycle=appear")
 		# Character packages can finish loading before AnimationController.start().
 		# Defer one frame so the appear request cannot be dropped.
@@ -708,8 +730,12 @@ func _start_loaded_appear() -> void:
 	if lifecycle_animation != &"appear" or not is_instance_valid(sprite):
 		return
 	if sprite.sprite_frames != null and sprite.sprite_frames.has_animation(&"appear"):
+		appear_playback_requested = true
 		sprite.play(&"appear")
 		print("[PhysicsAnimation] lifecycle-animation=appear source=character-load")
+	if not appear_playback_requested:
+		_cancel_appear_visual("loaded-appear-missing")
+		return
 	event_bus.publish(&"animation.requested", {
 		"name": "appear",
 		"source": "character-load-deferred",
@@ -813,6 +839,8 @@ func _on_animation_started(payload: Dictionary) -> void:
 		# Kernel-facing flip; explicit left/right artwork and all neutral/emotion
 		# clips preserve the package's original asymmetric costume layout.
 		var started := StringName(str(payload.get("name", "")))
+		if lifecycle_animation == &"appear" and appear_playback_requested and started != &"appear" and started != &"":
+			_cancel_appear_visual("animation-started:%s" % started)
 		var qa_started_us := Time.get_ticks_usec() if OS.get_environment("OCP_QA_PERF_LOG") == "1" else 0
 		_apply_started_animation_facing(started)
 		# AnimationController reapplies per-animation scale. Fit again before
@@ -1539,7 +1567,7 @@ func _apply_physics_animation(
 	# that state replace appear before its non-looping animation finishes.
 	if lifecycle_animation != &"":
 		return
-	if native_drag_visual_active:
+	if native_drag_visual_active or dragging:
 		return
 	var drag_release_animation := _animation_for_role("drag.release", &"drag_release")
 	if physics_last_animation == drag_release_animation and _character_has_animation(drag_release_animation):
@@ -1779,11 +1807,18 @@ func _resolve_movement_animation(
 func _on_animation_finished(payload: Dictionary) -> void:
 	var finished: StringName = StringName(payload.get("name", ""))
 	if finished == &"appear":
-		lifecycle_animation = &""
-		event_bus.publish(&"animation.requested", {"name": "idle", "source": "lifecycle-transition"})
+		# A stale finish event may arrive after drag/another pose preempted Appear.
+		# It must not clear a newer lifecycle or replace the active drag visual.
+		if lifecycle_animation == &"appear":
+			lifecycle_animation = &""
+			appear_playback_requested = false
+			physics_last_animation = &""
+			if not native_drag_visual_active and not dragging:
+				event_bus.publish(&"animation.requested", {"name": "idle", "source": "lifecycle-transition"})
 		return
 	if finished == &"disappear":
-		lifecycle_animation = &""
+		if lifecycle_animation == &"disappear":
+			lifecycle_animation = &""
 		return
 	var drag_release_animation := _animation_for_role("drag.release", &"drag_release")
 	if finished != &"land" and finished != &"climb_top" and finished != drag_release_animation:
@@ -1813,6 +1848,7 @@ func _on_appear_requested(_payload: Dictionary) -> void:
 		sprite.visible = true
 	if _character_has_animation(&"appear"):
 		lifecycle_animation = &"appear"
+		appear_playback_requested = true
 		print("[PhysicsAnimation] lifecycle=appear")
 		event_bus.publish(&"animation.requested", {"name": "appear", "source": "lifecycle"})
 	else:
@@ -1842,6 +1878,7 @@ func _on_disappear_requested(_payload: Dictionary) -> void:
 		return
 	if _character_has_animation(&"disappear"):
 		lifecycle_animation = &"disappear"
+		appear_playback_requested = false
 		print("[PhysicsAnimation] lifecycle=disappear")
 		event_bus.publish(&"animation.requested", {"name": "disappear", "source": "lifecycle"})
 
@@ -1921,6 +1958,8 @@ func _clear_teleport_visual_tween() -> void:
 
 
 func _reset_physics_visual_binding() -> void:
+	lifecycle_animation = &""
+	appear_playback_requested = false
 	canonical_visual_binding.reset()
 	physics_target_active = false
 	physics_last_movement_state = "stationary"

@@ -21,6 +21,7 @@ export function previewFallbackText(preview: RuntimePreview, identityMatches: bo
   if (!identityMatches) return "Preparing Runtime preview…";
   if (preview.status === "failed") {
     if (preview.errorCode === "svg-preview-requires-raster-export") return "SVG preview exceeds supported vector limits. Export the sprite as PNG or WebP.";
+    if (preview.errorCode === "preview-encoding-budget") return "This animation exceeds the preview budget. Select another animation.";
     return preview.errorCode ? `Preview unavailable: ${preview.errorCode}` : "Preview unavailable";
   }
   if (preview.status === "idle") return "Preview unavailable";

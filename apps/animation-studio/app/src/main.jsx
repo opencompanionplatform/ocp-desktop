@@ -5,20 +5,35 @@ import { exportStorePreview } from "./features/character/store-preview-export.js
 import { buildSoulProfile, renderSoulMarkdown, SOUL_TRAIT_KEYS, RELATIONSHIP_ARCHETYPES } from "./features/character/soul-profile.js";
 import { adaptiveConnectedGreenShadowCleanup } from "./features/character/cleanup-v4.js";
 import { unmixConnectedScreenColor } from "./features/character/cleanup-v5.js";
-import { autoSolidBackgroundMatte, estimateEdgeBackgroundKey, isClassicGreenKey } from "./features/character/cleanup-v6.js";
+import { autoSolidBackgroundMatte, estimateEdgeBackgroundKey, isClassicGreenKey, isClassicBlueKey, isSampledKeySpill } from "./features/character/cleanup-v6.js";
 import { hexToKeyColor, keyColorToHex, normalizeKeyColor, resolveCleanupKeyColor } from "./features/character/cleanup-v7.js";
 import StudioTopbar from "./components/StudioTopbar.jsx";
 import WorkflowSidebar from "./components/WorkflowSidebar.jsx";
+import WorkflowWizard from "./components/WorkflowWizard.jsx";
+import PublishingPreflight from "./components/PublishingPreflight.jsx";
+import { studioWizardAvailable, studioWizardInitial, studioWizardDefaultsToV2, rememberStudioWizardPreference, creatorPortalWizardUrl, wizardProjectKey, matchingProjectSubmission, wizardProjectCloudState, wizardQcTarget, wizardPublishingChecks } from "./features/character/workflow-wizard.js";
 import CreatorReadinessCard from "./components/CreatorReadinessCard.jsx";
 import { readSkillStudioAccess, readSpriteFxAccess } from "./config/feature-flags.js";
 import { installStudioDomLocalization, readStudioLocale } from "./i18n/studio-i18n.js";
 import SkillStudio from "./features/skill/SkillStudio.jsx";
 import SpriteSheetEffectStudio from "./features/sprite-fx/SpriteSheetEffectStudio.jsx";
 import { ANIMATION_NAMES, ANIMATION_PROFILES, BUILTIN_ANIMATION_NAMES, OPTIONAL_ANIMATION_NAMES, MAX_SPRITE_FRAMES, SUPPORTED_PLAYBACK_FPS, animationProfileFor, framesFor, inferAnimationName, labelFor, normalizeSourceName } from "./features/character/catalog.js";
-import { buildWebStudioOAuthRedirect, checkCreatorCloudPackageIdentity, creatorCloudReady, creatorIdentity, creatorPortalUrl, createCreatorCloudWorkspace, findCreatorCloudProfile, findPendingCreatorCloudSubmission, getCreatorCloudProfile, linkCreatorCloudDesktopSigner, listCreatorCloudPublishers, preflightCreatorCloudVersion, readWebStudioOAuthCallback, releaseCreatorCloudPackageIdentity, reserveCreatorCloudPackageIdentity, signArchiveForCreatorCloud, submitCreatorCloudForReview, uploadSignedArchiveToCreatorCloud, validateCreatorCloudSubmission } from "./creator-cloud.js";
+import { frameSampleTime, reuseClimbUpSource, detachClipVideo, suppressAppearLead } from "./features/character/clip-playback.js";
+import { normalizeLoopWindow, loopSampleTime, sheetFrames, climbReadyFrameIndex, preservesClimbReady, editLoopClip, sameVideoFile, findSeamlessLoop, batchLoopGroups, detectBatchLoops } from "./features/character/loop-window.js";
+import {createRecoverySessionId, readWorkingCheckpoint, createCheckpointWriter, restoreCheckpointClip, recoverStep, checkpointMatchesLocal} from "./features/character/project-recovery.js";
+import { buildWebStudioOAuthRedirect, checkCreatorCloudPackageIdentity, creatorCloudReady, creatorIdentity, creatorPortalUrl, createCreatorCloudWorkspace, findCreatorCloudProfile, findPendingCreatorCloudSubmission, listCreatorCloudSubmissions, analyzeCreatorCloudVersionConflict, getCreatorCloudProfile, linkCreatorCloudDesktopSigner, listCreatorCloudPublishers, preflightCreatorCloudVersion, readWebStudioOAuthCallback, releaseCreatorCloudPackageIdentity, reserveCreatorCloudPackageIdentity, signArchiveForCreatorCloud, submitCreatorCloudForReview, uploadSignedArchiveToCreatorCloud, validateCreatorCloudSubmission } from "./creator-cloud.js";
 import {
   CHARACTER_STANDARDIZATION_DEFAULTS,
   characterScaleDeviation,
+  computeLockedAnimationPlacement,
+  createLockedReferenceMaster,
+  normalizeLockedReference,
+  lockedReferenceFromPoints,
+  translateLockedReference,
+  resizeLockedReference,
+  autoStandardLockedReference,
+  autoAnchorForAnimation,
+  computeLockedFxDrawRegions,
   computeSourceCropPlacement,
   computeStandardizedSourcePlacement,
   computeSubjectPlacement,
@@ -146,6 +161,8 @@ function defaultClean(name) {
     keyColorMode: "auto",
     keyColor: null,
     scale: 1,
+    anchorOverride: null,
+    anchorScale: 1,
     offsetX: 0,
     offsetY: 0
   };
@@ -174,7 +191,7 @@ function defaultActionConfig() {
 
 function blankClip(name) {
   const profile = animationProfileFor(name);
-  return { name, sourceFile: null, sourceUrl: "", sourceDuration: 0, sourceWidth: 0, sourceHeight: 0, duration: profile.duration, targetFps: profile.fps, targetFrames: framesFor(profile), loop: profile.loop, frames: [], clean: defaultClean(name), audio: defaultAudio(name), action: isCustomAnimation(name) ? defaultActionConfig() : null, sheet: null, status: "missing", warning: "" };
+  return { name, sourceFile: null, sourceUrl: "", reversePlayback: false, sourceDuration: 0, sourceWidth: 0, sourceHeight: 0, duration: profile.duration, targetFps: profile.fps, targetFrames: framesFor(profile), loop: profile.loop, frames: [], clean: defaultClean(name), audio: defaultAudio(name), action: isCustomAnimation(name) ? defaultActionConfig() : null, sheet: null, status: "missing", warning: "" };
 }
 
 function initialClips() {
@@ -319,15 +336,16 @@ async function encodeOggVorbis(audioBuffer, quality) {
   return new Blob(chunks, { type: "audio/ogg" });
 }
 
-function trimAudioBuffer(context, audioBuffer, durationSeconds) {
+function trimAudioBuffer(context, audioBuffer, durationSeconds, startSeconds=0) {
   const channels = Math.min(2, Math.max(1, audioBuffer.numberOfChannels));
+  const start = Math.max(0, Math.min(audioBuffer.length-1,Math.round((Number(startSeconds)||0)*audioBuffer.sampleRate)));
   const frameCount = Math.max(1, Math.min(
-    audioBuffer.length,
+    audioBuffer.length-start,
     Math.round(Math.min(Number(durationSeconds) || audioBuffer.duration, audioBuffer.duration) * audioBuffer.sampleRate)
   ));
   const trimmed = context.createBuffer(channels, frameCount, audioBuffer.sampleRate);
   for (let channel = 0; channel < channels; channel += 1) {
-    trimmed.copyToChannel(audioBuffer.getChannelData(channel).subarray(0, frameCount), channel);
+    trimmed.copyToChannel(audioBuffer.getChannelData(channel).subarray(start, start+frameCount), channel);
   }
   return trimmed;
 }
@@ -338,7 +356,7 @@ async function decodeAndEncodeAudio(blob, clip, project) {
   const context = new AudioContextClass();
   try {
     const decoded = await context.decodeAudioData((await blob.arrayBuffer()).slice(0));
-    const trimmed = trimAudioBuffer(context, decoded, clip.duration);
+    const trimmed = trimAudioBuffer(context, decoded, clip.duration, clip.audio?.mode==='source' ? clip.loopWindow?.start : 0);
     const profile = buildProfileFor(project);
     if (profile.audioFormat === "wav") return encodePcm16Wav(trimmed);
     return encodeOggVorbis(trimmed, profile.vorbisQuality);
@@ -389,6 +407,8 @@ function defaultCharacterStandardization() {
   return {
     enabled: CHARACTER_STANDARDIZATION_DEFAULTS.enabled,
     referenceAnimation: CHARACTER_STANDARDIZATION_DEFAULTS.referenceAnimation,
+    placementMode: "auto-fit",
+    lockedReference: null,
     master: null,
   };
 }
@@ -516,7 +536,14 @@ function projectSnapshot(project, clips) {
     project,
     animations: Object.fromEntries(Object.entries(clips).map(([name, clip]) => {
       return [name, {
-        sourceFileName: clip.sourceFile?.name ?? null,
+        sourceFileName: clip.sourceFile?.name ?? clip.savedSourceFileName ?? null,
+        sourceFileSize: clip.sourceFile?.size ?? clip.savedSourceFileSize ?? null,
+        sourceFileLastModified: clip.sourceFile?.lastModified ?? clip.savedSourceFileLastModified ?? null,
+        reversePlayback: clip.reversePlayback === true,
+        loopWindow: clip.loopWindow ?? null,
+        loopBatchMode: clip.loopBatchMode ?? null,
+        loopBatchWarning: clip.loopBatchWarning ?? "",
+        fullDuration: clip.fullDuration ?? null,
         sourceDuration: clip.sourceDuration || 0,
         duration: clip.duration,
         targetFps: clip.targetFps,
@@ -538,9 +565,9 @@ function projectSnapshot(project, clips) {
   };
 }
 
-function saveProjectLocal(project, clips) {
+function saveProjectLocal(project, clips, recoverySessionId, workflowStep=0, activeAnimation="idle") {
   const snapshot = projectSnapshot(project, clips);
-  localStorage.setItem(PROJECT_STORAGE_KEY, JSON.stringify(snapshot));
+  localStorage.setItem(PROJECT_STORAGE_KEY, JSON.stringify({...snapshot,recoverySessionId,workflowStep,activeAnimation}));
   return snapshot;
 }
 
@@ -563,6 +590,12 @@ function applyProjectSnapshot(snapshot, currentClips) {
     const base = nextClips[name] ?? blankClip(name);
     nextClips[name] = {
       ...base,
+      reversePlayback: saved.reversePlayback === true,
+      savedSourceFileName:saved.sourceFileName??null,savedSourceFileSize:saved.sourceFileSize??null,savedSourceFileLastModified:saved.sourceFileLastModified??null,
+      loopWindow: normalizeLoopWindow(saved.loopWindow, Number(saved.sourceDuration), Number(saved.targetFps), name),
+      loopBatchMode: saved.loopBatchMode==="manual-full"?"manual-full":null,
+      loopBatchWarning: typeof saved.loopBatchWarning==="string"?saved.loopBatchWarning:"",
+      fullDuration: Number(saved.fullDuration) || null,
       sourceDuration: Number(saved.sourceDuration) || 0,
       duration: Number(saved.duration) || base.duration,
       targetFps: Number(saved.targetFps) || base.targetFps,
@@ -605,6 +638,14 @@ function gridFor(frameCount) {
   if (frameCount <= 48) return { columns: 8, rows: 6 };
   if (frameCount <= MAX_SPRITE_FRAMES) return { columns: 8, rows: 8 };
   throw new Error("Animation exceeds the 64-frame / 4096x4096 Studio limit.");
+}
+
+function isSameImportedSource(clip,file) {
+  const prior=clip.sourceFile??{name:clip.savedSourceFileName,size:clip.savedSourceFileSize,lastModified:clip.savedSourceFileLastModified};
+  return sameVideoFile(prior,file);
+}
+function loopOnReimport(clip,file,sourceDuration,fps) {
+  return isSameImportedSource(clip,file)?normalizeLoopWindow(clip.loopWindow,sourceDuration,fps,clip.name):null;
 }
 
 function sourcePriority(fileName, animationName) {
@@ -1435,7 +1476,10 @@ function renderVideoFrame(video, cleanSettings = {}, animationName = "", sourceP
   context.imageSmoothingEnabled = true;
   context.imageSmoothingQuality = "high";
 
-  if (sourcePlacement) {
+  const fxFit = usesCharacterCoreMeasurement(animationName) ? computeLockedFxDrawRegions(sourcePlacement, FRAME_WIDTH, FRAME_HEIGHT) : null;
+  if (fxFit) {
+    for (const r of fxFit.regions) context.drawImage(video, r.sx, r.sy, r.sw, r.sh, r.dx, r.dy, r.dw, r.dh);
+  } else if (sourcePlacement) {
     context.drawImage(
       video,
       sourcePlacement.cropX,
@@ -1462,6 +1506,19 @@ function renderVideoFrame(video, cleanSettings = {}, animationName = "", sourceP
   // Cleanup V7 Sampled Key uses the same sampled-key, connected-background, bounded
   // dark-green shadow recovery and de-spill pipeline for both measurement and final rendering.
   cleanCharacterImageData(image, preset);
+  if (fxFit) {
+    // A source that already reaches the video edge cannot be reconstructed.
+    // Feather only the outer effect pixels; never fade the protected body.
+    const core = fxFit.core, edge = 9;
+    for(let y=0;y<FRAME_HEIGHT;y++) for(let x=0;x<FRAME_WIDTH;x++) {
+      if(x>=core.left&&x<core.right&&y>=core.top&&y<core.bottom)continue;
+      const d=Math.min(x,y,FRAME_WIDTH-1-x,FRAME_HEIGHT-1-y);
+      if(d>=edge)continue;
+      const at=(y*FRAME_WIDTH+x)*4;
+      image.data[at+3]=Math.round(image.data[at+3]*Math.max(0,Math.min(1,(d-2)/(edge-2))));
+      if(!image.data[at+3])image.data[at]=image.data[at+1]=image.data[at+2]=0;
+    }
+  }
   context.putImageData(image, 0, 0);
   return canvas.toDataURL("image/png");
 }
@@ -1564,7 +1621,14 @@ async function measureSourceCharacter(
   masterProfile = null,
 ) {
   const targetFrames = Math.max(1, Math.round(Number(clip.targetFrames) || framesFor(clip)));
-  const times = measurementTimesFor(duration, targetFrames, 12, clip.name);
+  const needsContactEnvelope=autoAnchorForAnimation(clip.name)!=="shared";
+  const count=needsContactEnvelope?Math.min(MAX_SPRITE_FRAMES,targetFrames):Math.min(12,targetFrames);
+  const times = clip.loopWindow
+    ? Array.from({length:count},(_,index)=>clipFrameTime(clip,index,count,video.duration))
+    : needsContactEnvelope
+      ? Array.from({length:count},(_,index)=>frameSampleTime(index,count,duration,clip.reversePlayback))
+      : measurementTimesFor(duration, targetFrames, 12, clip.name);
+  if(clip.loopWindow&&preservesClimbReady(clip.name))times.push(0);
   const bounds = [];
   const characterCoreMode = usesCharacterCoreMeasurement(clip.name);
   for (let index = 0; index < times.length; index += 1) {
@@ -1575,7 +1639,10 @@ async function measureSourceCharacter(
   }
   return selectCharacterMeasurementBounds(bounds, clip.name, {
     sourceHeight: Math.max(1, Number(video.videoHeight) || FRAME_HEIGHT),
+    sourceWidth: Math.max(1, Number(video.videoWidth) || FRAME_WIDTH),
     referenceHeightRatio: Number(masterProfile?.referenceHeightRatio) || 0,
+    referenceWidthRatio: Number(masterProfile?.referenceWidthRatio) || 0,
+    lockedFxReference: masterProfile?.lockedReference===true,
   });
 }
 
@@ -1608,6 +1675,73 @@ async function calibrateCharacterMaster(clip, onProgress = () => {}) {
   }
 }
 
+function clipFrameTime(clip,index,count,sourceDuration) {
+  const window=normalizeLoopWindow(clip.loopWindow,sourceDuration,Number(clip.targetFps),clip.name);
+  return window?loopSampleTime(index,count,window,clip.reversePlayback):frameSampleTime(index,count,Math.min(Number(clip.duration)||sourceDuration,sourceDuration),clip.reversePlayback);
+}
+
+async function detectVideoLoop(clip,onProgress) {
+  const loaded=await loadVideo(clip.sourceFile);
+  try {
+    const video=loaded.video;
+    await new Promise(resolve=>video.readyState>=2?resolve():video.addEventListener("loadeddata",resolve,{once:true}));
+    const duration=video.duration;
+    if(duration<.75||duration>12)throw new Error("Auto Loop supports 0.75–12s sources. Select a manual range for other lengths.");
+    const count=Math.min(144,Math.floor(duration*24));
+    const canvas=document.createElement("canvas");canvas.width=96;canvas.height=54;
+    const ctx=canvas.getContext("2d",{willReadFrequently:true});
+    const times=[],frames=[];
+    await seekVideo(video,0);
+    const key=resolveVideoBackgroundKey(video,clip.clean??defaultClean(clip.name),clip.sourceKeyColor);
+    for(let i=0;i<count;i++){
+      const time=i*duration/count; await seekVideo(video,time);
+      ctx.drawImage(video,0,0,96,54);
+      const d=ctx.getImageData(0,0,96,54).data, feature=new Float32Array(96*54*3);
+      for(let p=0,j=0;p<d.length;p+=4,j+=3){
+        const dist=key?Math.hypot(d[p]-key.red,d[p+1]-key.green,d[p+2]-key.blue):255;
+        const weight=key?Math.max(0,Math.min(1,(dist-18)/42)):1;
+        feature[j]=d[p]/255*weight;feature[j+1]=d[p+1]/255*weight;feature[j+2]=d[p+2]/255*weight;
+      }
+      times.push(time);frames.push(feature);
+      onProgress?.(Math.round((i+1)/count*90),"Analysing motion and pose");
+    }
+    onProgress?.(94,"Comparing loop seams");
+    return findSeamlessLoop(frames,times,duration,Number(clip.targetFps),clip.name);
+  } finally {URL.revokeObjectURL(loaded.url);}
+}
+async function captureLoopPreview(clip) {
+  const loaded=await loadVideo(clip.sourceFile);
+  try{
+    const video=loaded.video;
+    await new Promise(resolve=>video.readyState>=2?resolve():video.addEventListener("loadeddata",resolve,{once:true}));
+    const c=document.createElement("canvas");c.width=320;c.height=Math.max(1,Math.round(320*video.videoHeight/video.videoWidth));
+    const ctx=c.getContext("2d"),frames=[];
+    for(let i=0;i<clip.targetFrames;i++){
+      await seekVideo(video,clipFrameTime(clip,i,clip.targetFrames,video.duration));
+      ctx.drawImage(video,0,0,c.width,c.height);frames.push(c.toDataURL("image/jpeg",.82));
+    }
+    return frames;
+  }finally{URL.revokeObjectURL(loaded.url);}
+}
+
+async function appearanceSampleTimes(video, clip, times, keyColor) {
+  if (clip.name!=="appear" || times.length<4 || !keyColor) return times;
+  const canvas=document.createElement("canvas");canvas.width=96;canvas.height=54;
+  const ctx=canvas.getContext("2d",{willReadFrequently:true});
+  const scores=[];
+  for(const t of [times[0],times[1],times[2],times[times.length-1]]) {
+    await seekVideo(video,t);
+    ctx.drawImage(video,0,0,96,54);
+    const data=ctx.getImageData(0,0,96,54).data;
+    let material=0;
+    for(let i=0;i<data.length;i+=4) {
+      if(Math.hypot(data[i]-keyColor.red,data[i+1]-keyColor.green,data[i+2]-keyColor.blue)>85)material++;
+    }
+    scores.push(material/(96*54));
+  }
+  return suppressAppearLead(clip.name,scores) ? [times[1],...times.slice(1)] : times;
+}
+
 async function sampleVideo(clip, onProgress = () => {}, standardizationProfile = null) {
   onProgress(2, "Loading video");
   const loaded = await loadVideo(clip.sourceFile);
@@ -1617,13 +1751,14 @@ async function sampleVideo(clip, onProgress = () => {}, standardizationProfile =
     await new Promise((resolve) => video.readyState >= 2 ? resolve() : video.addEventListener("loadeddata", resolve, { once: true }));
     onProgress(10, "Video ready");
     const duration = Math.max(0.01, Math.min(clip.duration, video.duration));
-    const lastTime = Math.max(0, duration - 0.001);
     const targetFrames = Math.max(1, Math.round(Number(clip.targetFrames) || framesFor(clip)));
     if (targetFrames > MAX_SPRITE_FRAMES) throw new Error("Target requires " + targetFrames + " frames; reduce duration/FPS to 64 frames or less.");
 
-    const sampleTimes = Array.from({ length: targetFrames }, (_, index) => targetFrames === 1 ? 0 : index / (targetFrames - 1) * lastTime);
+    if(clip.loopWindow&&!normalizeLoopWindow(clip.loopWindow,video.duration,Number(clip.targetFps),clip.name))throw new Error("Invalid loop window. Adjust the range in Timing & frames.");
+    let sampleTimes = Array.from({ length: targetFrames }, (_, index) => clipFrameTime(clip,index,targetFrames,video.duration));
     await seekVideo(video, sampleTimes[0] ?? 0);
     const keyColor = resolveVideoBackgroundKey(video, clip.clean ?? defaultClean(clip.name), clip.sourceKeyColor);
+    sampleTimes = await appearanceSampleTimes(video, clip, sampleTimes, keyColor);
     onProgress(12, "Cleanup V7 Sampled Key · measuring cleaned silhouette");
     const subjectBounds = await measureSourceCharacter(
       video,
@@ -1633,14 +1768,19 @@ async function sampleVideo(clip, onProgress = () => {}, standardizationProfile =
       onProgress,
       12,
       34,
-      standardizationProfile?.master ?? null,
+      standardizationProfile?.placementMode==="locked-reference"
+        ? createLockedReferenceMaster(standardizationProfile.lockedReference)
+        : standardizationProfile?.master ?? null,
     );
 
     const sourceWidth = Math.max(1, Number(video.videoWidth) || FRAME_WIDTH);
     const sourceHeight = Math.max(1, Number(video.videoHeight) || FRAME_HEIGHT);
     const standardizationEnabled = standardizationProfile?.enabled !== false;
     const referenceAnimation = standardizationProfile?.referenceAnimation || CHARACTER_STANDARDIZATION_DEFAULTS.referenceAnimation;
-    let characterMaster = standardizationProfile?.master ?? null;
+    const lockedMode = standardizationProfile?.placementMode === "locked-reference";
+    const lockedReference = normalizeLockedReference(standardizationProfile?.lockedReference);
+    let characterMaster = lockedMode ? createLockedReferenceMaster(lockedReference) : standardizationProfile?.master ?? null;
+    if (lockedMode && !characterMaster) throw new Error("Select and apply an Idle reference border first.");
     if (standardizationEnabled && !characterMaster && clip.name === referenceAnimation && subjectBounds) {
       characterMaster = createCharacterMasterProfile(
         subjectBounds,
@@ -1657,7 +1797,9 @@ async function sampleVideo(clip, onProgress = () => {}, standardizationProfile =
       ? standardizationProfile?.placementPairReferences?.[placementReferenceName]
       : null;
     const lockedNormalizedSourceScale = normalizedPlacementScale(placementReference, FRAME_HEIGHT);
-    const sourcePlacement = standardizationEnabled && characterMaster
+    const sourcePlacement = lockedMode
+      ? computeLockedAnimationPlacement(lockedReference, sourceWidth, sourceHeight, FRAME_WIDTH, FRAME_HEIGHT, clip.clean, subjectBounds, clip.name)
+      : standardizationEnabled && characterMaster
       ? computeStandardizedSourcePlacement(
         subjectBounds,
         sourceWidth,
@@ -1676,6 +1818,7 @@ async function sampleVideo(clip, onProgress = () => {}, standardizationProfile =
         FRAME_HEIGHT,
       );
 
+    if (lockedMode && !sourcePlacement) throw new Error("Source framing does not match the locked reference. Adjust this animation border, use matching source framing or Auto Fit.");
     const sampledFrames = [];
     for (let index = 0; index < sampleTimes.length; index += 1) {
       await seekVideo(video, sampleTimes[index]);
@@ -1683,6 +1826,10 @@ async function sampleVideo(clip, onProgress = () => {}, standardizationProfile =
       onProgress(36 + Math.round(((index + 1) / targetFrames) * 52), `Sampling frame ${index + 1}/${targetFrames}`);
     }
 
+    let readyFrame=null;
+    if(clip.loopWindow&&preservesClimbReady(clip.name)){
+      await seekVideo(video,0);readyFrame=renderVideoFrame(video,clip.clean??defaultClean(clip.name),clip.name,sourcePlacement,keyColor);
+    }
     if (sourcePlacement) {
       const mode = sourcePlacement.standardized ? "Master-scale" : "Source-fit";
       onProgress(89, `${mode} ${sourcePlacement.scale.toFixed(3)}× · clean-before-measure`);
@@ -1694,6 +1841,7 @@ async function sampleVideo(clip, onProgress = () => {}, standardizationProfile =
       const deviation = characterScaleDeviation(sourcePlacement, characterMaster, sourceHeight, FRAME_HEIGHT);
       return {
         frames: sampledFrames,
+        readyFrame,
         subjectFit: {
           ...sourcePlacement,
           scaleDeviation: deviation,
@@ -1710,12 +1858,15 @@ async function sampleVideo(clip, onProgress = () => {}, standardizationProfile =
           pairScaleLocked: Boolean(sourcePlacement.pairScaleLocked),
           placementReference: sourcePlacement.pairScaleLocked ? placementReferenceName : null,
           safetyLimited: Boolean(sourcePlacement.safetyLimited),
+          lockedReference: Boolean(sourcePlacement.lockedReference),
+          lockedOverflow: Boolean(sourcePlacement.lockedOverflow),
         },
       };
     }
 
-    const normalized = await normalizeSampledCharacterFrames(sampledFrames, onProgress);
-    return { ...normalized, sourcePlacement, sourceKeyColor: keyColor, sourceBounds: subjectBounds, characterMaster: null };
+    const normalized = await normalizeSampledCharacterFrames(readyFrame?[...sampledFrames,readyFrame]:sampledFrames, onProgress);
+    if(readyFrame)readyFrame=normalized.frames.pop();
+    return { ...normalized, readyFrame, sourcePlacement, sourceKeyColor: keyColor, sourceBounds: subjectBounds, characterMaster: null };
   } finally {
     URL.revokeObjectURL(loaded.url);
   }
@@ -1732,11 +1883,15 @@ async function sampleCleanupPreviewFrame(clip, frameIndex = 0) {
     const targetFrames = Math.max(1, Math.round(Number(clip.frameCount || clip.frames?.length || clip.targetFrames) || framesFor(clip)));
     const safeFrameIndex = Math.max(0, Math.min(targetFrames - 1, Math.round(Number(frameIndex) || 0)));
     const duration = Math.max(0.01, Math.min(Number(clip.duration) || video.duration, video.duration));
-    const lastTime = Math.max(0, duration - 0.001);
-    const time = targetFrames === 1 ? 0 : (safeFrameIndex / (targetFrames - 1)) * lastTime;
-    await seekVideo(video, time);
-
+    let time = clipFrameTime(clip,safeFrameIndex,targetFrames,video.duration);
+    // Estimate at the same initial frame as sampling, not the scrubbed frame.
+    await seekVideo(video, clipFrameTime(clip,0,targetFrames,video.duration));
     const keyColor = resolveVideoBackgroundKey(video, clean, clip.sourceKeyColor);
+    if(safeFrameIndex===0 && clip.name==="appear") {
+      const times=Array.from({length:targetFrames},(_,i)=>clipFrameTime(clip,i,targetFrames,video.duration));
+      time=(await appearanceSampleTimes(video,clip,times,keyColor))[0];
+    }
+    await seekVideo(video,time);
     const sourceWidth = Math.max(1, Number(video.videoWidth) || FRAME_WIDTH);
     const sourceHeight = Math.max(1, Number(video.videoHeight) || FRAME_HEIGHT);
     const fallbackPlacement = computeSourceCropPlacement(
@@ -1746,7 +1901,11 @@ async function sampleCleanupPreviewFrame(clip, frameIndex = 0) {
       FRAME_WIDTH,
       FRAME_HEIGHT,
     );
-    const sourcePlacement = clip.sourcePlacement ?? fallbackPlacement;
+    const lockedMode=clip.standardizationProfile?.placementMode==="locked-reference";
+    const sourcePlacement = lockedMode
+      ? computeLockedAnimationPlacement(clip.standardizationProfile.lockedReference,sourceWidth,sourceHeight,FRAME_WIDTH,FRAME_HEIGHT,clean,null,clip.name)
+      : clip.sourcePlacement ?? fallbackPlacement;
+    if (lockedMode && !sourcePlacement) throw new Error("Source does not match the locked Idle reference.");
     return renderVideoFrame(video, clean, clip.name, sourcePlacement, keyColor);
   } finally {
     URL.revokeObjectURL(loaded.url);
@@ -1755,11 +1914,20 @@ async function sampleCleanupPreviewFrame(clip, frameIndex = 0) {
 
 async function sampleAndCompose(clip, onProgress = () => {}, standardizationProfile = null) {
   const sampled = await sampleVideo(clip, onProgress, standardizationProfile);
+  // Locked offsets are baked in source placement. Auto Fit's authored
+  // transform must be baked exactly once in both Apply and batch sampling.
+  const transform={scale:Number(clip.clean?.scale??1),offsetX:Number(clip.clean?.offsetX??0),offsetY:Number(clip.clean?.offsetY??0)};
+  const needsTransform=standardizationProfile?.placementMode!=="locked-reference" && (Math.abs(transform.scale-1)>0.0001||Math.abs(transform.offsetX)>0.0001||Math.abs(transform.offsetY)>0.0001);
+  if(needsTransform) {
+    sampled.frames=await Promise.all(sampled.frames.map(frame=>transformFrame(frame,transform)));
+    if(sampled.readyFrame)sampled.readyFrame=await transformFrame(sampled.readyFrame,transform);
+  }
+  sampled.cleanupDirty=false;
   onProgress(92, "Composing sprite sheet");
-  const blob = await composeSheet(sampled.frames);
+  const blob = await composeSheet(sheetFrames(sampled));
   if (!blob) throw new Error("Unable to compose sampled frames.");
   onProgress(100, "Ready");
-  const grid = gridFor(sampled.frames.length);
+  const grid = gridFor(sheetFrames(sampled).length);
   return {
     ...sampled,
     targetFrames: sampled.frames.length,
@@ -1816,7 +1984,7 @@ async function findAlphaBottom(dataUrl) {
   return bottom;
 }
 
-async function qaFrameDataUrl(dataUrl, mode) {
+async function qaFrameDataUrl(dataUrl, mode, keyColor) {
   if (!dataUrl || !["alpha", "spill"].includes(mode)) return dataUrl;
   const image = await loadImage(dataUrl);
   const canvas = document.createElement("canvas");
@@ -1826,6 +1994,7 @@ async function qaFrameDataUrl(dataUrl, mode) {
   context.drawImage(image, 0, 0, FRAME_WIDTH, FRAME_HEIGHT);
   const frame = context.getImageData(0, 0, FRAME_WIDTH, FRAME_HEIGHT);
   const pixels = frame.data;
+  const sourceAlpha=mode==="spill"?Uint8Array.from({length:pixels.length/4},(_,p)=>pixels[p*4+3]):null;
 
   for (let index = 0; index < pixels.length; index += 4) {
     const red = pixels[index];
@@ -1840,7 +2009,9 @@ async function qaFrameDataUrl(dataUrl, mode) {
       continue;
     }
 
-    const spill = alpha > 0 && green - Math.max(red, blue) > 4;
+    const p=index/4,x=p%FRAME_WIDTH,y=Math.floor(p/FRAME_WIDTH);
+    const nearTransparent=Boolean(sourceAlpha&&((x>0&&sourceAlpha[p-1]<=20)||(x<FRAME_WIDTH-1&&sourceAlpha[p+1]<=20)||(y>0&&sourceAlpha[p-FRAME_WIDTH]<=20)||(y<FRAME_HEIGHT-1&&sourceAlpha[p+FRAME_WIDTH]<=20)));
+    const spill = isSampledKeySpill(red, green, blue, alpha, keyColor, nearTransparent);
     if (spill) {
       pixels[index] = 255;
       pixels[index + 1] = 0;
@@ -1868,13 +2039,13 @@ function buildCharacterJson(clips, project, audioAvailableNames = null, thumbnai
   }]));
 
   if (clips.climb_up.sheet) {
-    animations.climb_ready = { sprite: "climb_up", frames: [0], loop: false, fps: 1 };
+    animations.climb_ready = { sprite: "climb_up", frames: [climbReadyFrameIndex(clips.climb_up)], loop: false, fps: 1 };
   }
   if (clips.climb_up_left?.sheet) {
-    animations.climb_ready_left = { sprite: "climb_up_left", frames: [0], loop: false, fps: 1 };
+    animations.climb_ready_left = { sprite: "climb_up_left", frames: [climbReadyFrameIndex(clips.climb_up_left)], loop: false, fps: 1 };
   }
   if (clips.climb_up_right?.sheet) {
-    animations.climb_ready_right = { sprite: "climb_up_right", frames: [0], loop: false, fps: 1 };
+    animations.climb_ready_right = { sprite: "climb_up_right", frames: [climbReadyFrameIndex(clips.climb_up_right)], loop: false, fps: 1 };
   }
 
   const audioEnabled = usable.filter((clip) => {
@@ -2043,9 +2214,26 @@ function buildCharacterJson(clips, project, audioAvailableNames = null, thumbnai
 
 function App() {
   const [studioMode, setStudioMode] = useState("character");
+  const wizardAvailable = studioWizardAvailable(import.meta.env, creatorPortalUrl);
+  const [wizardV2,setWizardV2] = useState(()=>studioWizardInitial(import.meta.env,creatorPortalUrl,window.location.search));
+  const [wizardCheck,setWizardCheck] = useState(null);
+  const [wizardPreflightBusy,setWizardPreflightBusy] = useState(false);
+  const wizardBusyRef=useRef(false);
+  const wizardKeyRef=useRef("");
   const [locale, setLocale] = useState(() => readStudioLocale());
-  const savedSnapshot = loadProjectLocal();
+  const savedSnapshot = useMemo(()=>loadProjectLocal(),[]);
   const [step, setStepState] = useState(0);
+  const [recoveryReady,setRecoveryReady]=useState(false);
+  const [recoveryStatus,setRecoveryStatus]=useState("restoring");
+  const [recoveryError,setRecoveryError]=useState("");
+  const recoverySessionRef=useRef(savedSnapshot?.recoverySessionId??createRecoverySessionId());
+  const recoveryWriteAllowedRef=useRef(true);
+  const pendingResumeValidation=useRef(false);
+  const recoveryWriterRef=useRef(null);
+  if(!recoveryWriterRef.current)recoveryWriterRef.current=createCheckpointWriter(undefined,(status,detail)=>{
+    setRecoveryStatus(status);
+    setRecoveryError(status==="error"?String(detail?.message??"Local checkpoint save failed"):"");
+  });
   const [project, setProject] = useState(() => savedSnapshot?.project ?? defaultProject());
   const [clips, setClips] = useState(() => savedSnapshot ? applyProjectSnapshot(savedSnapshot, initialClips()) : initialClips());
   const [activeName, setActiveName] = useState("idle");
@@ -2053,7 +2241,7 @@ function App() {
   const [animationLoad, setAnimationLoad] = useState({ name: "", percent: 0, phase: "Idle", active: false });
   const [toast, setToast] = useState("");
   const [message, setMessage] = useState(() => savedSnapshot
-    ? "Loaded the last local Character Project. Source videos must be re-imported after a browser restart. Timing profiles use duration-driven Character/3 framing."
+    ? "Loading last Character Project and checking the local working checkpoint."
     : "Create a Character Project or import the " + SOURCE_ANIMATION_COUNT + " source videos. Progress: 0/" + SOURCE_ANIMATION_COUNT + " sources, 0/" + SOURCE_ANIMATION_COUNT + " sheets.");
   const [creatorCloudSession, setCreatorCloudSession] = useState(null);
   const [creatorCloudVerifiedAt, setCreatorCloudVerifiedAt] = useState(0);
@@ -2102,9 +2290,18 @@ function App() {
     const issues = [];
     if (standardSourceCount !== SOURCE_ANIMATION_COUNT) issues.push("Standard source videos are incomplete (" + standardSourceCount + "/" + SOURCE_ANIMATION_COUNT + ").");
     const standardization = { ...defaultCharacterStandardization(), ...(project.standardizationProfile ?? {}) };
+    if (standardization.placementMode === "locked-reference") {
+      if (!normalizeLockedReference(standardization.lockedReference)) issues.push("Locked Idle reference is missing or invalid.");
+      for (const [name,clip] of Object.entries(clips)) {
+        if (!clip.frames.length) continue;
+        if (!clip.sourcePlacement?.lockedReference) issues.push(labelFor(name) + " needs re-sampling with the locked reference.");
+        if (clip.sourcePlacement?.lockedOverflow) issues.push(labelFor(name) + " exceeds the locked canvas; enlarge the reference border or adjust its offset and re-sample.");
+      }
+    }
     if (standardization.enabled !== false && sampledCount > 0 && !standardization.master) {
       issues.push("Character master scale is not calibrated. Re-sample Idle or run Apply Cleanup V7 Sampled Key to all.");
     }
+    for (const [name,clip] of Object.entries(clips)) if(clip.cleanupDirty && clip.frames.length) issues.push(labelFor(name)+" has unapplied cleanup settings.");
     for (const name of ANIMATION_NAMES) {
       const clip = clips[name];
       if (!clip.sourceFile) issues.push(labelFor(name) + " source is missing.");
@@ -2115,7 +2312,7 @@ function App() {
       if (clip.targetFrames > MAX_SPRITE_FRAMES) issues.push(labelFor(name) + " exceeds the 64-frame Studio limit.");
       if (!clip.sheet) issues.push(labelFor(name) + " sheet has not been composed.");
       else {
-        const expectedGrid = gridFor(clip.targetFrames);
+        const expectedGrid = gridFor(clip.targetFrames+(clip.readyFrame?1:0));
         if (clip.sheet.columns !== expectedGrid.columns || clip.sheet.rows !== expectedGrid.rows) issues.push(labelFor(name) + " sheet grid does not match its frame count.");
       }
     }
@@ -2130,6 +2327,11 @@ function App() {
       if (!SUPPORTED_PLAYBACK_FPS.includes(Number(clip.targetFps))) issues.push(labelFor(name) + " FPS must be 8, 12, or 16.");
       if (clip.targetFrames > MAX_SPRITE_FRAMES) issues.push(labelFor(name) + " exceeds the 64-frame Studio limit.");
     }
+    for(const [name,clip] of Object.entries(clips)) {
+      if(clip.loopWindow&&(!normalizeLoopWindow(clip.loopWindow,clip.sourceDuration,Number(clip.targetFps),name)
+        || (preservesClimbReady(name)&&clip.sheet&&!clip.readyFrame)))
+        issues.push(labelFor(name)+" loop window or preserved ready pose requires re-sampling.");
+    }
     for (const [leftName, rightName] of [["climb_up_left", "climb_up_right"], ["climb_down_left", "climb_down_right"]]) {
       const left = clips[leftName];
       const right = clips[rightName];
@@ -2142,6 +2344,17 @@ function App() {
     return issues;
   }, [clips, standardSourceCount, sampledCount, project.standardizationProfile]);
   const jsonPreview = useMemo(() => JSON.stringify(buildCharacterJson(clips, project), null, 2), [clips, project]);
+  const wizardKey=wizardProjectKey(project,creatorCloudSession,creatorCloudProfile);
+  wizardKeyRef.current=wizardKey;
+  const wizardCloudState=wizardProjectCloudState({check:wizardCheck,projectKey:wizardKey,project,publisherId:creatorCloudProfile?.publisherId,cloudState:creatorCloudState});
+  const wizardChecks=wizardPublishingChecks({project,session:creatorCloudSession,profile:creatorCloudProfile,desktopBridgeAvailable:Boolean(desktopBridge),desktopEnvironment,cloudReady:creatorCloudReady,identity:marketplaceIdentity,check:wizardCheck,projectKey:wizardKey,qcIssues});
+  useEffect(()=>{
+    if(!wizardV2||step!==6||!creatorCloudSession?.accessToken||!creatorCloudProfile)return;
+    const onFocus=()=>{if(!wizardBusyRef.current)void runWizardPreflight();};
+    window.addEventListener("focus",onFocus);
+    onFocus();
+    return ()=>window.removeEventListener("focus",onFocus);
+  },[wizardV2,step,wizardKey]);
 
   useEffect(() => installStudioDomLocalization(document.getElementById("root"), locale), [locale]);
 
@@ -2150,13 +2363,75 @@ function App() {
     if (studioMode === "skill" && !skillStudio.visible) setStudioMode("character");
   }, [studioMode, spriteFx.visible, skillStudio.visible]);
 
-  useEffect(() => {
-    try {
-      saveProjectLocal(project, clips);
-    } catch {
-      // Local persistence is best-effort; explicit project export remains available.
-    }
-  }, [project, clips]);
+  // Restore bytes before any autosave; otherwise the blank initial React state
+  // can overwrite the last valid checkpoint during application startup.
+  useEffect(()=>{
+    let current=true;
+    readWorkingCheckpoint().then(result=>{
+      if(!current)return;
+      if(result&&checkpointMatchesLocal(result.header,savedSnapshot)){
+        const {header,clips:records}=result;
+        const restored=Object.fromEntries(Object.entries(records).map(([name,record])=>[name,restoreCheckpointClip(record)]));
+        const selected=Object.hasOwn(restored,header.activeName)?header.activeName:"idle";
+        const resume=recoverStep(header,restored,ANIMATION_NAMES);
+        recoverySessionRef.current=header.sessionId;
+        recoveryWriterRef.current.seed({sessionId:header.sessionId,project:header.project,clips:restored,step:resume,activeName:selected});
+        pendingResumeValidation.current=true;
+        setProject(header.project);setClips(restored);setActiveName(selected);setStepState(resume);
+        setRecoveryStatus("saved");
+        setMessage("Restored local working checkpoint. Sources, sampled frames and sheets are available.");
+      }else if(savedSnapshot){
+        setMessage("Loaded project settings. No working media checkpoint exists yet; re-import source videos once.");
+        setRecoveryStatus("idle");
+      }else setRecoveryStatus("idle");
+      setRecoveryReady(true);
+    }).catch(error=>{
+      if(!current)return;
+      // Do not replace an unreadable checkpoint with empty startup state.
+      recoveryWriteAllowedRef.current=false;
+      setRecoveryStatus("error");setRecoveryError(String(error?.message??error));
+      setMessage("Local checkpoint could not be restored. Project settings remain available.");
+      setRecoveryReady(true);
+    });
+    return ()=>{current=false;};
+  },[savedSnapshot]);
+
+  useEffect(()=>{
+    if(!recoveryReady||!pendingResumeValidation.current)return;
+    pendingResumeValidation.current=false;
+    // Reapply the current Build gate; resume must never bypass QC.
+    if(step===6&&qcIssues.length){setStepState(5);setMessage("Restored checkpoint. Review remaining QC issues before Build.");}
+  },[recoveryReady,step,qcIssues]);
+
+  function currentWorkingState(){
+    return {sessionId:recoverySessionRef.current,project,clips,step,activeName};
+  }
+  async function saveRecoveryNow(){
+    if(!recoveryReady)return false;
+    if(!recoveryWriteAllowedRef.current&&!window.confirm("The previous local checkpoint could not be read. Replace it with the current project?"))return false;
+    recoveryWriteAllowedRef.current=true;
+    try{
+      saveProjectLocal(project,clips,recoverySessionRef.current,step,activeName);
+    }catch{/* The IndexedDB checkpoint is authoritative, even if metadata storage fails. */}
+    try{await recoveryWriterRef.current.save(currentWorkingState());return true;}
+    catch{return false;}
+  }
+
+  useEffect(()=>{
+    if(!recoveryReady||!recoveryWriteAllowedRef.current)return;
+    try{saveProjectLocal(project,clips,recoverySessionRef.current,step,activeName);}catch{/* working checkpoint can still save */}
+    recoveryWriterRef.current.save({sessionId:recoverySessionRef.current,project,clips,step,activeName}).catch(()=>{});
+  },[recoveryReady,project,clips,step,activeName]);
+
+  useEffect(()=>{
+    const guard=event=>{
+      if(recoveryWriterRef.current?.isSaving()){
+        event.preventDefault();event.returnValue="";
+      }
+    };
+    window.addEventListener("beforeunload",guard);
+    return ()=>window.removeEventListener("beforeunload",guard);
+  },[]);
 
   useEffect(() => {
     if (!toast) return undefined;
@@ -2481,6 +2756,23 @@ function App() {
     return true;
   }
 
+  function removeVideoForRow(name) {
+    const clip = clips[name];
+    if (busy || animationLoad.active || !clip?.sourceFile) return;
+    if ((clip.frames.length || clip.sheet) && !window.confirm("Remove this video and its sampled frames/sheet? The original MP4 stays on disk.")) return;
+    if (clip.sourceUrl) URL.revokeObjectURL(clip.sourceUrl);
+    if (clip.sheet?.sheetUrl) URL.revokeObjectURL(clip.sheet.sheetUrl);
+    setClips((current) => ({ ...current, [name]: detachClipVideo(current[name]) }));
+    const referenceName = project.standardizationProfile?.referenceAnimation || CHARACTER_STANDARDIZATION_DEFAULTS.referenceAnimation;
+    if (name === referenceName) {
+      setProject((current) => ({
+        ...current,
+        standardizationProfile: { ...defaultCharacterStandardization(), ...(current.standardizationProfile ?? {}), master: null },
+      }));
+    }
+    setMessage("Removed " + labelFor(name) + " video from this project. Original MP4 and separate SFX were not deleted.");
+  }
+
   function removeCustomAnimation(name) {
     if (!isCustomAnimation(name) || !clips[name]) return;
     const clip = clips[name];
@@ -2502,12 +2794,19 @@ function App() {
       const confirmed = window.confirm("Start a new Character Project? Current unsaved animation sources and sheets will be cleared.");
       if (!confirmed) return;
     }
-    const nextProject = defaultProject();
+    const nextProject=defaultProject(),nextClips=initialClips();
+    recoverySessionRef.current=createRecoverySessionId();
+    recoveryWriteAllowedRef.current=true;
+    for(const clip of Object.values(clips)){
+      if(clip.sourceUrl)URL.revokeObjectURL(clip.sourceUrl);
+      if(clip.sheet?.sheetUrl)URL.revokeObjectURL(clip.sheet.sheetUrl);
+      if(clip.audio?.externalUrl)URL.revokeObjectURL(clip.audio.externalUrl);
+    }
     setProject(nextProject);
-    setClips(initialClips());
+    setClips(nextClips);
     setActiveName("idle");
     setStepState(0);
-    localStorage.removeItem(PROJECT_STORAGE_KEY);
+    try{saveProjectLocal(nextProject,nextClips,recoverySessionRef.current,0,"idle");}catch{/* working checkpoint can still save */}
     setMessage("New Character Project created. Define the identity, then import animation sources.");
   }
 
@@ -2572,7 +2871,9 @@ function App() {
   }
 
   async function saveProject() {
-    const snapshot = saveProjectLocal(project, clips);
+    const recovered=await saveRecoveryNow();
+    const snapshot=projectSnapshot(project,clips);
+    if(!recovered){setMessage("Local working checkpoint save failed. Retry Save checkpoint before closing Studio.");return;}
     const projectFileName = project.id.replace(/[^a-z0-9._+-]+/gi, "-") + ".ocp-project.json";
     if (desktopBridge) {
       setDesktopActionBusy("project");
@@ -2580,7 +2881,7 @@ function App() {
         const result = await saveProjectToDesktop(JSON.stringify(snapshot, null, 2), projectFileName, desktopBridge);
         if (result?.status === "saved") {
           await refreshDesktopEnvironment();
-          setMessage("Project saved locally and to OCP Desktop workspace " + result.workspaceName + " as " + result.fileName + ". Source video files are not embedded.");
+          setMessage("Project saved locally and to OCP Desktop workspace " + result.workspaceName + " as " + result.fileName + ". Working media is saved in the local checkpoint; the exported JSON contains settings only.");
           return;
         }
         setMessage("Project remains saved in browser storage; Desktop workspace selection was cancelled.");
@@ -2592,7 +2893,7 @@ function App() {
         setDesktopActionBusy("");
       }
     }
-    setMessage("Project saved locally at " + new Date(snapshot.savedAt).toLocaleTimeString() + ". Source video files are not embedded.");
+    setMessage("Working checkpoint saved locally at "+new Date(snapshot.savedAt).toLocaleTimeString()+".");
   }
 
   async function exportProjectFile() {
@@ -2631,11 +2932,19 @@ function App() {
         if (!snapshot?.project?.id || !snapshot.project?.version || !snapshot.project?.name) {
           throw new Error("Invalid OCP Character Project file.");
         }
+        if((sourceCount||readyCount)&&!window.confirm("Open a different project file? This replaces the active local working checkpoint. Export or finish the current project first if needed.")) return;
+        const nextClips=applyProjectSnapshot(snapshot,initialClips());
+        recoverySessionRef.current=createRecoverySessionId();recoveryWriteAllowedRef.current=true;
+        for(const clip of Object.values(clips)){
+          if(clip.sourceUrl)URL.revokeObjectURL(clip.sourceUrl);
+          if(clip.sheet?.sheetUrl)URL.revokeObjectURL(clip.sheet.sheetUrl);
+          if(clip.audio?.externalUrl)URL.revokeObjectURL(clip.audio.externalUrl);
+        }
         setProject(snapshot.project);
-        setClips((current) => applyProjectSnapshot(snapshot, current));
+        setClips(nextClips);
         setActiveName("idle");
         setStepState(0);
-        saveProjectLocal(snapshot.project, applyProjectSnapshot(snapshot, initialClips()));
+        saveProjectLocal(snapshot.project,nextClips,recoverySessionRef.current,0,"idle");
         setMessage("Character Project imported. Re-import the source videos to continue processing.");
       } catch (error) {
         setMessage(error instanceof Error ? error.message : "Unable to import Character Project.");
@@ -2645,16 +2954,48 @@ function App() {
     reader.readAsText(file);
   }
 
+  function applyLoopWindow(raw, fps=active.targetFps, name=activeName) {
+    const clip=clips[name];
+    if(!clip?.sourceFile)return;
+    let edited;
+    try {edited=editLoopClip(clip,raw,fps);}catch(error){setMessage(error.message);return;}
+    const pairName=name==="climb_up"?"climb_down":name==="climb_down"?"climb_up":null;
+    const pair=pairName?clips[pairName]:null;
+    const matched=pair?.sourceFile&&sameVideoFile(clip.sourceFile,pair.sourceFile)
+      &&(name==="climb_down"?clip.reversePlayback:pair.reversePlayback);
+    let paired=null;
+    try{if(matched)paired=editLoopClip(pair,edited.loopWindow,fps);}catch(error){setMessage(error.message);return;}
+    for(const before of [clip,paired?pair:null])if(before?.sheet?.sheetUrl)URL.revokeObjectURL(before.sheet.sheetUrl);
+    setClips(current=>({...current,[name]:edited,...(paired?{[pairName]:paired}:{})}));
+    setMessage(edited.loopWindow?"Loop range applied. Sample selected"+(paired?" and its linked reverse animation.":"."):"Full source timing restored. Re-sample this animation.");
+  }
+
+  async function autoDetectLoop() {
+    if(busy||!active.sourceFile||!active.loop)return;
+    setBusy(true);setAnimationProgress(activeName,0,"Detecting seamless loop");
+    try {
+      const result=await detectVideoLoop(active,(percent,phase)=>setAnimationProgress(activeName,percent,phase,true));
+      if(result){applyLoopWindow(result);setAnimationProgress(activeName,100,"Loop candidate detected");}
+      else{setAnimationProgress(activeName,100,"No reliable loop found");setMessage("No reliable seamless loop detected. Keep the current timing or choose a manual range.");}
+    }catch(error){setMessage(error.message);setAnimationProgress(activeName,100,"Loop detection failed");}
+    finally{setBusy(false);}
+  }
+
   function updateActive(field, value) {
+    if(busy)return;
+    if(active.loopWindow && field==="targetFps"){applyLoopWindow(active.loopWindow,Number(value));return;}
+    if(active.loopWindow && field==="duration"){setMessage("Edit Loop Start / End to change the selected range.");return;}
     setClips((current) => {
       const clip = current[activeName];
       const numericValue = ["targetFps", "duration"].includes(field) ? Number(value) : value;
       const next = { ...clip, [field]: numericValue };
-      if (field === "duration" || field === "targetFps") {
+      if(field==="duration"){next.loopBatchMode="manual-full";next.loopBatchWarning="";}
+      if (field === "duration" || field === "targetFps" || field === "reversePlayback") {
         const safeDuration = Math.max(0.01, Math.min(Number(next.duration) || 0.01, clip.sourceDuration || Number(next.duration) || 0.01));
         next.duration = safeDuration;
         next.targetFrames = framesFor({ duration: safeDuration, fps: Number(next.targetFps) || 8 });
         next.frames = [];
+        next.readyFrame=null;
         next.sheet = null;
         next.status = clip.sourceFile ? "imported" : "missing";
         next.warning = next.targetFrames > MAX_SPRITE_FRAMES
@@ -2824,6 +3165,24 @@ function App() {
     setMessage("Applied recommended SFX defaults: action/emotion clips use source-video audio; Idle, Think, Speak, and Sleep stay silent. Existing attached WAV/OGG files were preserved.");
   }
 
+  function reuseClimbUpForDown() {
+    if (busy || !clips.climb_up?.sourceFile) return;
+    const sourceUrl = URL.createObjectURL(clips.climb_up.sourceFile);
+    let reused;
+    try {
+      reused = reuseClimbUpSource(clips.climb_up, clips.climb_down, sourceUrl);
+    } catch (error) {
+      URL.revokeObjectURL(sourceUrl);
+      setMessage(error.message);
+      return;
+    }
+    if (clips.climb_down.sourceUrl) URL.revokeObjectURL(clips.climb_down.sourceUrl);
+    if (clips.climb_down.sheet?.sheetUrl) URL.revokeObjectURL(clips.climb_down.sheet.sheetUrl);
+    setClips((current) => ({ ...current, climb_down: reused }));
+    setActiveName("climb_down");
+    setMessage("Climb Down now reuses Climb Up with reverse frame order. Sample and preview the result; source audio is not reversed.");
+  }
+
   async function importVideos(event) {
     const files = [...event.target.files].filter((file) => file.type.startsWith("video/") || file.name.toLowerCase().endsWith(".mp4"));
     if (!files.length) {
@@ -2848,8 +3207,10 @@ function App() {
             const loaded = await loadVideo(file);
             if (updates[name]) errors.push(updates[name].sourceFile.name + " (duplicate " + name + ", replaced by " + file.name + ")");
             const profile = animationProfileFor(name);
-            const duration = Math.min(profile.duration, loaded.video.duration);
             const targetFps = SUPPORTED_PLAYBACK_FPS.includes(Number(clips[name].targetFps)) ? Number(clips[name].targetFps) : profile.fps;
+            const window=loopOnReimport(clips[name],file,loaded.video.duration,targetFps);
+            const keptManual=isSameImportedSource(clips[name],file)&&clips[name].loopBatchMode==="manual-full";
+            const duration=window?window.end-window.start:Math.min(keptManual?clips[name].duration:profile.duration,loaded.video.duration);
             const targetFrames = framesFor({ duration, fps: targetFps });
             const currentAudio = clips[name].audio ?? defaultAudio(name);
             const autoAudio = (!currentAudio.reviewed && !currentAudio.externalFile)
@@ -2857,6 +3218,8 @@ function App() {
               : currentAudio;
             updates[name] = {
               ...clips[name],
+              reversePlayback: false,
+              loopWindow:window,loopBatchMode:keptManual?"manual-full":null,loopBatchWarning:"",fullDuration:window?(clips[name].fullDuration||Math.min(profile.duration,loaded.video.duration)):null,readyFrame:null,
               sourceFile: file,
               sourceUrl: loaded.url,
               sourceDuration: loaded.video.duration,
@@ -2926,8 +3289,10 @@ function App() {
         const clip = current[name];
         if (clip.sourceUrl) URL.revokeObjectURL(clip.sourceUrl);
         if (clip.sheet?.sheetUrl) URL.revokeObjectURL(clip.sheet.sheetUrl);
-        const duration = Math.min(profile.duration, loaded.video.duration);
         const targetFps = SUPPORTED_PLAYBACK_FPS.includes(Number(clip.targetFps)) ? Number(clip.targetFps) : profile.fps;
+        const window=loopOnReimport(clip,file,loaded.video.duration,targetFps);
+        const keptManual=isSameImportedSource(clip,file)&&clip.loopBatchMode==="manual-full";
+        const duration=window?window.end-window.start:Math.min(keptManual?clip.duration:profile.duration,loaded.video.duration);
         const targetFrames = framesFor({ duration, fps: targetFps });
         const currentAudio = clip.audio ?? defaultAudio(name);
         const audio = (!currentAudio.reviewed && !currentAudio.externalFile)
@@ -2937,6 +3302,8 @@ function App() {
           ...current,
           [name]: {
             ...clip,
+            reversePlayback: false,
+            loopWindow:window,loopBatchMode:keptManual?"manual-full":null,loopBatchWarning:"",fullDuration:window?(clip.fullDuration||Math.min(profile.duration,loaded.video.duration)):null,readyFrame:null,
             sourceFile: file,
             sourceUrl: loaded.url,
             sourceDuration: loaded.video.duration,
@@ -2988,7 +3355,7 @@ function App() {
       };
       const referenceName = standardization.referenceAnimation || CHARACTER_STANDARDIZATION_DEFAULTS.referenceAnimation;
 
-      if (standardization.enabled !== false && !standardization.master && activeName !== referenceName) {
+      if (standardization.placementMode !== "locked-reference" && standardization.enabled !== false && !standardization.master && activeName !== referenceName) {
         const referenceClip = clips[referenceName];
         if (referenceClip?.sourceFile) {
           setAnimationProgress(activeName, 2, "Calibrating character master scale");
@@ -3017,14 +3384,16 @@ function App() {
         }));
       }
 
-      const warning = sampled.standardizationMetrics?.safetyLimited
+      const warning = sampled.standardizationMetrics?.lockedOverflow
+        ? "Pose exceeds the locked canvas; expand the reference border or adjust the clip offset."
+        : sampled.standardizationMetrics?.safetyLimited
         ? "Pose exceeds the 512px consistency envelope; a safety scale limit was applied."
         : "";
       setClips((current) => ({
         ...current,
         [activeName]: { ...current[activeName], ...sampled, status: "ready", warning },
       }));
-      const grid = gridFor(sampled.frames.length);
+      const grid = gridFor(sheetFrames(sampled).length);
       const standardized = sampled.sourcePlacement?.standardized ? " · master-scale standardized" : "";
       setMessage("Sampled and composed " + activeName + " as " + grid.columns + "x" + grid.rows + " / " + sampled.frames.length + " frames @ " + active.targetFps + " FPS" + standardized + ".");
       setStepState(3);
@@ -3034,7 +3403,8 @@ function App() {
     } finally { setBusy(false); }
   }
 
-  async function sampleAllImported() {
+  async function sampleAllImported(autoLoop=false) {
+    if(busy)return;
     let names = animationNamesForClips(clips).filter((name) => clips[name].sourceFile);
     if (!names.length) { setMessage("Import MP4 files before sampling the batch."); return; }
     let batchStandardization = {
@@ -3047,30 +3417,33 @@ function App() {
       names = names.filter((name) => name !== "drag_hold" && name !== "drag_release");
       names.push("drag_hold", "drag_release");
     }
-    setClips((current) => {
-      const next = { ...current };
-      for (const name of names) {
-        const clip = current[name];
-        const currentAudio = clip.audio ?? defaultAudio(name);
-        if (currentAudio.reviewed || currentAudio.externalFile) continue;
-        next[name] = {
-          ...clip,
-          audio: { ...currentAudio, mode: recommendedSfxMode(name, true), origin: "recommended" }
-        };
-      }
-      return next;
-    });
+    let workingClips={...clips};
+    for(const name of names){
+      const clip=workingClips[name],currentAudio=clip.audio??defaultAudio(name);
+      if(!currentAudio.reviewed&&!currentAudio.externalFile)workingClips[name]={...clip,audio:{...currentAudio,mode:recommendedSfxMode(name,true),origin:"recommended"}};
+    }
     setBusy(true);
     setAnimationLoad({ name: "Batch", percent: 0, phase: "Preparing animations", active: true });
     const failures = [];
+    let loopApplied=[];
+    const detectionWeight=autoLoop&&batchLoopGroups(workingClips,names).length?25:0;
+    if(detectionWeight){
+      setMessage("Checking imported looping animations before sampling...");
+      const result=await detectBatchLoops(workingClips,names,detectVideoLoop,(percent,name,phase)=>{
+        setAnimationLoad({name:labelFor(name),percent:Math.round(percent*detectionWeight/100),phase,active:true});
+      });
+      for(const name of result.applied)if(workingClips[name]?.sheet?.sheetUrl)URL.revokeObjectURL(workingClips[name].sheet.sheetUrl);
+      workingClips=result.clips;loopApplied=result.applied;
+    }
+    setClips(current=>({...current,...Object.fromEntries(names.map(name=>[name,workingClips[name]]))}));
     for (const [index, name] of names.entries()) {
-      const clip = clips[name];
+      const clip = workingClips[name];
       setActiveName(name);
       setMessage("Sampling + composing " + (index + 1) + "/" + names.length + ": " + labelFor(name) + " (" + clip.targetFrames + " frames @ " + clip.targetFps + " FPS)...");
       try {
-        batchStandardization = standardizationWithPlacementPairReference(batchStandardization, clips, name);
+        batchStandardization = standardizationWithPlacementPairReference(batchStandardization, workingClips, name);
         const sampled = await sampleAndCompose(clip, (clipPercent, phase) => {
-          const overall = ((index + (clipPercent / 100)) / names.length) * 100;
+          const overall = detectionWeight+((index + (clipPercent / 100)) / names.length) * (100-detectionWeight);
           setAnimationLoad({ name: labelFor(name), percent: Math.round(overall), phase: `${phase} · ${index + 1}/${names.length}`, active: overall < 100 });
         }, batchStandardization);
         if (sampled.characterMaster && !batchStandardization.master) {
@@ -3081,10 +3454,13 @@ function App() {
           }));
         }
         batchStandardization = rememberPlacementPairReference(batchStandardization, name, sampled.sourcePlacement);
-        const warning = sampled.standardizationMetrics?.safetyLimited
+        const warning = sampled.standardizationMetrics?.lockedOverflow
+          ? "Pose exceeds the locked canvas; expand the reference border or adjust the clip offset."
+          : sampled.standardizationMetrics?.safetyLimited
           ? "Pose exceeds the 512px consistency envelope; a safety scale limit was applied."
           : "";
-        setClips((current) => ({ ...current, [name]: { ...current[name], ...sampled, status: "ready", warning } }));
+        workingClips[name]={...workingClips[name],...sampled,status:"ready",warning};
+        setClips((current) => ({ ...current, [name]: workingClips[name] }));
       } catch (error) {
         failures.push(labelFor(name) + ": " + error.message);
       }
@@ -3092,10 +3468,11 @@ function App() {
     setActiveName(names[0]);
     setBusy(false);
     const completed = names.length - failures.length;
-    const finalPhase = failures.length ? `Completed with ${failures.length} error(s)` : "All animations ready";
+    const pendingReview=names.filter(name=>workingClips[name]?.loopBatchWarning);
+    const finalPhase = failures.length ? `Completed with ${failures.length} error(s)` : pendingReview.length ? `All animations sampled · ${pendingReview.length} loop(s) to review` : "All animations ready";
     setAnimationLoad({ name: "Batch", percent: 100, phase: finalPhase, active: false });
-    setToast("Animation load complete · 100%");
-    setMessage("Sampled and composed " + completed + "/" + names.length + " animation sheet(s)." + (failures.length ? " Failed: " + failures.slice(0, 2).join(", ") : " All sampled sheets are already ready for QA/build."));
+    setToast(failures.length?"Batch completed with errors":pendingReview.length?"Batch complete · review loop warnings":"Animation load complete · 100%");
+    setMessage("Sampled and composed " + completed + "/" + names.length + " animation sheet(s)." + (failures.length ? " Failed: " + failures.slice(0, 2).join(", ") : " All sampled sheets are already ready for QA/build.")+(autoLoop?" Auto loops applied: "+loopApplied.length+".":"")+(pendingReview.length?" Review original timing: "+pendingReview.map(labelFor).join(", ")+".":""));
   }
 
   async function useDemoFrames() {
@@ -3110,21 +3487,23 @@ function App() {
       context.fillStyle = "#f7b955"; context.font = "24px sans-serif"; context.fillText("DEMO " + String(index).padStart(2, "0"), 20, 40);
       frames.push(canvas.toDataURL("image/png"));
     }
-    setClips((current) => ({ ...current, [activeName]: { ...current[activeName], frames, status: "sampled", warning: "Demo frames only." } }));
+    setClips((current) => ({ ...current, [activeName]: { ...current[activeName], frames, readyFrame:null, status: "sampled", warning: "Demo frames only." } }));
     setMessage("Loaded " + frames.length + " demo frames for " + activeName + ".");
   }
 
   async function composeActive() {
+    if (active.cleanupDirty) { setMessage("Cleanup settings changed. Apply Cleanup before composing a sheet."); return; }
     if (!active.frames.length) { setMessage("Sample frames before composing a sheet."); return; }
     setBusy(true);
     try {
-      const blob = await composeSheet(active.frames); const grid = gridFor(active.frames.length); const sheetUrl = URL.createObjectURL(blob);
+      const blob = await composeSheet(sheetFrames(active)); const grid = gridFor(sheetFrames(active).length); const sheetUrl = URL.createObjectURL(blob);
       setClips((current) => ({ ...current, [activeName]: { ...current[activeName], sheet: { blob, sheetUrl, columns: grid.columns, rows: grid.rows }, status: "ready" } }));
       setMessage(activeName + ".png composed as " + grid.columns + "ร—" + grid.rows + ". Compose all remaining sampled animations before Preview & QA.");
     } catch (error) { setMessage(error.message); } finally { setBusy(false); }
   }
 
   async function composeAllSampled() {
+    if (Object.values(clips).some(clip=>clip.cleanupDirty && clip.frames.length)) {setMessage("Cleanup settings changed. Apply Cleanup to all before composing sheets.");return;}
     const names = animationNamesForClips(clips).filter((name) => clips[name].frames.length);
     if (!names.length) { setMessage("Sample frames before composing sheets."); return; }
     setBusy(true);
@@ -3134,8 +3513,8 @@ function App() {
       setActiveName(name);
       setMessage("Composing " + (index + 1) + "/" + names.length + ": " + labelFor(name) + "...");
       try {
-        const blob = await composeSheet(clip.frames);
-        const grid = gridFor(clip.frames.length);
+        const blob = await composeSheet(sheetFrames(clip));
+        const grid = gridFor(sheetFrames(clip).length);
         const sheetUrl = URL.createObjectURL(blob);
         setClips((current) => ({ ...current, [name]: { ...current[name], sheet: { blob, sheetUrl, columns: grid.columns, rows: grid.rows }, status: "ready" } }));
       } catch (error) { failures.push(labelFor(name) + ": " + error.message); }
@@ -3146,17 +3525,120 @@ function App() {
     if (!failures.length) setStepState(5);
   }
 
+  async function detectSelectedAnimationReference() {
+    if(busy||animationLoad.active||!clips[activeName]?.sourceFile)return null;
+    const clip=clips[activeName], master=normalizeLockedReference(project.standardizationProfile?.lockedReference);
+    if(!master)return null;
+    // Transition frames must not derive their size from particles.
+    if(usesCharacterCoreMeasurement(clip.name))return master;
+    setBusy(true);
+    setAnimationLoad({name:labelFor(clip.name),percent:0,phase:"Detecting animation bounds",active:true});
+    let loaded;
+    try{
+      loaded=await loadVideo(clip.sourceFile);const video=loaded.video;
+      await new Promise(resolve=>video.readyState>=2?resolve():video.addEventListener("loadeddata",resolve,{once:true}));
+      const duration=Math.max(.01,Math.min(Number(clip.duration)||video.duration,video.duration));
+      await seekVideo(video,0);
+      const key=resolveVideoBackgroundKey(video,clip.clean??defaultClean(clip.name),clip.sourceKeyColor);
+      const bounds=await measureSourceCharacter(video,clip,key,duration,(percent,phase)=>setAnimationLoad({name:labelFor(clip.name),percent,phase,active:true}));
+      if(!bounds)throw Error("Cannot detect animation bounds.");
+      return normalizeLockedReference({x:bounds.x/video.videoWidth,y:bounds.y/video.videoHeight,width:bounds.width/video.videoWidth,height:bounds.height/video.videoHeight,aspect:video.videoWidth/video.videoHeight});
+    }catch(error){setMessage("Detect bounds: "+error.message);return null;}
+    finally{if(loaded)URL.revokeObjectURL(loaded.url);setAnimationLoad({name:labelFor(clip.name),percent:100,phase:"Detection finished",active:false});setBusy(false);}
+  }
+
+  async function detectAutoStandardReference() {
+    if (busy || animationLoad.active) return null;
+    const sources = Object.values(clips).filter(c=>c.sourceFile && !usesCharacterCoreMeasurement(c.name));
+    if (!sources.some(c=>c.name==="idle")) {setMessage("Import Idle before Auto Standard.");return null;}
+    setBusy(true);
+    setAnimationLoad({name:"Auto Standard",percent:0,phase:"Measuring source videos",active:true});
+    try {
+      const measurements=[];
+      for (let i=0;i<sources.length;i++) {
+        const clip=sources[i];
+        const loaded=await loadVideo(clip.sourceFile);
+        try {
+          const video=loaded.video;
+          await new Promise(resolve=>video.readyState>=2?resolve():video.addEventListener("loadeddata",resolve,{once:true}));
+          const duration=Math.max(.01,Math.min(Number(clip.duration)||video.duration,video.duration));
+          await seekVideo(video,0);
+          const key=resolveVideoBackgroundKey(video,clip.clean??defaultClean(clip.name),clip.sourceKeyColor);
+          const bounds=await measureSourceCharacter(video,clip,key,duration,(p,phase)=>setAnimationLoad({
+            name:"Auto Standard",percent:Math.min(99,Math.round((i+p/100)/sources.length*100)),
+            phase:labelFor(clip.name)+" · "+phase,active:true,
+          }));
+          if(!bounds)throw Error("Cannot measure "+labelFor(clip.name));
+          measurements.push({name:clip.name,bounds,sourceWidth:video.videoWidth,sourceHeight:video.videoHeight});
+        } finally {URL.revokeObjectURL(loaded.url);}
+      }
+      const ref=autoStandardLockedReference(measurements);
+      if(!ref)throw Error("Source framing or aspect ratio is inconsistent. Use Auto Fit or matching source videos.");
+      setMessage("Auto Standard measured "+measurements.length+" animations. Adjust the reference if needed, then Apply Reference to All Animations.");
+      return ref;
+    } catch(error){setMessage("Auto Standard: "+error.message);return null;}
+    finally{setAnimationLoad({name:"Auto Standard",percent:100,phase:"Reference measurement finished",active:false});setBusy(false);}
+  }
+
+  function applyPlacementReference(reference) {
+    if (busy || animationLoad.active) return;
+    const locked = reference != null;
+    const ref = locked ? normalizeLockedReference(reference) : null;
+    if (locked && !ref) { setMessage("Select a valid Idle reference border."); return; }
+    const profile={...defaultCharacterStandardization(),placementMode:locked?"locked-reference":"auto-fit",
+      lockedReference:ref,master:locked?createLockedReferenceMaster(ref):null};
+    for (const clip of Object.values(clips)) if (clip.sheet?.sheetUrl) URL.revokeObjectURL(clip.sheet.sheetUrl);
+    setProject(current=>({...current,standardizationProfile:profile}));
+    // Derived content is now stale. Retain original videos, audio, timing and authored offsets.
+    setClips(current=>Object.fromEntries(Object.entries(current).map(([name,clip])=>[name,{
+      ...clip,frames:[],sheet:null,sourcePlacement:null,subjectFit:null,standardizationMetrics:null,
+      status:clip.sourceFile?"imported":clip.status,warning:"",
+    }])));
+    setAnimationLoad({name:"Reference",percent:0,phase:"Re-sampling required",active:false});
+    setMessage(locked?"Idle reference locked for every animation. Review the live preview, then Apply Cleanup V7 Sampled Key to all.":"Auto Fit restored. Re-sample the imported clips.");
+  }
+
+  async function applyAnimationReference(reference, resetTransform=false) {
+    const name=activeName, clip=clips[name], master=normalizeLockedReference(project.standardizationProfile?.lockedReference);
+    if(busy||animationLoad.active||name==="idle"||!master||project.standardizationProfile?.placementMode!=="locked-reference"||!clip?.sourceFile)return false;
+    const local=reference==null?null:normalizeLockedReference(reference);
+    if(reference!=null&&!local){setMessage("Select a valid animation reference border.");return false;}
+    const reset=local==null;
+    const clean={...defaultClean(name),...clip.clean,anchorOverride:local,
+      anchorScale:reset||resetTransform||!clip.clean?.anchorOverride?1:Number(clip.clean.anchorScale)||1,
+      ...(reset||resetTransform?{offsetX:0,offsetY:0}:{})};
+    setBusy(true);
+    setAnimationLoad({name:labelFor(name),percent:0,phase:"Applying selected animation",active:true});
+    try{
+      const sampled=await sampleAndCompose({...clip,clean},
+        (percent,phase)=>setAnimationLoad({name:labelFor(name),percent,phase,active:percent<100}),
+        project.standardizationProfile);
+      const warning=sampled.sourcePlacement?.lockedOverflow?"Pose exceeds the locked canvas; expand this animation border or reduce its scale/offset.":"";
+      if(clip.sheet?.sheetUrl)URL.revokeObjectURL(clip.sheet.sheetUrl);
+      setClips(current=>({...current,[name]:{...current[name],...sampled,clean,status:"ready",warning}}));
+      setMessage((reset?"Reset to Master: ":"Applied selected animation: ")+labelFor(name)+". Other animations unchanged."+(warning?" "+warning:""));
+      setAnimationLoad({name:labelFor(name),percent:100,phase:warning?"Review overflow":"Ready",active:false});
+      return true;
+    }catch(error){setMessage("Could not apply animation reference: "+error.message);setAnimationLoad(current=>({...current,phase:"Failed",active:false}));return false;}
+    finally{setBusy(false);}
+  }
+
   function updateClean(field, value) {
-    const numeric = ["strength", "chromaSensitivity", "foregroundProtect", "shadowCut", "matteContract", "edgeFeather", "despill", "keyTolerance", "interiorCut", "scale", "offsetX", "offsetY"].includes(field);
+    const numeric = ["strength", "chromaSensitivity", "foregroundProtect", "shadowCut", "matteContract", "edgeFeather", "despill", "keyTolerance", "interiorCut", "scale", "anchorScale", "offsetX", "offsetY"].includes(field);
+    const lockedMode=project.standardizationProfile?.placementMode==="locked-reference";
+    const offsetChanged=lockedMode && ["offsetX","offsetY","anchorScale"].includes(field);
+    if (active.sheet?.sheetUrl) URL.revokeObjectURL(active.sheet.sheetUrl);
     setClips((current) => ({
       ...current,
       [activeName]: {
         ...current[activeName],
+        ...(offsetChanged?{frames:[],sheet:null,sourcePlacement:null,status:"imported",standardizationMetrics:null,cleanupDirty:false}
+          : current[activeName].frames.length?{sheet:null,status:"sampled",cleanupDirty:true}:{}),
         clean: { ...defaultClean(activeName), ...current[activeName].clean, [field]: numeric ? Number(value) : value }
       }
     }));
     const referenceName = project.standardizationProfile?.referenceAnimation || CHARACTER_STANDARDIZATION_DEFAULTS.referenceAnimation;
-    if (activeName === referenceName) {
+    if (activeName === referenceName && !lockedMode) {
       setProject((current) => ({
         ...current,
         standardizationProfile: { ...defaultCharacterStandardization(), ...(current.standardizationProfile ?? {}), master: null },
@@ -3180,7 +3662,7 @@ function App() {
         ...(project.standardizationProfile ?? {}),
       };
       const referenceName = standardization.referenceAnimation || CHARACTER_STANDARDIZATION_DEFAULTS.referenceAnimation;
-      if (standardization.enabled !== false && !standardization.master && activeName !== referenceName) {
+      if (standardization.placementMode !== "locked-reference" && standardization.enabled !== false && !standardization.master && activeName !== referenceName) {
         const referenceClip = clips[referenceName];
         if (referenceClip?.sourceFile) {
           const calibrated = await calibrateCharacterMaster(referenceClip);
@@ -3211,24 +3693,30 @@ function App() {
         offsetX: Number(active.clean?.offsetX ?? 0),
         offsetY: Number(active.clean?.offsetY ?? 0)
       };
-      const needsTransform = Math.abs(transform.scale - 1) > 0.0001 || Math.abs(transform.offsetX) > 0.0001 || Math.abs(transform.offsetY) > 0.0001;
+      const needsTransform = standardization.placementMode !== "locked-reference" && (Math.abs(transform.scale - 1) > 0.0001 || Math.abs(transform.offsetX) > 0.0001 || Math.abs(transform.offsetY) > 0.0001);
       const frames = needsTransform
         ? await Promise.all(sampled.frames.map((frame) => transformFrame(frame, transform)))
         : sampled.frames;
-      const warning = sampled.standardizationMetrics?.safetyLimited
+      const warning = sampled.standardizationMetrics?.lockedOverflow
+        ? "Pose exceeds the locked canvas; expand the reference border or adjust the clip offset."
+        : sampled.standardizationMetrics?.safetyLimited
         ? "Pose exceeds the 512px consistency envelope; a safety scale limit was applied."
         : "";
+      const readyFrame=sampled.readyFrame&&needsTransform?await transformFrame(sampled.readyFrame,transform):sampled.readyFrame;
       setClips((current) => ({
         ...current,
         [activeName]: {
           ...current[activeName],
-          frames,
+          frames,readyFrame,
           sourcePlacement: sampled.sourcePlacement ?? current[activeName].sourcePlacement ?? null,
           sourceKeyColor: sampled.sourceKeyColor ?? current[activeName].sourceKeyColor ?? null,
           sourceBounds: sampled.sourceBounds ?? current[activeName].sourceBounds ?? null,
           subjectFit: sampled.subjectFit ?? current[activeName].subjectFit ?? null,
           standardizationMetrics: sampled.standardizationMetrics ?? current[activeName].standardizationMetrics ?? null,
-          clean: { ...defaultClean(activeName), ...current[activeName].clean, scale: 1, offsetX: 0, offsetY: 0 },
+          cleanupDirty:false,
+          clean: standardization.placementMode==="locked-reference"
+            ? {...defaultClean(activeName),...current[activeName].clean,scale:1}
+            : {...defaultClean(activeName),...current[activeName].clean},
           sheet: null,
           status: "sampled",
           warning,
@@ -3239,18 +3727,22 @@ function App() {
   }
 
   async function autoAlignFeet() {
+    if (project.standardizationProfile?.placementMode==="locked-reference") { setMessage("Auto-align is disabled with Locked Reference to preserve original movement."); return; }
+    if (active.cleanupDirty) {setMessage("Apply Cleanup before auto-aligning feet.");return;}
     if (!active.frames.length) { setMessage("Sample frames before auto-aligning feet."); return; }
     setBusy(true); setMessage("Aligning feet across " + active.frames.length + " frame(s)...");
     try {
-      const bottoms = await Promise.all(active.frames.map((frame) => findAlphaBottom(frame)));
+      const allFrames=sheetFrames(active);
+      const bottoms = await Promise.all(allFrames.map((frame) => findAlphaBottom(frame)));
       const targetBottom = Math.max(...bottoms.filter((value) => value >= 0), FRAME_HEIGHT - 1);
       const cleanTransform = { ...defaultClean(activeName), ...active.clean };
-      const frames = await Promise.all(active.frames.map((frame, index) => transformFrame(frame, {
+      const frames = await Promise.all(allFrames.map((frame, index) => transformFrame(frame, {
         scale: cleanTransform.scale,
         offsetX: cleanTransform.offsetX,
         offsetY: (targetBottom - bottoms[index]) + cleanTransform.offsetY
       })));
-      setClips((current) => ({ ...current, [activeName]: { ...current[activeName], frames, clean: { ...defaultClean(activeName), ...current[activeName].clean, scale: 1, offsetX: 0, offsetY: 0 }, sheet: null, status: "sampled" } }));
+      const readyFrame=active.readyFrame?frames.pop():null;
+      setClips((current) => ({ ...current, [activeName]: { ...current[activeName], frames, readyFrame, clean: { ...defaultClean(activeName), ...current[activeName].clean, scale: 1, offsetX: 0, offsetY: 0 }, sheet: null, status: "sampled" } }));
       setMessage("Feet aligned for " + activeName + ". Compose the sheet again.");
     } catch (error) { setMessage(error.message); } finally { setBusy(false); }
   }
@@ -3814,6 +4306,64 @@ function App() {
     setMessage(`Package version updated to ${suggestedVersion}. Build or upload again when ready.`);
   }
 
+  async function runWizardPreflight() {
+    if(wizardBusyRef.current)return;
+    if(!creatorCloudSession?.accessToken||!creatorCloudProfile?.publisherId){setMessage("Sign in and select a Publisher to check Cloud readiness. Local authoring remains available.");return;}
+    let input;
+    try{input=currentMarketplaceIdentityInput();}catch(error){setMessage(error.message);return;}
+    const session=creatorCloudSession, publisherId=creatorCloudProfile.publisherId, version=project.version;
+    const context=wizardKeyRef.current;
+    const ticket=creatorCloudRequestGuardRef.current.capture(session);
+    const current=()=>wizardKeyRef.current===context&&creatorCloudRequestGuardRef.current.isCurrent(ticket);
+    wizardBusyRef.current=true;setWizardPreflightBusy(true);
+    try{
+      const [identityResult,submissionsResult]=await Promise.allSettled([
+        checkCreatorCloudPackageIdentity(session.accessToken,input.packageId,input.displayName,publisherId),
+        listCreatorCloudSubmissions(session.accessToken,publisherId),
+      ]);
+      if(!current())return;
+      const identity=identityResult.status==="fulfilled"?identityResult.value:null;
+      if(identity)setMarketplaceIdentity({...identity,...input});
+      const items=submissionsResult.status==="fulfilled"?submissionsResult.value:null;
+      let versionResult={status:"error"}, existing=null;
+      if(items){
+        try{
+          const conflict=analyzeCreatorCloudVersionConflict(items,input.packageId,version);
+          versionResult=conflict?{status:"conflict",conflict}:{status:"available"};
+          setCreatorVersionConflict(conflict);
+          existing=matchingProjectSubmission(items,{id:input.packageId,version},publisherId);
+          if(existing&&["uploaded","validated","review-ready","published","rejected"].includes(existing.status)){
+            setCreatorCloudState(old=>{
+              if(["identity","version","building","signing","hashing","authorizing","uploading","completing","validating","submitting-review"].includes(old.status))return old;
+              return {status:existing.status,stage:existing.status,percent:["published","review-ready"].includes(existing.status)?100:existing.status==="validated"?96:existing.status==="uploaded"?86:0,submissionId:existing.submissionId,packageId:existing.packageId,version:existing.version,message:"Creator Cloud · "+existing.status+" · "+existing.packageId+" v"+existing.version};
+            });
+          }
+        }catch{versionResult={status:"error"};}
+      }
+      setWizardCheck({key:context,session:items?"verified":"unverified",identity:identity?"checked":"error",version:versionResult,submission:existing});
+      if(desktopBridge)await refreshDesktopEnvironment(current).catch(()=>null);
+      if(current())setMessage(identity&&items?"Cloud readiness checked. Review the checklist before uploading.":"Some Cloud checks could not be verified. Recheck before upload.");
+    } finally{wizardBusyRef.current=false;setWizardPreflightBusy(false);}
+  }
+
+  async function wizardPreflightAction(action){
+    try{
+      if(action==="qa"){setStep(5);return;}
+      if(action==="suggest"){useSuggestedCreatorVersion();return;}
+      if(action==="link"){await onboardCreatorCloudFromSigner();await runWizardPreflight();return;}
+      if(action==="reserve"){await reserveMarketplaceIdentity();await runWizardPreflight();return;}
+      if(action==="check")await runWizardPreflight();
+    }catch(error){setMessage(error instanceof Error?error.message:"Creator Cloud readiness action failed.");}
+  }
+
+  function fixWizardQcIssue(issue){
+    const target=wizardQcTarget(issue,animationNames,labelFor);
+    if(!target)return;
+    if(target.name&&animationNames.includes(target.name))setActiveName(target.name);
+    setStep(target.step);
+    setMessage(issue+" Correct this animation, then return to Preview & QA.");
+  }
+
   async function publishCreatorCloud() {
     if (!creatorCloudSession?.accessToken || !creatorCloudProfile) {
       setCreatorCloudState({ status: "signed-out", message: "Sign in and complete Creator Portal onboarding before Cloud upload" });
@@ -3828,6 +4378,7 @@ function App() {
         percent: progress.percent,
         message: progress.message,
         submissionId: progress.submissionId ?? lastProgress.submissionId ?? null,
+        packageId: project.id, version: project.version,
       });
     };
     try {
@@ -3895,6 +4446,7 @@ function App() {
         failedStage,
         percent: Number(lastProgress.percent) || 0,
         submissionId: submissionId || null,
+        packageId: project.id, version: project.version,
         code,
         correlationId,
         message: failureMessage,
@@ -3905,7 +4457,7 @@ function App() {
   }
 
   async function retryCreatorCloudValidation() {
-    const submissionId = creatorCloudState.submissionId;
+    const submissionId = (wizardV2?wizardCloudState:creatorCloudState).submissionId;
     if (!creatorCloudSession?.accessToken || !submissionId) {
       setCreatorCloudState((current) => ({ ...current, status: "error", message: "No uploaded Creator Cloud submission is available to retry." }));
       return;
@@ -3949,7 +4501,7 @@ function App() {
   }
 
   async function retryCreatorCloudReview() {
-    const submissionId = creatorCloudState.submissionId;
+    const submissionId = (wizardV2?wizardCloudState:creatorCloudState).submissionId;
     if (!creatorCloudSession?.accessToken || !submissionId) {
       setCreatorCloudState((current) => ({ ...current, status: "error", message: "No validated Creator Cloud submission is available to submit for review." }));
       return;
@@ -4025,14 +4577,16 @@ function App() {
   function goNext() { navigateTo(Math.min(STEPS.length - 1, step + 1)); }
 
   function renderStep() {
-    if (step === 0) return <ProjectStepV2 project={project} updateProject={updateProject} updateVoiceProfile={updateVoiceProfile} updateBuildProfile={updateBuildProfile} onImport={importVideos} sourceCount={sourceCount} readyCount={readyCount} standardSourceCount={standardSourceCount} standardReadyCount={standardReadyCount} onNew={newCharacter} onSave={saveProject} onExportProject={exportProjectFile} onImportProject={importProjectFile} creatorCloudSession={creatorCloudSession} creatorCloudProfile={creatorCloudProfile} creatorCloudReady={creatorCloudReady} cloudSessionVerified={isCloudVerificationRecent(creatorCloudVerifiedAt, Date.now())} desktopEnvironment={desktopEnvironment} desktopBridgeAvailable={Boolean(desktopBridge)} marketplaceIdentity={marketplaceIdentity} marketplaceIdentityBusy={marketplaceIdentityBusy} onCheckMarketplaceIdentity={checkMarketplaceIdentity} onReserveMarketplaceIdentity={reserveMarketplaceIdentity} onReleaseMarketplaceIdentity={releaseMarketplaceIdentity} />;
-    if (step === 1) return <ImportStepV2 clips={clips} animationNames={animationNames} activeName={activeName} onSelect={setActiveName} onImport={importVideos} onReplaceVideo={replaceVideoForRow} onImportSfx={importSfxFiles} onApplyRecommendedSfx={applyRecommendedSfxDefaults} onAddCustom={addCustomAnimation} onRemoveCustom={removeCustomAnimation} sourceCount={sourceCount} sfxCount={sfxCount} />;
-    if (step === 2) return <TimingStepV2 clip={active} animationNames={animationNames} activeName={activeName} onSelect={setActiveName} updateActive={updateActive} updateAudio={updateAudio} updateAction={updateAction} onImportAudio={importAudioFile} onApplyRecommendedSfx={applyRecommendedSfxDefaults} onSample={sampleActive} onSampleAll={sampleAllImported} onDemo={useDemoFrames} busy={busy} sourceCount={sourceCount} />;
-    if (step === 3) return <CleanStepV2 clip={active} animationNames={animationNames} activeName={activeName} onSelect={setActiveName} updateClean={updateClean} onApply={applyClean} onApplyAll={sampleAllImported} onAutoAlign={autoAlignFeet} busy={busy} standardizationProfile={project.standardizationProfile} />;
+    if (step === 0) return <ProjectStepV2 project={project} updateProject={updateProject} updateVoiceProfile={updateVoiceProfile} updateBuildProfile={updateBuildProfile} onImport={importVideos} sourceCount={sourceCount} readyCount={readyCount} standardSourceCount={standardSourceCount} standardReadyCount={standardReadyCount} onNew={newCharacter} onSave={saveProject} onExportProject={exportProjectFile} onImportProject={importProjectFile} creatorCloudSession={creatorCloudSession} creatorCloudProfile={creatorCloudProfile} creatorCloudReady={creatorCloudReady} cloudSessionVerified={isCloudVerificationRecent(creatorCloudVerifiedAt, Date.now())} desktopEnvironment={desktopEnvironment} desktopBridgeAvailable={Boolean(desktopBridge)} marketplaceIdentity={marketplaceIdentity} marketplaceIdentityBusy={marketplaceIdentityBusy} onCheckMarketplaceIdentity={checkMarketplaceIdentity} onReserveMarketplaceIdentity={reserveMarketplaceIdentity} onReleaseMarketplaceIdentity={releaseMarketplaceIdentity} wizardPreflight={wizardV2?<PublishingPreflight rows={wizardChecks} busy={wizardPreflightBusy||marketplaceIdentityBusy} onAction={wizardPreflightAction} localOnly />:null} />;
+    if (step === 1) return <ImportStepV2 clips={clips} animationNames={animationNames} activeName={activeName} onSelect={setActiveName} onImport={importVideos} onReplaceVideo={replaceVideoForRow} onRemoveVideo={removeVideoForRow} onReuseClimbUp={reuseClimbUpForDown} busy={busy || animationLoad.active} onImportSfx={importSfxFiles} onApplyRecommendedSfx={applyRecommendedSfxDefaults} onAddCustom={addCustomAnimation} onRemoveCustom={removeCustomAnimation} sourceCount={sourceCount} sfxCount={sfxCount} />;
+    if (step === 2) return <TimingStepV2 clip={active} animationNames={animationNames} activeName={activeName} onSelect={setActiveName} updateActive={updateActive} updateAudio={updateAudio} updateAction={updateAction} onImportAudio={importAudioFile} onApplyRecommendedSfx={applyRecommendedSfxDefaults} onSample={sampleActive} onSampleAll={()=>sampleAllImported(true)} onDemo={useDemoFrames} onLoopWindow={applyLoopWindow} onDetectLoop={autoDetectLoop} busy={busy} sourceCount={sourceCount} />;
+    if (step === 3) return <CleanStepV2 clip={active} animationNames={animationNames} activeName={activeName} onSelect={setActiveName} updateClean={updateClean} onApply={applyClean} onApplyAll={()=>sampleAllImported(false)} onAutoAlign={autoAlignFeet} busy={busy} standardizationProfile={project.standardizationProfile} onPlacementReference={applyPlacementReference} onAutoStandard={detectAutoStandardReference} onDetectAnimation={detectSelectedAnimationReference} onAnimationReference={applyAnimationReference} onApplySelected={sampleActive} />;
     if (step === 4) return <SheetStepV2 clip={active} animationNames={animationNames} activeName={activeName} onSelect={setActiveName} onCompose={composeActive} onComposeAll={composeAllSampled} busy={busy} sampledCount={sampledCount} readyCount={readyCount} />;
-    if (step === 5) return <PreviewStepInteractive project={project} clips={clips} clip={active} animationNames={animationNames} activeName={activeName} onSelect={setActiveName} readyCount={readyCount} audioWarnings={audioWarnings} locale={locale} />;
-    return <BuildStepV2 jsonPreview={jsonPreview} project={project} buildMetrics={buildMetrics} sourceCount={sourceCount} readyCount={readyCount} standardSourceCount={standardSourceCount} standardReadyCount={standardReadyCount} thumbnailCount={thumbnailNamesForClips(clips).length} sfxCount={sfxCount} qcIssues={qcIssues} audioWarnings={audioWarnings} onExport={exportDraft} creatorCloudReady={creatorCloudReady} creatorCloudSession={creatorCloudSession} creatorCloudProfile={creatorCloudProfile} creatorCloudState={creatorCloudState} creatorVersionConflict={creatorVersionConflict} creatorPortalUrl={creatorPortalUrl} onCreatorCloudSignIn={signInCreatorCloud} onCreatorCloudOAuth={signInCreatorCloudOAuth} onCreatorCloudOnboard={onboardCreatorCloudFromSigner} onCreatorCloudSignOut={signOutCreatorCloud} onCreatorCloudPublish={publishCreatorCloud} onCreatorCloudRetryValidation={retryCreatorCloudValidation} onCreatorCloudRetryReview={retryCreatorCloudReview} onUseSuggestedCreatorVersion={useSuggestedCreatorVersion} desktopBridgeAvailable={Boolean(desktopBridge)} desktopEnvironment={desktopEnvironment} desktopActionBusy={desktopActionBusy} onRevealDesktopOutput={revealDesktopOutput} onInstallDesktopBuild={installDesktopBuildToRuntime} />;
+    if (step === 5) return <PreviewStepInteractive project={project} clips={clips} clip={active} animationNames={animationNames} activeName={activeName} onSelect={setActiveName} readyCount={readyCount} audioWarnings={audioWarnings} qcIssues={qcIssues} locale={locale} onFixQc={wizardV2?fixWizardQcIssue:null} />;
+    return <BuildStepV2 jsonPreview={jsonPreview} project={project} buildMetrics={buildMetrics} sourceCount={sourceCount} readyCount={readyCount} standardSourceCount={standardSourceCount} standardReadyCount={standardReadyCount} thumbnailCount={thumbnailNamesForClips(clips).length} sfxCount={sfxCount} qcIssues={qcIssues} audioWarnings={audioWarnings} onExport={exportDraft} creatorCloudReady={creatorCloudReady} creatorCloudSession={creatorCloudSession} creatorCloudProfile={creatorCloudProfile} creatorCloudState={wizardV2?wizardCloudState:creatorCloudState} creatorVersionConflict={creatorVersionConflict} creatorPortalUrl={creatorPortalUrl} onCreatorCloudSignIn={signInCreatorCloud} onCreatorCloudOAuth={signInCreatorCloudOAuth} onCreatorCloudOnboard={onboardCreatorCloudFromSigner} onCreatorCloudSignOut={signOutCreatorCloud} onCreatorCloudPublish={publishCreatorCloud} onCreatorCloudRetryValidation={retryCreatorCloudValidation} onCreatorCloudRetryReview={retryCreatorCloudReview} onUseSuggestedCreatorVersion={useSuggestedCreatorVersion} desktopBridgeAvailable={Boolean(desktopBridge)} desktopEnvironment={desktopEnvironment} desktopActionBusy={desktopActionBusy} onRevealDesktopOutput={revealDesktopOutput} onInstallDesktopBuild={installDesktopBuildToRuntime} wizardV2={wizardV2} wizardPreflight={<PublishingPreflight rows={wizardChecks} busy={wizardPreflightBusy||marketplaceIdentityBusy} onAction={wizardPreflightAction}/>} wizardPreflightReady={wizardChecks.every(row=>row.ready)} />;
   }
+
+  if(!recoveryReady)return <div className="studio-shell"><main className="studio-main"><section className="studio-panel" role="status"><h1>Restoring working checkpoint…</h1><p>Loading local source files and sprite sheets. Do not close Studio.</p></section></main></div>;
 
   if (studioMode === "sprite-fx" && spriteFx.visible) return <SpriteSheetEffectStudio onCharacter={() => setStudioMode("character")} onSkill={() => setStudioMode("skill")} skillStudio={skillStudio} access={spriteFx} creatorSession={creatorCloudSession} creatorProfile={creatorCloudProfile} locale={locale} onLocaleChange={setLocale} />;
   if (studioMode === "skill" && skillStudio.visible) return <SkillStudio access={skillStudio} spriteFx={spriteFx} onCharacter={() => setStudioMode("character")} onSpriteFx={() => setStudioMode("sprite-fx")} creatorSession={creatorCloudSession} creatorProfile={creatorCloudProfile} locale={locale} onLocaleChange={setLocale} />;
@@ -4065,12 +4619,17 @@ function App() {
       locale={locale}
       onLocaleChange={setLocale}
     />
-    <div className="studio-layout">
-      <WorkflowSidebar steps={STEPS} step={step} onStep={setStep} desktop={Boolean(desktopBridge)} />
+    {wizardAvailable&&<div className="studio-wizard-toggle"><span>Studio UX · {wizardV2?(studioWizardDefaultsToV2(import.meta.env,creatorPortalUrl)?"Wizard V2":"Wizard V2 preview"):"Classic"}</span><button type="button" className="studio-button" onClick={()=>{const next=!wizardV2;rememberStudioWizardPreference(next,import.meta.env,creatorPortalUrl);setWizardV2(next);}}>{wizardV2?"Return to Classic":"Try Wizard V2"}</button></div>}
+    <div className={"studio-layout"+(wizardV2?" studio-wizard-layout":"")}>
+      {wizardV2?<WorkflowWizard steps={STEPS} step={step} onStep={setStep}/>:<WorkflowSidebar steps={STEPS} step={step} onStep={setStep} desktop={Boolean(desktopBridge)}/>}
       <main className="studio-main">
         <div className="studio-heading">
           <div><h1>{STEPS[step]}</h1><p>{message}</p></div>
-          <span className="studio-badge">{readyCount} sheets ready</span>
+          <div className="studio-checkpoint-status">
+            <span className="studio-badge">{readyCount} sheets ready</span>
+            <span role="status" className={recoveryStatus==="error"?"studio-warning":"studio-note"}>{recoveryStatus==="saving"?"Saving local checkpoint…":recoveryStatus==="saved"?"Local checkpoint saved":recoveryStatus==="error"?"Checkpoint failed: "+recoveryError:"Local checkpoint pending"}</span>
+            <button type="button" className="studio-button" disabled={recoveryStatus==="saving"} onClick={saveRecoveryNow}>Save checkpoint</button>
+          </div>
         </div>
         {(animationLoad.active || animationLoad.percent > 0) && <section className={"studio-load-progress " + (animationLoad.percent === 100 ? "is-complete" : "")} aria-live="polite">
           <div><span><b>{animationLoad.name || labelFor(activeName)}</b> · {animationLoad.phase}</span><strong>{animationLoad.percent}%</strong></div>
@@ -4140,7 +4699,7 @@ function MarketplaceIdentityCard({ project, session, profile, identity, busy, on
   </section>;
 }
 
-function ProjectStepV2({ project, updateProject, updateVoiceProfile, updateBuildProfile, onImport, sourceCount, readyCount, standardSourceCount, standardReadyCount, onNew, onSave, onExportProject, onImportProject, creatorCloudSession, creatorCloudProfile, marketplaceIdentity, marketplaceIdentityBusy, onCheckMarketplaceIdentity, onReserveMarketplaceIdentity, onReleaseMarketplaceIdentity, creatorCloudReady, cloudSessionVerified, desktopEnvironment, desktopBridgeAvailable }) {
+function ProjectStepV2({ project, updateProject, updateVoiceProfile, updateBuildProfile, onImport, sourceCount, readyCount, standardSourceCount, standardReadyCount, onNew, onSave, onExportProject, onImportProject, creatorCloudSession, creatorCloudProfile, marketplaceIdentity, marketplaceIdentityBusy, onCheckMarketplaceIdentity, onReserveMarketplaceIdentity, onReleaseMarketplaceIdentity, creatorCloudReady, cloudSessionVerified, desktopEnvironment, desktopBridgeAvailable, wizardPreflight }) {
   const buildProfile = buildProfileFor(project);
   const soulProfile = buildSoulProfile(project);
   const autoSoulMarkdown = renderSoulMarkdown(buildSoulProfile({ ...project, soulMode: "auto" }));
@@ -4154,7 +4713,7 @@ function ProjectStepV2({ project, updateProject, updateVoiceProfile, updateBuild
       ? `${creatorCloudProfile.displayName || "OCP Creator"} · ${creatorCloudProfile.publisherId}`
       : (creatorCloudSession?.user ? "Complete Creator setup to assign Publisher ID" : "Local / Unverified · ocp.local");
   return <section className="studio-grid">
-    <CreatorReadinessCard session={creatorCloudSession} profile={creatorCloudProfile} cloudReady={creatorCloudReady} cloudSessionVerified={cloudSessionVerified} desktopBridgeAvailable={desktopBridgeAvailable} desktopEnvironment={desktopEnvironment} />
+    {wizardPreflight||<CreatorReadinessCard session={creatorCloudSession} profile={creatorCloudProfile} cloudReady={creatorCloudReady} cloudSessionVerified={cloudSessionVerified} desktopBridgeAvailable={desktopBridgeAvailable} desktopEnvironment={desktopEnvironment} />}
     <div className="studio-panel studio-span-7">
       <div className="studio-panel-heading"><h2>Character Project</h2><span>Local-first</span></div>
       <div className="studio-actions">
@@ -4219,7 +4778,7 @@ function ProjectStepV2({ project, updateProject, updateVoiceProfile, updateBuild
   </section>;
 }
 
-function ImportStepV2({ clips, animationNames, activeName, onSelect, onImport, onReplaceVideo, onImportSfx, onApplyRecommendedSfx, onAddCustom, onRemoveCustom, sourceCount, sfxCount }) {
+function ImportStepV2({ clips, animationNames, activeName, onSelect, onImport, onReplaceVideo, onRemoveVideo, onReuseClimbUp, busy, onImportSfx, onApplyRecommendedSfx, onAddCustom, onRemoveCustom, sourceCount, sfxCount }) {
   const [customName, setCustomName] = useState("");
   const addCustom = () => {
     if (onAddCustom(customName)) setCustomName("");
@@ -4233,6 +4792,10 @@ function ImportStepV2({ clips, animationNames, activeName, onSelect, onImport, o
           <label className="studio-button">Import folder<input type="file" accept="video/*,.mp4" multiple webkitdirectory="" directory="" onChange={onImport} hidden /></label>
         </div>
       </div>
+      <div className="studio-actions">
+        <button type="button" className="studio-button" disabled={busy || !clips.climb_up?.sourceFile} onClick={onReuseClimbUp}>Reuse Climb Up → Climb Down (Reverse)</button>
+      </div>
+      <div className="studio-note">{clips.climb_down?.reversePlayback ? "Climb Down: reverse enabled. Sampling and sprite preview use reversed frames; the source MP4 stays unchanged." : "To reuse Climb Up, click Reverse above. The original MP4 will not be rewritten."}</div>
       <div className="studio-check">✓ Standard 22 animations remain the compatibility set. Directional/interaction and custom animations are optional.</div>
       <div className="studio-fields">
         <label className="studio-field">Custom animation
@@ -4242,7 +4805,7 @@ function ImportStepV2({ clips, animationNames, activeName, onSelect, onImport, o
       <div className="studio-actions">
         <button type="button" className="studio-button studio-primary" disabled={!customName.trim()} onClick={addCustom}>+ Add Custom Animation</button>
       </div>
-      <p className="studio-note">Built-in optional slots: Climb Top, directional Climb Up/Down Left/Right, Hang Left/Right, Drag Hold, and Drag Release. Use directional climb slots for text, logos, or asymmetric artwork that must never be mirrored. Custom names become generic package actions automatically and do not require a Runtime code change.</p>
+      <p className="studio-note">Built-in optional slots: Climb Top, directional Climb Up/Down Left/Right, Hang Left/Right, Drag Hold, and Drag Release. Leave directional climb/hang slots empty when generic artwork can be mirrored. Use directional slots for text, logos, or asymmetric artwork that must never be mirrored. Custom names become generic package actions automatically and do not require a Runtime code change.</p>
       <div className="studio-list">{animationNames.map((name) => {
         const clip = clips[name];
         const audio = clip.audio ?? defaultAudio(name);
@@ -4255,11 +4818,14 @@ function ImportStepV2({ clips, animationNames, activeName, onSelect, onImport, o
         return <div className={"studio-row studio-row-editable " + (activeName === name ? "is-selected" : "")} key={name}>
           <button type="button" className="studio-row-select" onClick={() => onSelect(name)}>
             <span><i className={"studio-dot " + (clip.sourceFile ? "is-ready" : "")} />{labelFor(name)} <small>{kind}</small></span>
-            <span>{clip.sourceFile?.name ?? "Not imported"}{clip.sourceFile && <small>Source: {clip.sourceWidth || "?"}×{clip.sourceHeight || "?"} · fit to {FRAME_WIDTH}×{FRAME_HEIGHT}</small>}<small>SFX: {sfxLabel}</small></span>
+            <span>{clip.sourceFile?.name ?? "Not imported"}{clip.reversePlayback && <small>Reverse frame order</small>}{clip.sourceFile && <small>Source: {clip.sourceWidth || "?"}×{clip.sourceHeight || "?"} · fit to {FRAME_WIDTH}×{FRAME_HEIGHT}</small>}<small>SFX: {sfxLabel}</small></span>
             <strong>{clip.sourceFile ? (clip.sourceDuration || clip.duration).toFixed(1) + "s" : "-"}</strong>
           </button>
-          <label className="studio-row-change">{clip.sourceFile ? "Change video" : "Add video"}<input type="file" accept="video/*,.mp4" onChange={(event) => onReplaceVideo(name, event)} hidden /></label>
-          {isCustomAnimation(name) && <button type="button" className="studio-row-change" onClick={() => onRemoveCustom(name)}>Remove</button>}
+          <div className="studio-row-actions">
+            <label className="studio-row-change">{clip.sourceFile ? "Change video" : "Add video"}<input type="file" accept="video/*,.mp4" disabled={busy} onChange={(event) => onReplaceVideo(name, event)} hidden /></label>
+            {clip.sourceFile && <button type="button" className="studio-row-change studio-row-remove" disabled={busy} title="Detach video from this slot; keep original MP4" onClick={() => onRemoveVideo(name)}>Remove video</button>}
+            {isCustomAnimation(name) && <button type="button" className="studio-row-change" disabled={busy} onClick={() => onRemoveCustom(name)}>Remove animation</button>}
+          </div>
         </div>;
       })}</div>
     </div>
@@ -4278,7 +4844,38 @@ function ImportStepV2({ clips, animationNames, activeName, onSelect, onImport, o
   </section>;
 }
 
-function TimingStepV2({ clip, animationNames, activeName, onSelect, updateActive, updateAudio, updateAction, onImportAudio, onApplyRecommendedSfx, onSample, onSampleAll, onDemo, busy, sourceCount }) {
+function LoopWindowEditor({clip,busy,onLoopWindow,onDetectLoop}) {
+  const sourceDuration=clip.sourceDuration||clip.duration;
+  const stamp=clip.loopWindow?clip.loopWindow.start+":"+clip.loopWindow.end:"full";
+  const [start,setStart]=useState(String(clip.loopWindow?.start??0));
+  const [end,setEnd]=useState(String(clip.loopWindow?.end??clip.duration));
+  const [preview,setPreview]=useState([]),[index,setIndex]=useState(0),[loading,setLoading]=useState(false),[error,setError]=useState("");
+  const token=useRef(0);
+  useEffect(()=>{token.current++;setStart((clip.loopWindow?.start??0).toFixed(3));setEnd((clip.loopWindow?.end??clip.duration).toFixed(3));setPreview([]);setIndex(0);setLoading(false);setError("");},[clip.name,stamp,clip.duration,clip.targetFps,clip.reversePlayback,clip.sourceFile]);
+  useEffect(()=>()=>{token.current++;},[]);
+  useEffect(()=>{if(!preview.length)return;const interval=setInterval(()=>setIndex(i=>(i+1)%preview.length),1000/clip.targetFps);return()=>clearInterval(interval);},[preview,clip.targetFps]);
+  const candidate=start.trim()&&end.trim()?normalizeLoopWindow({start:Number(start),end:Number(end),mode:"manual"},sourceDuration,Number(clip.targetFps),clip.name):null;
+  async function togglePreview(){
+    if(preview.length){setPreview([]);return;}
+    const current=++token.current;setLoading(true);setError("");
+    try{const frames=await captureLoopPreview(clip);if(current===token.current){setPreview(frames);setIndex(0);}}
+    catch(err){if(current===token.current)setError(err.message);}
+    finally{if(current===token.current)setLoading(false);}
+  }
+  return <div className="studio-panel studio-action-config">
+    <h3>Seamless Loop</h3>
+    <div className="studio-actions"><button type="button" className="studio-button studio-primary" disabled={busy||loading||!clip.sourceFile||!clip.loop} onClick={onDetectLoop}>Auto Detect Loop</button><button type="button" className="studio-button" disabled={busy||loading||!clip.sourceFile||(!clip.loopWindow&&clip.loopBatchMode==="manual-full")} onClick={()=>onLoopWindow(null)}>Reset Loop Range</button></div>
+    <div className="studio-fields"><label className="studio-field">Loop Start (s)<input type="number" min="0" max={sourceDuration} step="0.001" value={start} onChange={e=>setStart(e.target.value)} disabled={busy||!clip.loop}/></label><label className="studio-field">Loop End (s)<input type="number" min="0" max={sourceDuration} step="0.001" value={end} onChange={e=>setEnd(e.target.value)} disabled={busy||!clip.loop}/></label></div>
+    <div className="studio-actions"><button type="button" className="studio-button" disabled={busy||loading||!clip.sourceFile||!clip.loop||!candidate} onClick={()=>onLoopWindow(candidate)}>Apply Loop Range</button><button type="button" className="studio-button" disabled={busy||loading||!clip.sourceFile||!clip.loop||clip.targetFrames>64} onClick={togglePreview}>{loading?"Preparing loop preview…":preview.length?"Stop Loop Preview":"Play Loop Preview"}</button></div>
+    <p className="studio-note">{clip.loopWindow?.mode==="auto"?"Auto loop candidate · seam / typical step: "+Number(clip.loopWindow.seamRatio??0).toFixed(2)+"×":clip.loopWindow?"Manual range · review the preview":"No loop range selected."} {clip.loopWindow&&preservesClimbReady(clip.name)?"Original Climb Ready pose will be saved separately.":""}</p>
+    {clip.loopBatchMode==="manual-full"&&<p className="studio-note">Manual full timing retained by batch sampling.</p>}
+    {clip.loopBatchWarning&&<div className="studio-warning">{clip.loopBatchWarning}</div>}
+    {error&&<div className="studio-warning">{error}</div>}
+    {preview.length>0&&<div><img src={preview[index]} alt="Loop timing preview" style={{width:"100%",maxWidth:360}}/><p className="studio-note">{index+1}/{preview.length} · {clip.targetFps} FPS · silent source preview</p></div>}
+    <p className="studio-note">Auto detects repeating poses and direction. Review the loop; weak matches are not applied.</p>
+  </div>;
+}
+function TimingStepV2({ clip, animationNames, activeName, onSelect, updateActive, updateAudio, updateAction, onImportAudio, onApplyRecommendedSfx, onSample, onSampleAll, onDemo, onLoopWindow, onDetectLoop, busy, sourceCount }) {
   const sourceDuration = clip.sourceDuration || clip.duration;
   const audio = clip.audio ?? defaultAudio(activeName);
   const recommendedAudioText = SILENT_SFX_RECOMMENDED_NAMES.has(activeName)
@@ -4289,12 +4886,14 @@ function TimingStepV2({ clip, animationNames, activeName, onSelect, updateActive
       <div className="studio-panel-heading"><h2>Output profile</h2><span>{sourceCount}/{animationNames.length} imported</span></div>
       <label className="studio-field">Animation<select value={activeName} onChange={(event) => onSelect(event.target.value)}>{animationNames.map((name) => <option key={name} value={name}>{labelFor(name)}</option>)}</select></label>
       <div className="studio-fields">
-        <Field label="Start time" value="0.00" suffix="s" readOnly />
-        <Field label="End time" value={clip.duration.toFixed(2)} suffix="s" onChange={(value) => updateActive("duration", value)} />
+        <Field label="Start time" value={(clip.loopWindow?.start??0).toFixed(2)} suffix="s" readOnly />
+        <Field label="End time" value={(clip.loopWindow?.end??clip.duration).toFixed(2)} suffix="s" readOnly={!!clip.loopWindow} onChange={(value) => updateActive("duration", value)} />
         <label className="studio-field">Target FPS<select value={String(clip.targetFps)} onChange={(event) => updateActive("targetFps", event.target.value)}>{SUPPORTED_PLAYBACK_FPS.map((fps) => <option key={fps} value={fps}>{fps} FPS</option>)}</select></label>
         <Field label="Target frames" value={String(clip.targetFrames)} readOnly />
       </div>
       <label className="studio-check"><input type="checkbox" checked={Boolean(clip.loop)} onChange={(event) => updateActive("loop", event.target.checked)} /> Loop animation</label>
+      <label className="studio-check"><input type="checkbox" checked={clip.reversePlayback === true} disabled={busy || !clip.sourceFile} onChange={(event) => updateActive("reversePlayback", event.target.checked)} /> Reverse frame order (video only)</label>
+      {clip.loop&&<LoopWindowEditor key={activeName} clip={clip} busy={busy} onLoopWindow={onLoopWindow} onDetectLoop={onDetectLoop}/>}
       {isCustomAnimation(activeName) && <div className="studio-panel studio-action-config">
         <h3>Custom Action</h3>
         <div className="studio-fields">
@@ -4308,6 +4907,7 @@ function TimingStepV2({ clip, animationNames, activeName, onSelect, updateActive
         <button type="button" className="studio-button" disabled={busy || !sourceCount} onClick={onSampleAll}>Sample all imported</button>
         <button type="button" className="studio-button" disabled={busy} onClick={onDemo}>Demo frames (test)</button>
       </div>
+      <p className="studio-note">Sample all imported detects reliable loops first. Existing ranges and transition animations are preserved; review warnings only when needed.</p>
       <p className="studio-note">Frame count is automatic: End time ร— FPS. 4 seconds gives 32 frames @ 8 FPS, 48 @ 12 FPS, or 64 @ 16 FPS. Studio caps a sheet at 64 frames / 4096x4096.</p>
     </div>
     <div className="studio-panel studio-span-7">
@@ -4329,19 +4929,102 @@ function TimingStepV2({ clip, animationNames, activeName, onSelect, updateActive
   </section>;
 }
 
-function CleanStepV2({ clip, animationNames, activeName, onSelect, updateClean, onApply, onApplyAll, onAutoAlign, busy, standardizationProfile }) {
+function CleanStepV2({ clip, animationNames, activeName, onSelect, updateClean, onApply, onApplyAll, onAutoAlign, busy, standardizationProfile, onPlacementReference, onAutoStandard, onDetectAnimation, onAnimationReference, onApplySelected }) {
   const clean = { ...defaultClean(activeName), ...(clip.clean ?? {}) };
-  const masterReady = Boolean(standardizationProfile?.master);
+  const lockedMode = standardizationProfile?.placementMode === "locked-reference";
+  const lockedReference = normalizeLockedReference(standardizationProfile?.lockedReference);
+  const localOverride=activeName!=="idle"&&lockedMode?normalizeLockedReference(clean.anchorOverride):null;
+  const effectiveReference=localOverride??lockedReference;
+  const masterReady = lockedMode ? Boolean(lockedReference) : Boolean(standardizationProfile?.master);
   const metrics = clip.standardizationMetrics ?? null;
   const deviationPercent = metrics?.scaleDeviation == null ? null : Math.round(Number(metrics.scaleDeviation) * 100);
   const [qaMode, setQaMode] = useState("checker");
   const [previewView, setPreviewView] = useState("qa");
+  const [previewSource,setPreviewSource]=useState(clip.frames.length&&!clip.cleanupDirty?"applied":"live");
   const [zoom, setZoom] = useState(100);
   const [frameIndex, setFrameIndex] = useState(Math.min(8, Math.max(0, clip.frames.length - 1)));
   const [liveFrame, setLiveFrame] = useState("");
   const [livePreviewState, setLivePreviewState] = useState("idle");
   const [pickingKeyColor, setPickingKeyColor] = useState(false);
   const videoRef = useRef(null);
+  const [videoAspect,setVideoAspect]=useState(0);
+  const [selectingReference,setSelectingReference]=useState(false);
+  const [referenceScope,setReferenceScope]=useState("master");
+  const [draftReference,setDraftReference]=useState(null);
+  const [draftResetTransform,setDraftResetTransform]=useState(false);
+  const referenceStart=useRef(null);
+
+  function startReferenceSelection(scope="master") {
+    if (!videoRef.current?.videoWidth || busy || (scope==="master"?activeName!=="idle":!lockedMode||activeName==="idle")) return;
+    videoRef.current.pause();
+    setPickingKeyColor(false);setPreviewSource("live");setReferenceScope(scope);setDraftResetTransform(false);
+    const ref=scope==="animation"?(localOverride??(!usesCharacterCoreMeasurement(activeName)&&autoGuide?autoGuide:effectiveReference)):lockedReference;
+    setDraftReference(ref && Math.abs(videoAspect/ref.aspect-1)<=0.005 ? ref : null);
+    setSelectingReference(true);
+  }
+  async function startAutoStandard() {
+    if (activeName !== "idle" || !videoRef.current?.videoWidth || busy) return;
+    videoRef.current.pause();
+    setPickingKeyColor(false);
+    const reference=await onAutoStandard();
+    if(reference){setReferenceScope("master");setPreviewSource("live");setDraftReference(reference);setSelectingReference(true);}
+  }
+  function referencePoint(event) {
+    const svg=event.currentTarget;
+    const matrix=svg.getScreenCTM();
+    if (!matrix || !videoAspect) return null;
+    const point=svg.createSVGPoint();
+    point.x=event.clientX; point.y=event.clientY;
+    const local=point.matrixTransform(matrix.inverse());
+    return {x:local.x/videoAspect,y:local.y};
+  }
+  function referencePointerDown(event) {
+    if (!selectingReference || busy) return;
+    const p=referencePoint(event);
+    if (!p || p.x<0 || p.x>1 || p.y<0 || p.y>1) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const inside=draftReference && p.x>=draftReference.x && p.x<=draftReference.x+draftReference.width
+      && p.y>=draftReference.y && p.y<=draftReference.y+draftReference.height;
+    const handle=event.target.dataset?.resizeHandle;
+    referenceStart.current={start:p,mode:handle?"resize":inside?"move":"draw",reference:handle||inside?draftReference:null,handle};
+    if(!handle&&!inside) setDraftReference(null);
+  }
+  function referencePointerMove(event) {
+    if (!referenceStart.current) return;
+    const p=referencePoint(event);
+    if (p) {
+      const drag=referenceStart.current;
+      setDraftReference(drag.mode==="move"
+        ? translateLockedReference(drag.reference,p.x-drag.start.x,p.y-drag.start.y)
+        : drag.mode==="resize"
+          ? resizeLockedReference(drag.reference,drag.handle,p.x-drag.start.x,p.y-drag.start.y)
+          : lockedReferenceFromPoints(drag.start,p,videoAspect));
+    }
+  }
+  function referencePointerUp(event) {
+    referencePointerMove(event);
+    referenceStart.current=null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+  }
+  async function useDetectedReference() {
+    if (!videoRef.current?.videoWidth||busy) return;
+    if(referenceScope==="master"){await startAutoStandard();return;}
+    const ref=await onDetectAnimation();
+    if(ref){setDraftReference(ref);setDraftResetTransform(true);}
+  }
+  const autoGuide=lockedReference?.poseReferences?.[activeName];
+  const contact=autoAnchorForAnimation(activeName);
+  const visibleReference=selectingReference?draftReference:lockedMode?effectiveReference:null;
+  const anchorGuide=selectingReference||localOverride?visibleReference:contact!=="shared"&&autoGuide?autoGuide:visibleReference;
+  // The right-hand draft shows the exact output before committing the rectangle.
+  // Memoize the override object so unrelated renders do not trigger video decoding.
+  const previewProfile=useMemo(()=>selectingReference&&draftReference&&referenceScope==="master"
+    ? {...standardizationProfile,placementMode:"locked-reference",lockedReference:draftReference,master:createLockedReferenceMaster(draftReference)}
+    : standardizationProfile,[standardizationProfile,selectingReference,draftReference,referenceScope]);
+  const draftLocal=selectingReference&&draftReference&&referenceScope==="animation"?draftReference:null;
+  const previewLockedMode=previewProfile?.placementMode==="locked-reference";
+  const aspectMatches=visibleReference&&videoAspect>0&&Math.abs(videoAspect/visibleReference.aspect-1)<=0.005;
 
   useEffect(() => {
     setFrameIndex(Math.min(8, Math.max(0, clip.frames.length - 1)));
@@ -4349,9 +5032,24 @@ function CleanStepV2({ clip, animationNames, activeName, onSelect, updateClean, 
     setPreviewView("qa");
     setZoom(100);
     setPickingKeyColor(false);
+    setSelectingReference(false);
+    referenceStart.current=null;
   }, [activeName, clip.frames.length]);
 
   const frame = clip.frames[Math.min(frameIndex, Math.max(0, clip.frames.length - 1))] ?? clip.frames[0];
+  useEffect(()=>setPreviewSource(clip.frames.length&&!clip.cleanupDirty?"applied":"live"),[activeName,clip.frames.length,clip.cleanupDirty]);
+  const showLive=selectingReference||previewSource==="live"||!frame;
+  const usingLive=showLive&&livePreviewState==="live"&&Boolean(liveFrame);
+  const displayFrame=usingLive?liveFrame:frame||"";
+  const previewFrameCount=showLive?Math.max(clip.frames.length,Number(clip.targetFrames)||1):clip.frames.length;
+  function choosePreviewFrame(index) {
+    setFrameIndex(index);
+    const video=videoRef.current;
+    if(video?.readyState>=2 && Number.isFinite(video.duration)){
+      video.pause();
+      video.currentTime=clipFrameTime(clip,index,Math.max(1,previewFrameCount),video.duration);
+    }
+  }
   const requestedChroma = Number(clean.chromaSensitivity);
   const chromaSensitivity = Math.max(
     CLEAN_CHROMA_MIN,
@@ -4360,7 +5058,7 @@ function CleanStepV2({ clip, animationNames, activeName, onSelect, updateClean, 
   const pickedKeyColor = normalizeKeyColor(clean.keyColor);
   const keyColorMode = clean.keyColorMode === "picked" ? "picked" : "auto";
   const effectiveKeyColor = keyColorMode === "picked" ? pickedKeyColor : normalizeKeyColor(clip.sourceKeyColor);
-  const backgroundCutLabel = keyColorMode === "picked" ? "Sampled color cut" : (effectiveKeyColor && isClassicGreenKey(effectiveKeyColor) ? "Green screen cut" : "Background cut");
+  const backgroundCutLabel = keyColorMode === "picked" ? "Sampled color cut" : (isClassicGreenKey(effectiveKeyColor) ? "Green screen cut" : isClassicBlueKey(effectiveKeyColor) ? "Blue screen cut" : "Background cut");
   const backgroundKeyLabel = effectiveKeyColor
     ? `${keyColorToHex(effectiveKeyColor)} · RGB ${effectiveKeyColor.red} / ${effectiveKeyColor.green} / ${effectiveKeyColor.blue}`
     : "pending";
@@ -4382,6 +5080,7 @@ function CleanStepV2({ clip, animationNames, activeName, onSelect, updateClean, 
   function beginKeyColorPick() {
     if (!videoRef.current) return;
     videoRef.current.pause();
+    setSelectingReference(false);
     setPickingKeyColor(true);
   }
 
@@ -4455,8 +5154,8 @@ function CleanStepV2({ clip, animationNames, activeName, onSelect, updateClean, 
     let timer = 0;
     setLiveFrame(frame || "");
 
-    if (!clip.sourceFile || busy) {
-      setLivePreviewState(clip.sourceFile ? "applied" : "unavailable");
+    if (!showLive || !clip.sourceFile || busy) {
+      setLivePreviewState(frame ? "applied" : "unavailable");
       return undefined;
     }
 
@@ -4470,7 +5169,11 @@ function CleanStepV2({ clip, animationNames, activeName, onSelect, updateClean, 
         duration: clip.duration,
         sourcePlacement: clip.sourcePlacement,
         sourceKeyColor: clip.sourceKeyColor,
-        clean,
+        reversePlayback: clip.reversePlayback,
+        loopWindow:clip.loopWindow,targetFps:clip.targetFps,
+        standardizationProfile:previewProfile,
+        clean:draftLocal?{...clean,anchorOverride:draftLocal,anchorScale:localOverride&&!draftResetTransform?clean.anchorScale:1,
+          ...(draftResetTransform?{offsetX:0,offsetY:0}:{})}:clean,
       }, frameIndex).then((value) => {
         if (cancelled) return;
         setLiveFrame(value || frame || "");
@@ -4486,13 +5189,50 @@ function CleanStepV2({ clip, animationNames, activeName, onSelect, updateClean, 
       cancelled = true;
       if (timer) window.clearTimeout(timer);
     };
-  }, [activeName, frameIndex, frame, cleanupPreviewKey, busy, clip.sourceFile, clip.frames.length, clip.targetFrames, clip.duration, clip.sourcePlacement, clip.sourceKeyColor]);
+  }, [activeName, frameIndex, frame, cleanupPreviewKey, busy, clip.sourceFile, clip.frames.length, clip.targetFrames, clip.duration, clip.sourcePlacement, clip.sourceKeyColor, clip.reversePlayback, clip.loopWindow, clip.targetFps, previewProfile, draftLocal, draftResetTransform, clean.anchorOverride, clean.anchorScale, clean.offsetX, clean.offsetY, showLive]);
 
   return <section className="studio-grid">
     <div className="studio-panel studio-span-5">
       <div className="studio-panel-heading"><h2>Original source</h2><select value={activeName} onChange={(event) => onSelect(event.target.value)}>{animationNames.map((name) => <option key={name} value={name}>{labelFor(name)}</option>)}</select></div>
-      <div className={"studio-video-preview " + (pickingKeyColor ? "is-picking-key" : "")}>{clip.sourceUrl ? <video ref={videoRef} src={clip.sourceUrl} controls={!pickingKeyColor} muted onClick={pickKeyColorFromVideo} aria-label={pickingKeyColor ? "Click the video background to sample the cleanup key color" : "Original source video"} /> : <div className="studio-placeholder">Import {labelFor(activeName)}.mp4</div>}{pickingKeyColor ? <div className="studio-key-pick-hint">Click the background color in this paused frame</div> : null}</div>
-      <div className="studio-stats"><div>Frames <strong>{clip.frames.length || "-"}</strong></div><div>Cleanup V7 Sampled Key <strong>{clean.preset === "fx" ? "FX / Glow" : "Normal character"}</strong></div><div>Master scale <strong>{masterReady ? "LOCKED" : "pending"}</strong></div>{metrics && <div>Pose <strong>{metrics.poseGroup}{deviationPercent == null ? "" : " · " + (deviationPercent >= 0 ? "+" : "") + deviationPercent + "%"}</strong></div>}</div>
+      <div className="studio-reference-panel">
+        <div className="studio-actions">
+          <button type="button" className="studio-button studio-primary" disabled={busy||activeName!=="idle"||!clip.sourceFile||!videoAspect} onClick={startAutoStandard}>Auto Standard</button>
+          <button type="button" className={"studio-button "+(!lockedMode?"studio-primary":"")} disabled={busy||!lockedMode||activeName!=="idle"} onClick={()=>{setSelectingReference(false);onPlacementReference(null);}}>Auto Fit</button>
+          <button type="button" className={"studio-button "+(lockedMode?"studio-primary":"")} disabled={busy||activeName!=="idle"||!clip.sourceFile||!videoAspect} onClick={()=>startReferenceSelection("master")}>Select Idle reference border</button>
+          {lockedMode&&activeName!=="idle"&&<button type="button" className="studio-button studio-primary" disabled={busy||!clip.sourceFile||!videoAspect} onClick={()=>startReferenceSelection("animation")}>Adjust this animation border</button>}
+        </div>
+        <small className="studio-note">{lockedMode?(localOverride?"Animation override · Master remains unchanged":"Locked Reference · inherits Idle Master"):"Auto Fit · per-animation silhouette fitting"}</small>
+        {lockedMode&&activeName!=="idle"&&!selectingReference&&<div className="studio-actions">
+          <button type="button" className="studio-button" disabled={busy||!clip.sourceFile||(!localOverride&&!Number(clean.offsetX)&&!Number(clean.offsetY))} onClick={()=>onAnimationReference(null)}>Reset to Master</button>
+          <button type="button" className="studio-button studio-primary" disabled={busy||!clip.sourceFile||(Boolean(clip.sheet)&&!clip.cleanupDirty)} onClick={onApplySelected}>Apply Selected</button>
+        </div>}
+        {activeName!=="idle"&&!lockedMode&&<button type="button" className="studio-button" disabled={busy} onClick={()=>onSelect("idle")}>Open Idle to select reference</button>}
+        {selectingReference&&<div className="studio-reference-select">
+          <p className="studio-note">Auto Standard detects the shared pose envelope. Animation border changes position only; Scale adjusts size explicitly. Hang uses the top guide, directional climb uses the side guide. Appear / Disappear preserve Idle scale and fit outer FX.</p>
+          <div className="studio-actions">
+            <button type="button" className="studio-button" disabled={busy||!clip.sourceFile||!videoAspect} onClick={useDetectedReference}>{referenceScope==="master"?"Use detected bounds (Auto Standard)":usesCharacterCoreMeasurement(activeName)?"Use Idle Master + full FX":"Use detected animation bounds"}</button>
+            <button type="button" className="studio-button" onClick={()=>{referenceStart.current=null;setDraftReference(null);}}>New border</button>
+            <button type="button" className="studio-button studio-primary" disabled={!draftReference||busy} onClick={async()=>{if(referenceScope==="master"){onPlacementReference(draftReference);setSelectingReference(false);}else if(await onAnimationReference(draftReference,draftResetTransform)){setSelectingReference(false);}}}>{referenceScope==="master"?"Apply Reference to All Animations":"Apply Selected"}</button>
+            <button type="button" className="studio-button" onClick={()=>{setSelectingReference(false);referenceStart.current=null;}}>Cancel</button>
+          </div>
+          {draftReference&&<small className="studio-note">{Math.round(draftReference.width*100)}% × {Math.round(draftReference.height*100)}% of source · {Math.round(draftReference.width*(videoRef.current?.videoWidth||0))} × {Math.round(draftReference.height*(videoRef.current?.videoHeight||0))} px</small>}
+        </div>}
+        {lockedMode&&lockedReference&&videoAspect>0&&Math.abs(videoAspect/lockedReference.aspect-1)<=0.005&&<small className="studio-note">Master: {Math.round(lockedReference.width*(videoRef.current?.videoWidth||0))} × {Math.round(lockedReference.height*(videoRef.current?.videoHeight||0))} px{localOverride?" · Local override: "+Math.round(localOverride.width*(videoRef.current?.videoWidth||0))+" × "+Math.round(localOverride.height*(videoRef.current?.videoHeight||0))+" px":""}</small>}
+        {lockedMode&&visibleReference&&!aspectMatches&&videoAspect>0&&<p className="studio-warning">Source aspect ratio does not match the reference. Adjust this animation border.</p>}
+      </div>
+      <div className={"studio-video-preview " + (pickingKeyColor ? "is-picking-key" : "")}>{clip.sourceUrl ? <video ref={videoRef} src={clip.sourceUrl} controls={!pickingKeyColor&&!selectingReference} muted onLoadedMetadata={(event)=>{const v=event.currentTarget;setVideoAspect(v.videoWidth/Math.max(1,v.videoHeight));}} onClick={pickKeyColorFromVideo} aria-label={pickingKeyColor ? "Click the video background to sample the cleanup key color" : "Original source video"} /> : <div className="studio-placeholder">Import {labelFor(activeName)}.mp4</div>}
+        {clip.sourceUrl&&videoAspect>0&&(selectingReference||aspectMatches)&&<svg className={"studio-reference-overlay "+(selectingReference?"is-selecting":"")} viewBox={`0 0 ${videoAspect} 1`} preserveAspectRatio="xMidYMid meet" onPointerDown={referencePointerDown} onPointerMove={referencePointerMove} onPointerUp={referencePointerUp} onPointerCancel={()=>{referenceStart.current=null;}} aria-label="Idle reference border and anchor guides">
+          {aspectMatches&&<g fill="none" vectorEffect="non-scaling-stroke">
+            <rect x={visibleReference.x*videoAspect} y={visibleReference.y} width={visibleReference.width*videoAspect} height={visibleReference.height} className="studio-reference-border" vectorEffect="non-scaling-stroke"/>
+            <line x1={(visibleReference.x+visibleReference.width/2)*videoAspect} y1={visibleReference.y} x2={(visibleReference.x+visibleReference.width/2)*videoAspect} y2={visibleReference.y+visibleReference.height} className="studio-reference-center" vectorEffect="non-scaling-stroke"/>
+            {contact==="left"||contact==="right"?<line x1={(anchorGuide.x+(contact==="right"?anchorGuide.width:0))*videoAspect} y1={anchorGuide.y} x2={(anchorGuide.x+(contact==="right"?anchorGuide.width:0))*videoAspect} y2={anchorGuide.y+anchorGuide.height} className="studio-reference-baseline" vectorEffect="non-scaling-stroke"/>:<line x1={anchorGuide.x*videoAspect} y1={anchorGuide.y+(contact==="top"?0:anchorGuide.height)} x2={(anchorGuide.x+anchorGuide.width)*videoAspect} y2={anchorGuide.y+(contact==="top"?0:anchorGuide.height)} className="studio-reference-baseline" vectorEffect="non-scaling-stroke"/>}
+            {selectingReference&&[["nw",0,0],["n",.5,0],["ne",1,0],["w",0,.5],["e",1,.5],["sw",0,1],["s",.5,1],["se",1,1]].map(([handle,x,y])=><rect key={handle} data-resize-handle={handle} className={"studio-reference-handle handle-"+handle}
+              x={(visibleReference.x+visibleReference.width*x)*videoAspect-.018} y={visibleReference.y+visibleReference.height*y-.018}
+              width={.036} height={.036} rx={.005} vectorEffect="non-scaling-stroke"/>)}
+          </g>}
+        </svg>}
+        {pickingKeyColor ? <div className="studio-key-pick-hint">Click the background color in this paused frame</div> : null}</div>
+      <div className="studio-stats"><div>Frames <strong>{clip.frames.length || "-"}</strong></div><div>Cleanup V7 Sampled Key <strong>{clean.preset === "fx" ? "FX / Glow" : "Normal character"}</strong></div><div>Master scale <strong>{localOverride?Number(clean.anchorScale||1).toFixed(2)+"× Master":masterReady ? "LOCKED" : "pending"}</strong></div>{metrics && <div>Pose <strong>{metrics.poseGroup}{deviationPercent == null ? "" : " · " + (deviationPercent >= 0 ? "+" : "") + deviationPercent + "%"}</strong></div>}</div>
       <div className="studio-fields">
         <label className="studio-field">Cleanup preset<select value={clean.preset} onChange={(event) => updateClean("preset", event.target.value)}><option value="normal">Normal character</option><option value="fx">FX / Glow</option></select></label>
         <Field label="Cleanup strength" value={String(clean.strength)} suffix="x" onChange={(value) => updateClean("strength", value)} />
@@ -4538,22 +5278,23 @@ function CleanStepV2({ clip, animationNames, activeName, onSelect, updateClean, 
           <div className="studio-advanced-cleanup-grid">
             <CleanupTuningField label="Foreground protect" value={clean.foregroundProtect} busy={busy} onChange={(value) => updateClean("foregroundProtect", value)} help="Increase when dark, light, or low-saturation character detail is being cut." />
             <CleanupTuningField label="Key color tolerance" value={clean.keyTolerance} busy={busy} onChange={(value) => updateClean("keyTolerance", value)} help="How far a pixel may drift from the selected or detected key color. Lower protects the character; higher removes a wider range around the backdrop color." />
-            <CleanupTuningField label="Dark shadow cut" value={clean.shadowCut} busy={busy} onChange={(value) => updateClean("shadowCut", value)} help="Used mainly by automatic classic-green cleanup to recover dark compressed screen shadows. Sampled-key mode relies primarily on the selected color and tolerance." />
+            <CleanupTuningField label="Dark shadow cut" value={clean.shadowCut} busy={busy} onChange={(value) => updateClean("shadowCut", value)} help="Recover dark compressed shadows with green or blue keys. Other sampled colors rely primarily on key tolerance." />
             <CleanupTuningField label="Enclosed key cut" value={clean.interiorCut} busy={busy} onChange={(value) => updateClean("interiorCut", value)} help="Removes near-key background trapped inside closed gaps such as between legs, arms, hair, or props while protecting colors farther from the selected key." />
             <CleanupTuningField label="Matte contract" value={clean.matteContract} busy={busy} onChange={(value) => updateClean("matteContract", value)} help="Shrinks semi-transparent edges. Set near 0% if the character outline or face is being eaten." />
             <CleanupTuningField label="Edge feather" value={clean.edgeFeather} busy={busy} onChange={(value) => updateClean("edgeFeather", value)} help="Softens the alpha edge. Keep low for crisp characters; raise slightly for jagged edges." />
-            <CleanupTuningField label="De-spill" value={clean.despill} busy={busy} onChange={(value) => updateClean("despill", value)} help="Neutralizes green spill on retained 1–3 px character edges without changing alpha. Raise this after the silhouette is already correct." />
+            <CleanupTuningField label="De-spill" value={clean.despill} busy={busy} onChange={(value) => updateClean("despill", value)} help="Reduces green or blue screen color on retained edges. Raise this after the silhouette is already correct." />
           </div>
         </details>
         <label className="studio-field studio-transform-field">
-          <span>Scale <b>{Number(clean.scale).toFixed(2)}×</b></span>
+          <span>Scale <b>{lockedMode?(localOverride?Number(clean.anchorScale||1).toFixed(2)+"×":"Locked"):Number(clean.scale).toFixed(2)+"×"}</b></span>
           <input
             type="range"
             min={CLEAN_SCALE_MIN}
             max={CLEAN_SCALE_MAX}
             step={CLEAN_SCALE_STEP}
-            value={Math.max(CLEAN_SCALE_MIN, Math.min(CLEAN_SCALE_MAX, Number(clean.scale) || 1))}
-            onChange={(event) => updateClean("scale", event.target.value)}
+            value={Math.max(CLEAN_SCALE_MIN, Math.min(CLEAN_SCALE_MAX, Number(lockedMode?(localOverride?clean.anchorScale:1):clean.scale)||1))}
+            disabled={busy||(lockedMode&&!localOverride)}
+            onChange={(event) => updateClean(lockedMode?"anchorScale":"scale", event.target.value)}
             aria-label="Character scale"
           />
         </label>
@@ -4582,40 +5323,45 @@ function CleanStepV2({ clip, animationNames, activeName, onSelect, updateClean, 
           />
         </label>
       </div>
-      <div className="studio-actions"><button type="button" className="studio-button studio-primary" disabled={busy || !clip.sourceFile} onClick={onApply}>Apply Cleanup V7 Sampled Key</button><button type="button" className="studio-button" disabled={busy} onClick={onApplyAll}>Apply Cleanup V7 Sampled Key to all</button><button type="button" className="studio-button" disabled={busy || !clip.frames.length} onClick={onAutoAlign}>Auto-align feet</button></div>
-      <p className="studio-note">Cleanup V7 supports two key sources: <strong>Pick from video</strong> samples the backdrop color directly from the paused source frame, while <strong>Auto detect</strong> estimates the dominant edge color. No fixed #00FF00 or #E0E0E0 fallback is used. Green sampled keys use the connected chroma/de-spill path with the actual selected RGB; gray, white, blue, or other flat colors use the generic sampled-key color-to-alpha matte. Recommended order: Pick key → Sampled color cut → Key color tolerance → Matte contract → Edge feather.</p>
+      <div className="studio-actions"><button type="button" className="studio-button studio-primary" disabled={busy || !clip.sourceFile} onClick={onApply}>Apply Cleanup V7 Sampled Key</button><button type="button" className="studio-button" disabled={busy} onClick={onApplyAll}>Apply Cleanup V7 Sampled Key to all</button><button type="button" className="studio-button" disabled={busy || lockedMode || !clip.frames.length} onClick={onAutoAlign}>Auto-align feet</button></div>
+      <p className="studio-note">Cleanup V7 supports two key sources: <strong>Pick from video</strong> samples the backdrop color directly from the paused source frame, while <strong>Auto detect</strong> estimates the dominant edge color. No fixed #00FF00 or #E0E0E0 fallback is used. Green sampled keys use connected chroma/de-spill, normal blue clips use adaptive shadow and gap cleanup, and other colors or non-green FX use the generic sampled-key matte. Recommended order: Pick key → Sampled color cut → Key color tolerance → Matte contract → Edge feather.</p>
     </div>
 
     <div className="studio-panel studio-span-7">
-      <div className="studio-panel-heading"><h2>{previewView === "qa" ? "Cleanup QA" : "Final Anchor Preview"}</h2><span>{previewView === "qa" ? (livePreviewState === "updating" ? "Updating live source preview…" : livePreviewState === "live" ? "Live source preview · Apply to bake all frames" : livePreviewState === "error" ? "Live preview failed · showing last applied frame" : "Inspect edge matte before compose") : "Exact 512×512 placement used by the sprite pipeline"}</span></div>
+      <div className="studio-panel-heading"><h2>{previewView === "qa" ? "Cleanup QA" : "Final Anchor Preview"}</h2><span>{!showLive ? "Applied frame · same pixels as Sprite Sheet" : livePreviewState==="updating"?"Updating live source preview…":usingLive?"Live draft · Apply to bake all frames":livePreviewState==="error"?"Live preview failed · showing last applied frame":"Live preview pending"}</span></div>
+      <div className="studio-actions studio-preview-mode-actions">
+        <button type="button" className={"studio-button "+(!showLive?"studio-primary":"")} disabled={!frame} onClick={()=>setPreviewSource("applied")}>Applied frame (Sprite Sheet)</button>
+        <button type="button" className={"studio-button "+(showLive?"studio-primary":"")} disabled={!clip.sourceFile||busy} onClick={()=>setPreviewSource("live")}>Live cleanup draft</button>
+      </div>
+      {clip.cleanupDirty&&<p className="studio-warning">Cleanup settings changed. Apply before composing or building.</p>}
       <div className="studio-actions studio-preview-mode-actions">
         <button type="button" className={"studio-button " + (previewView === "qa" ? "studio-primary" : "")} onClick={() => setPreviewView("qa")}>Cleanup QA</button>
         <button type="button" className={"studio-button " + (previewView === "anchor" ? "studio-primary" : "")} onClick={() => setPreviewView("anchor")}>Final Anchor Preview</button>
       </div>
       {previewView === "qa"
-        ? <CleanupFramePreview frame={liveFrame || frame} mode={qaMode} zoom={zoom} scale={clean.scale} offsetX={clean.offsetX} offsetY={clean.offsetY} />
-        : <FinalAnchorPreview frame={liveFrame || frame} scale={clean.scale} offsetX={clean.offsetX} offsetY={clean.offsetY} />}
+        ? <CleanupFramePreview frame={displayFrame} mode={qaMode} zoom={zoom} scale={usingLive&&!previewLockedMode?clean.scale:1} offsetX={usingLive&&!previewLockedMode?clean.offsetX:0} offsetY={usingLive&&!previewLockedMode?clean.offsetY:0} keyColor={effectiveKeyColor} />
+        : <FinalAnchorPreview frame={displayFrame} scale={usingLive&&!previewLockedMode?clean.scale:1} offsetX={usingLive&&!previewLockedMode?clean.offsetX:0} offsetY={usingLive&&!previewLockedMode?clean.offsetY:0} />}
       {previewView === "qa" ? <div className="studio-actions">
         {["checker", "black", "white", "gray", "alpha", "spill"].map((mode) => <button type="button" key={mode} className={"studio-button " + (qaMode === mode ? "studio-primary" : "")} onClick={() => setQaMode(mode)}>{mode === "spill" ? "Spill detector" : mode === "alpha" ? "Alpha mask" : mode[0].toUpperCase() + mode.slice(1)}</button>)}
       </div> : null}
       <div className="studio-fields">
-        <label className="studio-field">Frame<input type="range" min="0" max={Math.max(0, clip.frames.length - 1)} value={Math.min(frameIndex, Math.max(0, clip.frames.length - 1))} disabled={!clip.frames.length} onChange={(event) => setFrameIndex(Number(event.target.value))} /></label>
+        <label className="studio-field">Frame<input type="range" min="0" max={Math.max(0,previewFrameCount-1)} value={Math.min(frameIndex,Math.max(0,previewFrameCount-1))} disabled={!previewFrameCount||busy} onChange={(event)=>choosePreviewFrame(Number(event.target.value))} /></label>
         {previewView === "qa" ? <label className="studio-field">QA zoom<select value={String(zoom)} onChange={(event) => setZoom(Number(event.target.value))}><option value="100">100%</option><option value="200">200%</option><option value="400">400%</option><option value="800">800%</option></select></label> : null}
       </div>
-      <div className="studio-stats"><div>Frame <strong>{clip.frames.length ? (frameIndex + 1) + " / " + clip.frames.length : "-"}</strong></div>{previewView === "qa" ? <><div>Mode <strong>{qaMode}</strong></div><div>Zoom <strong>{zoom}%</strong></div></> : <><div>Canvas <strong>512×512</strong></div><div>Placement <strong>{metrics?.pairScaleLocked ? "PAIR LOCK" : clip.sourcePlacement?.standardized ? "MASTER" : "SOURCE FIT"}</strong></div></>}</div>
-      <p className="studio-note">{previewView === "qa" ? "Spill detector marks residual green-dominant pixels in magenta. Alpha mask should show a clean silhouette without floating gray islands. Black/White are the fastest way to catch pale matte halos." : metrics?.pairScaleLocked ? `Scale is locked to ${labelFor(metrics.placementReference)} while center and feet baseline are measured from this animation.` : "This is the final anchored 512×512 frame used before sprite-sheet composition. Use it to judge character size and feet alignment; QA zoom does not affect this view."}</p>
+      <div className="studio-stats"><div>Frame <strong>{previewFrameCount ? (Math.min(frameIndex,previewFrameCount-1)+1)+" / "+previewFrameCount : "-"}</strong></div>{previewView === "qa" ? <><div>Mode <strong>{qaMode}</strong></div><div>Zoom <strong>{zoom}%</strong></div></> : <><div>Canvas <strong>512×512</strong></div><div>Placement <strong>{metrics?.pairScaleLocked ? "PAIR LOCK" : clip.sourcePlacement?.standardized ? "MASTER" : "SOURCE FIT"}</strong></div></>}</div>
+      <p className="studio-note">{previewView === "qa" ? "Spill detector marks residual green or blue screen-colored pixels in magenta. Alpha mask should show a clean silhouette without floating gray islands. Black/White are the fastest way to catch pale matte halos." : metrics?.pairScaleLocked ? `Scale is locked to ${labelFor(metrics.placementReference)} while center and feet baseline are measured from this animation.` : (showLive?"Draft placement; Apply before it becomes part of the Sprite Sheet.":"This is the applied 512×512 frame used by Sprite Sheet composer.")}</p>
     </div>
   </section>;
 }
 
 function SheetStepV2({ clip, animationNames, activeName, onSelect, onCompose, onComposeAll, busy, sampledCount, readyCount }) {
-  const grid = gridFor(clip.frames.length || clip.targetFrames);
+  const grid = gridFor((clip.frames.length || clip.targetFrames)+(clip.readyFrame?1:0));
   return <section className="studio-grid">
     <div className="studio-panel studio-span-7">
       <div className="studio-panel-heading"><h2>Sheet composer <span>{readyCount}/{animationNames.length} ready</span></h2><select value={activeName} onChange={(event) => onSelect(event.target.value)}>{animationNames.map((name) => <option key={name} value={name}>{labelFor(name)}</option>)}</select></div>
       <div className="studio-sheet-meta"><strong>{activeName}.png</strong><span>{grid.columns}x{grid.rows} grid ยท {clip.frames.length} sampled frames</span></div>
       {clip.sheet ? <img className="studio-sheet-image" src={clip.sheet.sheetUrl} alt={activeName + " sprite sheet"} /> : <div className="studio-sheet-grid">{Array.from({ length: grid.columns * grid.rows }, (_, index) => <span className={index < clip.frames.length ? "is-highlight" : ""} key={index}>{index < clip.frames.length ? String(index).padStart(2, "0") : "-"}</span>)}</div>}
-      <div className="studio-stats"><div>Sampled <strong>{sampledCount}/{animationNames.length}</strong></div><div>Used <strong>{clip.frames.length} cells</strong></div><div>Output <strong>{grid.columns * FRAME_WIDTH}x{grid.rows * FRAME_HEIGHT}</strong></div></div>
+      <div className="studio-stats"><div>Sampled <strong>{sampledCount}/{animationNames.length}</strong></div><div>Used <strong>{clip.frames.length+(clip.readyFrame?1:0)} cells</strong></div><div>Output <strong>{grid.columns * FRAME_WIDTH}x{grid.rows * FRAME_HEIGHT}</strong></div></div>
     </div>
     <div className="studio-panel studio-span-5">
       <h2>Compose sheets</h2>
@@ -4623,7 +5369,7 @@ function SheetStepV2({ clip, animationNames, activeName, onSelect, onCompose, on
       <div className="studio-check">โ“ Row-major indexing</div>
       <div className="studio-check">โ“ PNG transparency</div>
       <div className="studio-actions"><button type="button" className="studio-button studio-primary" disabled={busy || !clip.frames.length} onClick={onCompose}>Compose selected</button><button type="button" className="studio-button" disabled={busy || !sampledCount} onClick={onComposeAll}>Compose all sampled</button></div>
-      <p className="studio-note">The final package requires the {SOURCE_ANIMATION_COUNT}-animation Standard compatibility set. Climb Top, Drag Release, directional climb/hang, and custom sheets are optional. Studio derives climb_ready from climb_up frame 0; when directional Climb Up Left/Right are authored it also derives non-mirrored climb_ready_left/right poses. idle_neutral is derived from idle.</p>
+      <p className="studio-note">The final package requires the {SOURCE_ANIMATION_COUNT}-animation Standard compatibility set. Climb Top, Drag Release, directional climb/hang, and custom sheets are optional. Studio keeps the original Climb Ready pose in an extra sprite cell when a trimmed loop is used; otherwise it derives it from frame 0. Directional Climb Up Left/Right preserve their own ready poses. idle_neutral is derived from idle.</p>
     </div>
   </section>;
 }
@@ -4635,7 +5381,9 @@ function runtimeThumbnailFrame(clip) {
 }
 
 function thumbnailFrameForName(clips, name) {
-  if (name === "climb_ready") return clips.climb_up?.frames?.[0] ?? "";
+  if (name === "climb_ready") return clips.climb_up?.readyFrame ?? clips.climb_up?.frames?.[0] ?? "";
+  if(name==="climb_ready_left")return clips.climb_up_left?.readyFrame??clips.climb_up_left?.frames?.[0]??"";
+  if(name==="climb_ready_right")return clips.climb_up_right?.readyFrame??clips.climb_up_right?.frames?.[0]??"";
   if (name === "idle_neutral") return runtimeThumbnailFrame(clips.idle);
   return runtimeThumbnailFrame(clips[name]);
 }
@@ -4703,7 +5451,7 @@ async function animationThumbnailBlob(frameDataUrl) {
   return blob;
 }
 
-function PreviewStepInteractive({ project, clips, clip, animationNames, activeName, onSelect, readyCount, audioWarnings, locale }) {
+function PreviewStepInteractive({ project, clips, clip, animationNames, activeName, onSelect, readyCount, audioWarnings, qcIssues = [], locale, onFixQc }) {
   const [exportingPreview, setExportingPreview] = useState(false);
   const [exportNotice, setExportNotice] = useState("");
   async function exportPublicPreview() {
@@ -4746,7 +5494,7 @@ function PreviewStepInteractive({ project, clips, clip, animationNames, activeNa
     const player = audioRef.current;
     if (!player) return;
     if (playing) {
-      if (frameIndex === 0) player.currentTime = 0;
+      if (frameIndex === 0) player.currentTime = audio.mode==='source'?(clip.loopWindow?.start??0):0;
       player.play().catch(() => undefined);
     } else {
       player.pause();
@@ -4760,7 +5508,7 @@ function PreviewStepInteractive({ project, clips, clip, animationNames, activeNa
         const next = current + 1;
         if (next < clip.frames.length) return next;
         if (loop) {
-          if (audioRef.current && audio.loop) audioRef.current.currentTime = 0;
+          if (audioRef.current && audio.loop) audioRef.current.currentTime = audio.mode==='source'?(clip.loopWindow?.start??0):0;
           return 0;
         }
         setPlaying(false);
@@ -4780,11 +5528,15 @@ function PreviewStepInteractive({ project, clips, clip, animationNames, activeNa
   const masterReady = Boolean(project.standardizationProfile?.master);
   const previewDescription = String(locale === "th" ? (project.descriptionTh || project.descriptionEn || "") : (project.descriptionEn || project.descriptionTh || "")).trim();
 
-  return <section className="studio-grid"><div className="studio-panel studio-span-5"><h2>Runtime preview</h2><div className="studio-preview-metadata"><strong>{project.name}</strong><p>{previewDescription || "No character description"}</p><small>{project.author || "Local preview"} · {normalizeCharacterLicense(project.license)} · {CURRENT_CHARACTER_SCHEMA}</small></div><button className="studio-button" type="button" disabled={exportingPreview || !readyCount} onClick={exportPublicPreview}>{exportingPreview ? "Exporting…" : "Export Store preview (public)"}</button><p className="studio-note">Separate low-resolution public images. No private package or audio. Review before publishing.</p>{exportNotice && <p role="status">{exportNotice}</p>}<FramePreview frame={clip.frames[frameIndex] ?? clip.frames[0]} /><div className="studio-actions"><button type="button" className="studio-button studio-primary" disabled={!clip.frames.length} onClick={togglePlayback}>{playing ? "Pause" : "Play"} Animation + Sound</button><button type="button" className="studio-button" disabled={!clip.frames.length} onClick={() => setLoop((current) => !current)}>{loop ? "Loop on" : "Loop off"}</button></div><div className="studio-stats">Frame <strong>{clip.frames.length ? String(frameIndex + 1).padStart(2, "0") + " / " + clip.frames.length : "-"}</strong> / FPS <strong>{clip.targetFps}</strong> / Duration <strong>{(clip.frames.length / clip.targetFps).toFixed(2)}s</strong></div><div className="studio-note">SFX: {audio.mode === "none" ? "None" : (audio.mode === "source" ? "Source video audio" : (audio.externalFile?.name ?? "External audio not attached"))}</div></div><div className="studio-panel studio-span-7"><h2>Quality report</h2><div className="studio-check">✓ {readyCount} animation sheet(s) composed</div><div className="studio-check">✓ Character master scale {masterReady ? "calibrated from " + labelFor(project.standardizationProfile?.referenceAnimation || "idle") : "pending"}</div><div className="studio-check">✓ {standardizedCount}/{animationNames.length} sampled animations use master-scale placement</div>{safetyLimited.length > 0 && <div className="studio-warning">Consistency warning: safety scaling was required for {safetyLimited.slice(0, 4).join(", ")}{safetyLimited.length > 4 ? "…" : ""}. Review these extreme poses for clipping.</div>}<div className="studio-check">✓ character/3 entry can be generated</div><div className="studio-check">✓ assets/preview.png is generated from Idle frame 1</div><div className="studio-check">✓ Reviewed SFX is packaged as Character/3 audioProfile</div>{audioWarnings.length > 0 && <div className="studio-warning">SFX warning (non-blocking): {audioWarnings.slice(0, 2).join(" ")} Missing external files are treated as No sound until re-attached.</div>}<div className="studio-check">โ“ Runtime-default teleport uses portal.blue / below-feet</div><div className="studio-check">✓ Packaged Desktop signing is handled by the Electron bridge + bundled OCP signer; browser mode is preview/development only</div><div className="studio-check">✓ {thumbnailNamesForClips(clips).length} embedded animation thumbnails will be packaged at {ANIMATION_THUMBNAIL_SIZE}×{ANIMATION_THUMBNAIL_SIZE}</div><p className="studio-note">Thumbnail preview uses the representative frame that Studio will embed into assets/thumbnails/*.png. climb_ready is derived from climb_up frame 1 and idle_neutral is derived from idle. Runtime/Electron can consume these package assets directly in the next integration phase.</p><div className="studio-thumbnail-grid">{thumbnailNamesForClips(clips).map((name) => { const thumbnail = thumbnailFrameForName(clips, name); return <button type="button" className={name === activeName ? "is-selected" : ""} key={name} onClick={() => { if (animationNames.includes(name)) onSelect(name); else onSelect(name === "climb_ready" ? "climb_up" : "idle"); }}><span>{thumbnail ? <img src={thumbnail} alt={labelFor(name) + " embedded thumbnail preview"} /> : <i>No preview</i>}</span><b>{labelFor(name)}</b></button>; })}</div><select value={activeName} onChange={(event) => onSelect(event.target.value)}>{animationNames.map((name) => <option key={name} value={name}>{labelFor(name)}</option>)}</select></div></section>;
+  return <section className="studio-grid"><div className="studio-panel studio-span-5"><h2>Runtime preview</h2><div className="studio-preview-metadata"><strong>{project.name}</strong><p>{previewDescription || "No character description"}</p><small>{project.author || "Local preview"} · {normalizeCharacterLicense(project.license)} · {CURRENT_CHARACTER_SCHEMA}</small></div><button className="studio-button" type="button" disabled={exportingPreview || !readyCount} onClick={exportPublicPreview}>{exportingPreview ? "Exporting…" : "Export Store preview (public)"}</button><p className="studio-note">Separate low-resolution public images. No private package or audio. Review before publishing.</p>{exportNotice && <p role="status">{exportNotice}</p>}<FramePreview frame={clip.frames[frameIndex] ?? clip.frames[0]} /><div className="studio-actions"><button type="button" className="studio-button studio-primary" disabled={!clip.frames.length} onClick={togglePlayback}>{playing ? "Pause" : "Play"} Animation + Sound</button><button type="button" className="studio-button" disabled={!clip.frames.length} onClick={() => setLoop((current) => !current)}>{loop ? "Loop on" : "Loop off"}</button></div><div className="studio-stats">Frame <strong>{clip.frames.length ? String(frameIndex + 1).padStart(2, "0") + " / " + clip.frames.length : "-"}</strong> / FPS <strong>{clip.targetFps}</strong> / Duration <strong>{(clip.frames.length / clip.targetFps).toFixed(2)}s</strong></div><div className="studio-note">SFX: {audio.mode === "none" ? "None" : (audio.mode === "source" ? "Source video audio" : (audio.externalFile?.name ?? "External audio not attached"))}</div></div><div className="studio-panel studio-span-7"><h2>Quality report</h2>{qcIssues.length>0?<div className="studio-warning" role="alert"><strong>Build blockers ({qcIssues.length})</strong><ul>{qcIssues.map((issue,index)=><li key={index}>{issue}{onFixQc&&wizardQcTarget(issue,animationNames,labelFor)&&<button type="button" className="studio-button studio-wizard-action" onClick={()=>onFixQc(issue)}>Go to Step {wizardQcTarget(issue,animationNames,labelFor).step+1} →</button>}</li>)}</ul></div>:<div className="studio-check">✓ QC checks complete</div>}<div className="studio-check">✓ {readyCount} animation sheet(s) composed</div><div className="studio-check">✓ Character master scale {masterReady ? "calibrated from " + labelFor(project.standardizationProfile?.referenceAnimation || "idle") : "pending"}</div><div className="studio-check">✓ {standardizedCount}/{animationNames.length} sampled animations use master-scale placement</div>{safetyLimited.length > 0 && <div className="studio-warning">Consistency warning: safety scaling was required for {safetyLimited.slice(0, 4).join(", ")}{safetyLimited.length > 4 ? "…" : ""}. Review these extreme poses for clipping.</div>}<div className="studio-check">✓ character/3 entry can be generated</div><div className="studio-check">✓ assets/preview.png is generated from Idle frame 1</div><div className="studio-check">✓ Reviewed SFX is packaged as Character/3 audioProfile</div>{audioWarnings.length > 0 && <div className="studio-warning">SFX warning (non-blocking): {audioWarnings.slice(0, 2).join(" ")} Missing external files are treated as No sound until re-attached.</div>}<div className="studio-check">โ“ Runtime-default teleport uses portal.blue / below-feet</div><div className="studio-check">✓ Packaged Desktop signing is handled by the Electron bridge + bundled OCP signer; browser mode is preview/development only</div><div className="studio-check">✓ {thumbnailNamesForClips(clips).length} embedded animation thumbnails will be packaged at {ANIMATION_THUMBNAIL_SIZE}×{ANIMATION_THUMBNAIL_SIZE}</div><p className="studio-note">Thumbnail preview uses the representative frame that Studio will embed into assets/thumbnails/*.png. Climb Ready uses the saved original ready pose (or Climb Up frame 1 when no loop is trimmed); idle_neutral is derived from idle. Runtime/Electron can consume these package assets directly in the next integration phase.</p><div className="studio-thumbnail-grid">{thumbnailNamesForClips(clips).map((name) => { const thumbnail = thumbnailFrameForName(clips, name); return <button type="button" className={name === activeName ? "is-selected" : ""} key={name} onClick={() => { if (animationNames.includes(name)) onSelect(name); else onSelect(name === "climb_ready" ? "climb_up" : "idle"); }}><span>{thumbnail ? <img src={thumbnail} alt={labelFor(name) + " embedded thumbnail preview"} /> : <i>No preview</i>}</span><b>{labelFor(name)}</b></button>; })}</div><select value={activeName} onChange={(event) => onSelect(event.target.value)}>{animationNames.map((name) => <option key={name} value={name}>{labelFor(name)}</option>)}</select></div></section>;
 }
 
-function BuildStepV2({ jsonPreview, project, buildMetrics, sourceCount, readyCount, standardSourceCount, standardReadyCount, thumbnailCount, sfxCount, qcIssues, audioWarnings, onExport, creatorCloudReady: cloudReady, creatorCloudProfile, creatorCloudState, creatorVersionConflict, creatorPortalUrl: portalUrl, onCreatorCloudPublish, onCreatorCloudRetryValidation, onCreatorCloudRetryReview, onUseSuggestedCreatorVersion, desktopBridgeAvailable, desktopEnvironment, desktopActionBusy, onRevealDesktopOutput, onInstallDesktopBuild }) {
+function BuildStepV2({ jsonPreview, project, buildMetrics, sourceCount, readyCount, standardSourceCount, standardReadyCount, thumbnailCount, sfxCount, qcIssues, audioWarnings, onExport, creatorCloudReady: cloudReady, creatorCloudProfile, creatorCloudState, creatorVersionConflict, creatorPortalUrl: portalUrl, onCreatorCloudPublish, onCreatorCloudRetryValidation, onCreatorCloudRetryReview, onUseSuggestedCreatorVersion, desktopBridgeAvailable, desktopEnvironment, desktopActionBusy, onRevealDesktopOutput, onInstallDesktopBuild, wizardV2=false, wizardPreflight=null, wizardPreflightReady=false }) {
   const complete = qcIssues.length === 0;
+  const exactSubmission=creatorCloudState.packageId===project.id && creatorCloudState.version===project.version;
+  const originalCloudState=creatorCloudState;
+  if(wizardV2 && originalCloudState.submissionId && !exactSubmission && !["identity","version","building","signing","hashing","authorizing","uploading","completing","validating","submitting-review"].includes(originalCloudState.status))creatorCloudState={status:"online",message:"No matching submission selected. Recheck readiness for this project."};
+  const handoffUrl=wizardV2&&exactSubmission&&["uploaded","validated","review-ready","published","rejected"].includes(creatorCloudState.status)?creatorPortalWizardUrl(portalUrl,creatorCloudState.submissionId):null;
   const cloudBusy = ["identity", "version", "building", "signing", "hashing", "authorizing", "uploading", "completing", "validating", "submitting-review"].includes(creatorCloudState.status);
   const cloudPercent = Math.max(0, Math.min(100, Number(creatorCloudState.percent) || 0));
   const canRetryValidation = Boolean(creatorCloudState.submissionId) && (creatorCloudState.status === "uploaded" || (creatorCloudState.status === "error" && creatorCloudState.failedStage === "validating"));
@@ -4793,8 +5545,8 @@ function BuildStepV2({ jsonPreview, project, buildMetrics, sourceCount, readyCou
   const freshUploadNeedsSigner = !canRetryValidation && !canRetryReview;
   const hasPipelineFailure = creatorCloudState.status === "error" && Boolean(creatorCloudState.failedStage) && creatorCloudState.failedStage !== "profile";
   const showCloudProgress = cloudBusy || hasPipelineFailure || ["uploaded", "validated", "review-ready"].includes(creatorCloudState.status) || Boolean(creatorCloudState.submissionId);
-  const cloudOutcome = creatorCloudState.status === "review-ready" ? "WAITING MODERATOR" : creatorCloudState.status === "validated" ? "VALIDATED" : hasPipelineFailure ? "FAILED" : creatorCloudState.status === "uploaded" ? "VALIDATION PENDING" : cloudBusy ? "IN PROGRESS" : "READY";
-  const validationPassed = ["validated", "submitting-review", "review-ready"].includes(creatorCloudState.status) || (creatorCloudState.status === "error" && creatorCloudState.failedStage === "submitting-review");
+  const cloudOutcome = creatorCloudState.status === "published" ? "PUBLISHED" : creatorCloudState.status === "review-ready" ? "WAITING MODERATOR" : creatorCloudState.status === "validated" ? "VALIDATED" : hasPipelineFailure ? "FAILED" : creatorCloudState.status === "uploaded" ? "VALIDATION PENDING" : cloudBusy ? "IN PROGRESS" : "READY";
+  const validationPassed = ["validated", "submitting-review", "review-ready", "published"].includes(creatorCloudState.status) || (creatorCloudState.status === "error" && creatorCloudState.failedStage === "submitting-review");
   const cloudPipeline = [
     { key: "identity", label: "Marketplace identity", done: cloudPercent >= 2 },
     { key: "version", label: "Package version", done: cloudPercent >= 3 },
@@ -4804,14 +5556,15 @@ function BuildStepV2({ jsonPreview, project, buildMetrics, sourceCount, readyCou
     { key: "completing", label: "Finalize upload", done: cloudPercent >= 86 },
     { key: "validating", label: "Cloud validation", done: validationPassed },
     { key: "security-gate", label: "Security Gate", done: validationPassed },
-    { key: "submitting-review", label: "Submit for C8 review", done: creatorCloudState.status === "review-ready" },
+    { key: "submitting-review", label: "Submit for C8 review", done: ["review-ready","published"].includes(creatorCloudState.status) },
   ];
   const profile = buildProfileFor(project);
   const mb = (bytes) => (bytes / (1024 * 1024)).toFixed(1) + " MB";
 
   return <section className="studio-grid">
-    <div className="studio-panel studio-span-5">
-      <h2>Package summary</h2>
+    <div className={wizardV2?"studio-build-v2 studio-span-12":"studio-panel studio-span-5"}>
+      <div className={wizardV2?"studio-panel studio-build-local":""}>
+      <h2>{wizardV2?"Local Build & Test":"Package summary"}</h2>
       <div className="studio-check">✓ character/3 JSON generated</div>
       <div className="studio-check">✓ Standard sources {standardSourceCount}/{SOURCE_ANIMATION_COUNT} · total authored {sourceCount}</div>
       <div className="studio-check">✓ Standard sheets {standardReadyCount}/{SOURCE_ANIMATION_COUNT} · total packaged {readyCount}</div>
@@ -4837,13 +5590,16 @@ function BuildStepV2({ jsonPreview, project, buildMetrics, sourceCount, readyCou
         {desktopBridgeAvailable && <button type="button" className="studio-button studio-runtime-test" disabled={!desktopEnvironment?.hasLastOutput || !desktopEnvironment?.runtimeAvailable || Boolean(desktopActionBusy)} onClick={onInstallDesktopBuild}>{desktopActionBusy === "runtime" ? "Sending to Runtime…" : "Install build to Runtime Test"}</button>}
       </div>
       {desktopBridgeAvailable && <div className={"studio-desktop-build-state " + (desktopEnvironment?.signingAvailable ? "is-ready" : "is-offline")}><strong>OCP Desktop workspace</strong><span>{desktopEnvironment?.workspaceName || "Choose a workspace when saving"} · {desktopEnvironment?.hasLastOutput ? "build ready" : "no saved build"} · Runtime {desktopEnvironment?.runtimeAvailable ? "connected" : "offline"} · Signer {desktopEnvironment?.signingAvailable ? "ready · " + (desktopEnvironment.signingPublisherId || "publisher configured") : "not provisioned"}</span></div>}
-      <div className="studio-cloud-card">
+      </div>
+      <div className={wizardV2?"studio-panel studio-cloud-card studio-build-cloud":"studio-cloud-card"}>
+        {wizardV2&&<h2>Publish to Cloud</h2>}
         <div className="studio-cloud-heading"><div><strong>Creator Cloud · C6 → C8</strong><small>Private quarantine · validation · Security Gate · auto submit for review</small></div><span className={["validated", "review-ready", "online"].includes(creatorCloudState.status) ? "studio-cloud-dot online" : "studio-cloud-dot"} /></div>
         {!cloudReady
           ? <div className="studio-note">Creator Cloud not configured. Cloud account settings are shown globally in the top bar.</div>
           : !creatorCloudProfile
             ? <div className="studio-note">OCP Account is managed globally in the top bar. Sign in and complete creator setup there before uploading.</div>
             : <div className="studio-cloud-account"><div><strong>{creatorCloudProfile.displayName || "OCP Creator"}</strong><small>{creatorCloudProfile.publisherId} · global OCP Account</small></div></div>}
+        {wizardV2&&!handoffUrl&&wizardPreflight}
         {showCloudProgress && <div className={`studio-cloud-progress ${creatorCloudState.status === "error" ? "is-error" : ["validated", "review-ready"].includes(creatorCloudState.status) ? "is-success" : ""}`}>
           <div className="studio-cloud-progress-head"><strong>{cloudOutcome}</strong><span>{cloudPercent}%</span></div>
           <div className="studio-cloud-progress-track" role="progressbar" aria-label="Creator Cloud publish progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={cloudPercent}><i style={{ width: cloudPercent + "%" }} /></div>
@@ -4857,7 +5613,7 @@ function BuildStepV2({ jsonPreview, project, buildMetrics, sourceCount, readyCou
           {creatorCloudState.submissionId && <small className="studio-cloud-submission">Submission · {creatorCloudState.submissionId}</small>}
         </div>}
         <div className={creatorCloudState.status === "error" ? "studio-cloud-error" : ["validated", "review-ready"].includes(creatorCloudState.status) ? "studio-cloud-success" : "studio-note"}>{creatorCloudState.message}</div>
-        {creatorVersionConflict && <div className="studio-version-conflict">
+        {creatorVersionConflict && !(wizardV2&&handoffUrl) && <div className="studio-version-conflict">
           <div>
             <strong>{creatorVersionConflict.packageId} v{creatorVersionConflict.version} is already {creatorVersionConflict.status}.</strong>
             <small>Suggested next version: {creatorVersionConflict.suggestedVersion}</small>
@@ -4868,16 +5624,16 @@ function BuildStepV2({ jsonPreview, project, buildMetrics, sourceCount, readyCou
           <button
             type="button"
             className="studio-button studio-primary"
-            disabled={(!canRetryValidation && !canRetryReview && !complete) || !creatorCloudProfile || cloudBusy || creatorCloudState.status === "review-ready" || (freshUploadNeedsSigner && !desktopSignerReady)}
+            disabled={(!canRetryValidation && !canRetryReview && !complete) || !creatorCloudProfile || cloudBusy || ["review-ready","published"].includes(creatorCloudState.status) || (freshUploadNeedsSigner && !desktopSignerReady) || (freshUploadNeedsSigner && wizardV2 && !wizardPreflightReady)}
             onClick={canRetryValidation ? onCreatorCloudRetryValidation : canRetryReview ? onCreatorCloudRetryReview : onCreatorCloudPublish}
-          >{cloudBusy ? "Creator Cloud working..." : creatorCloudState.status === "review-ready" ? "Waiting for moderator" : canRetryValidation ? "Retry Cloud validation" : canRetryReview ? "Retry Submit for Review" : creatorCloudState.status === "error" ? "Retry Upload + Validate" : "Upload + Validate + Submit for Review"}</button>
-          {portalUrl && <button type="button" className="studio-button" onClick={() => window.open(portalUrl, "_blank", "noopener,noreferrer")}>Open Creator Portal</button>}
+          >{cloudBusy ? "Creator Cloud working..." : creatorCloudState.status === "published" ? "Published" : creatorCloudState.status === "review-ready" ? "Waiting for moderator" : canRetryValidation ? "Retry Cloud validation" : canRetryReview ? "Retry Submit for Review" : creatorCloudState.status === "error" ? "Retry Upload + Validate" : "Upload + Validate + Submit for Review"}</button>
+          {handoffUrl ? <button type="button" className="studio-button studio-primary" onClick={()=>window.open(handoffUrl,"_blank","noopener,noreferrer")}>Continue in Creator Portal →</button> : portalUrl && <button type="button" className="studio-button" onClick={() => window.open(portalUrl, "_blank", "noopener,noreferrer")}>Open Creator Portal</button>}
         </div>
         {desktopBridgeAvailable && !desktopEnvironment?.signingAvailable && <div className="studio-warning">Desktop package signing is not provisioned. Build/Runtime Test still work, but a new Creator Cloud upload is blocked until a creator signing identity is configured.</div>}
         <div className="studio-note">Animation Studio automatically submits a successfully validated package for C8 review. Manual uploads in Creator Portal still require the creator to press Submit for Review.</div>
       </div>
     </div>
-    <div className="studio-panel studio-span-7"><h2>character.json preview</h2><pre className="studio-json">{jsonPreview}</pre></div>
+    {wizardV2?<details className="studio-panel studio-span-12"><summary>character.json preview</summary><pre className="studio-json">{jsonPreview}</pre></details>:<div className="studio-panel studio-span-7"><h2>character.json preview</h2><pre className="studio-json">{jsonPreview}</pre></div>}
   </section>;
 }
 
@@ -4920,7 +5676,7 @@ function CleanupTuningField({ label, value, onChange, busy = false, help = "" })
   </label>;
 }
 
-function CleanupFramePreview({ frame, mode, zoom, scale = 1, offsetX = 0, offsetY = 0 }) {
+function CleanupFramePreview({ frame, mode, zoom, scale = 1, offsetX = 0, offsetY = 0, keyColor = null }) {
   const [previewFrame, setPreviewFrame] = useState(frame);
   useEffect(() => {
     let cancelled = false;
@@ -4935,14 +5691,14 @@ function CleanupFramePreview({ frame, mode, zoom, scale = 1, offsetX = 0, offset
       const transformed = needsTransform
         ? await transformFrame(frame, { scale: normalizedScale, offsetX: normalizedOffsetX, offsetY: normalizedOffsetY })
         : frame;
-      const value = await qaFrameDataUrl(transformed, mode);
+      const value = await qaFrameDataUrl(transformed, mode, keyColor);
       if (!cancelled) setPreviewFrame(value);
     })().catch(() => {
       if (!cancelled) setPreviewFrame(frame);
     });
 
     return () => { cancelled = true; };
-  }, [frame, mode, scale, offsetX, offsetY]);
+  }, [frame, mode, scale, offsetX, offsetY, keyColor?.red, keyColor?.green, keyColor?.blue]);
 
   const background = mode === "black" ? "#000"
     : mode === "white" ? "#fff"

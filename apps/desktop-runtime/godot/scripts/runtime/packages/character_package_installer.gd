@@ -39,8 +39,8 @@ func _install_owned(read_result: Object, persist_active: bool, canceled: Callabl
 	var manifest: Dictionary = read_result.manifest
 	var id := str(manifest.get("packageId", manifest.get("id", ""))).strip_edges()
 	var version := str(manifest.get("version", "")).strip_edges()
-	var is_starter := id == StarterIntegrity.ID and version == StarterIntegrity.VERSION
-	if repair and (not is_starter or str(manifest.get("type", "")) != "character"):
+	var is_starter := StarterIntegrity.is_protected_identity(id, version)
+	if repair and (id != StarterIntegrity.ID or version != StarterIntegrity.VERSION or str(manifest.get("type", "")) != "character"):
 		return _fail(result, "Repair is limited to embedded Bible identity")
 	if not is_starter:
 		return _install(read_result, persist_active, canceled, false)

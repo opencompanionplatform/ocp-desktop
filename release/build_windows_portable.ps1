@@ -56,6 +56,8 @@ $releaseRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent $releaseRoot
 . (Join-Path $releaseRoot 'Stage-OcpStudioNativeTool.ps1')
 . (Join-Path $releaseRoot 'Resolve-OcpWindowsMovementTransport.ps1')
+. (Join-Path $releaseRoot 'Resolve-OcpProductionCloudConfig.ps1')
+$productionCloudConfig = Resolve-OcpProductionCloudConfig -ConfigPath (Join-Path $releaseRoot 'production-cloud-public.json')
 # All Windows entry points (including CI) go through this policy.
 # File remains available for explicitly scoped local x64 diagnostics only.
 $MovementTransport = Resolve-OcpWindowsMovementTransport -Arch $Arch -Requested $MovementTransport -AllowLocalFile:($Version -match '-local\.' -and -not $CloudManagedTrust)
@@ -205,7 +207,7 @@ $coreFontSource = Join-Path $godotProject 'assets\fonts\NotoSansThai-VF.ttf'
 $coreFontLicenseSource = Join-Path $godotProject 'assets\fonts\OFL-NotoSansThai.txt'
 if (-not (Test-Path -LiteralPath $coreFontSource -PathType Leaf)) { throw "Bundled Noto Sans Thai font not found: $coreFontSource" }
 if (-not (Test-Path -LiteralPath $coreFontLicenseSource -PathType Leaf)) { throw "Bundled Noto Sans Thai license not found: $coreFontLicenseSource" }
-$starterPackageFilename = 'character.bible-1.0.0.ocp'
+$starterPackageFilename = 'character.bible-1.0.1.ocp'
 if ([string]::IsNullOrWhiteSpace($StarterPackagePath)) {
     $fromEnvironment = [Environment]::GetEnvironmentVariable('OCP_EMBEDDED_STARTER_PACKAGE')
     if (-not [string]::IsNullOrWhiteSpace($fromEnvironment)) {
@@ -767,7 +769,13 @@ try {
     $studioSkillEnv = @(
         'VITE_SKILL_STUDIO_MODE',
         'VITE_SKILL_STUDIO_BETA_PUBLISHERS',
-        'VITE_SKILL_STUDIO_CLOUD'
+        'VITE_SKILL_STUDIO_CLOUD',
+        'VITE_OCP_CLOUD_API_URL',
+        'VITE_SUPABASE_URL',
+        'VITE_SUPABASE_ANON_KEY',
+        'VITE_OCP_CREATOR_PORTAL_URL',
+        'VITE_OCP_STUDIO_WIZARD_DEFAULT',
+        'VITE_OCP_STUDIO_WIZARD_PREVIEW'
     )
     $studioSkillEnvPrevious = @{}
     foreach ($name in $studioSkillEnv) {
@@ -776,6 +784,15 @@ try {
 
     Push-Location $desktopShellRoot
     try {
+        $env:VITE_OCP_CLOUD_API_URL = [string]$productionCloudConfig.cloudApiUrl
+        $env:VITE_SUPABASE_URL = [string]$productionCloudConfig.supabaseUrl
+        $env:VITE_SUPABASE_ANON_KEY = [string]$productionCloudConfig.publishableKey
+        # Clear any inherited portal; the post-build scan rejects staging dotenv leakage.
+        [Environment]::SetEnvironmentVariable('VITE_OCP_CREATOR_PORTAL_URL', '', 'Process')
+        # DEV/Staging Wizard rollout is opt-in at the managed DEV entrypoint.
+        # Production retains Classic until the separate Portal rollout is approved.
+        $env:VITE_OCP_STUDIO_WIZARD_DEFAULT = 'false'
+        $env:VITE_OCP_STUDIO_WIZARD_PREVIEW = 'false'
         if ($StagingTrust) {
             $env:VITE_SKILL_STUDIO_MODE = 'beta'
             $env:VITE_SKILL_STUDIO_BETA_PUBLISHERS = 'ocp.official'
@@ -789,6 +806,7 @@ try {
                 $env:NODE_OPTIONS = ('{0} --require "{1}"' -f $previousNodeOptions, $vitePreload).Trim()
             }
             Invoke-Checked { npm run build } 'build Electron Desktop Shell'
+            Assert-OcpProductionStudioBundle -DistPath (Join-Path $animationStudioRoot 'dist') -Config $productionCloudConfig
         }
         finally {
             [Environment]::SetEnvironmentVariable('NODE_OPTIONS', $previousNodeOptions, 'Process')
@@ -977,7 +995,7 @@ try {
         marketplaceTrustRootKeyId = if ($CloudManagedTrust) { [string]$candidatePin.keyId } else { '' }
         marketplaceTrustMinSequence = if ($CloudManagedTrust) { $MarketplaceTrustMinSequence } else { 0 }
         desktopShell = 'desktop-shell/OCP.exe'
-        embeddedStarter = 'starter/character.bible-1.0.0.ocp'
+        embeddedStarter = 'starter/character.bible-1.0.1.ocp'
         embeddedStarterSha256 = $starterHash
         embeddedEffectStarter = 'starter/effect.starter-neon-1.0.0.ocp'
         embeddedEffectStarterSha256 = $effectStarterHash

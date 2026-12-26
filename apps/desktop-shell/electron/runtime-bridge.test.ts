@@ -1192,6 +1192,16 @@ describe("runtime bridge contract", () => {
       },
     };
     expect(sanitizeRuntimeSnapshot(trustSnapshot)).toEqual(trustSnapshot);
+    const progressSnapshot = { ...trustSnapshot, cloud: { ...trustSnapshot.cloud, download: { ...trustSnapshot.cloud.download, status: "downloading" as const, feedback: { phase: "transfer", bytes: 50, totalBytes: 100, reason: "" } } } };
+    expect(sanitizeRuntimeSnapshot(progressSnapshot)).toEqual(progressSnapshot);
+    for (const feedback of [
+      { phase: "transfer", bytes: -1, totalBytes: 100, reason: "" },
+      { phase: "transfer", bytes: 101, totalBytes: 100, reason: "" },
+      { phase: "transfer", bytes: 50, totalBytes: 100, reason: "https://private.example" },
+      { phase: "transfer", bytes: 50, totalBytes: 100, reason: "", token: "secret" },
+    ]) {
+      expect(sanitizeRuntimeSnapshot({ ...progressSnapshot, cloud: { ...progressSnapshot.cloud, download: { ...progressSnapshot.cloud.download, feedback } } })).toBeNull();
+    }
     expect(sanitizeRuntimeSnapshot({ ...trustSnapshot, cloud: { ...trustSnapshot.cloud, download: { ...trustSnapshot.cloud.download, trust: { ...trustSnapshot.cloud.download.trust, signature: "secret" } } } })).toBeNull();
     expect(sanitizeRuntimeSnapshot({ ...trustSnapshot, cloud: { ...trustSnapshot.cloud, download: { ...trustSnapshot.cloud.download, trust: { mode: "marketplace-release", sequence: -1, trustedPublishers: 3, revocationStale: false } } } })).toBeNull();
     const modelDiscoverySnapshot = {
@@ -1240,6 +1250,25 @@ describe("runtime bridge contract", () => {
     const preparationDraft = { id: "019a1234-5678-7abc-8def-0123456789ab", source: "proactive-companion-v1", skillId: "meeting-notes", actionId: "prepare", text: "เตรียม Meeting Notes โดยยังไม่ส่ง", autoSubmit: false };
     const draftSnapshot = { ...voiceModelResultSnapshot, schemaVersion: 22, chat: { ...voiceModelResultSnapshot.chat, preparationDraft } };
     expect(sanitizeRuntimeSnapshot(draftSnapshot)?.chat).toEqual(draftSnapshot.chat);
+    const v23 = { ...draftSnapshot, schemaVersion: 23, schedulerContext: { generation: 0, status: "disabled" }, characters: thumbnail.characters };
+    expect(sanitizeRuntimeSnapshot(v23)?.characters).toEqual(v23.characters);
+    const provenance = { source: "marketplace-staging", publisherId: "ocp.official", sequence: 4, revocationStale: false, verifiedAtUnix: 1798190000 };
+    const v24 = { ...v23, schemaVersion: 24, characters: [{ ...thumbnail.characters[0], provenance }] };
+    expect(sanitizeRuntimeSnapshot(v24)?.characters).toEqual(v24.characters);
+    expect(sanitizeRuntimeSnapshot({ ...v24, characters: thumbnail.characters })).toBeNull();
+    expect(sanitizeRuntimeSnapshot({ ...v23, characters: v24.characters })).toBeNull();
+    for (const invalid of [
+      { ...provenance, source: "signed-by-name" },
+      { ...provenance, sequence: -1 },
+      { ...provenance, verifiedAtUnix: 0 },
+      { ...provenance, revocationStale: "false" },
+      { ...provenance, source: "local-unverified" },
+      { ...provenance, source: "starter" },
+      { ...provenance, publisherId: "https://example.com" },
+      { ...provenance, rawVerification: { privateKey: "never-project" } },
+    ]) {
+      expect(sanitizeRuntimeSnapshot({ ...v24, characters: [{ ...v24.characters[0], provenance: invalid }] })).toBeNull();
+    }
     expect(sanitizeRuntimeSnapshot({ ...draftSnapshot, chat: { ...draftSnapshot.chat, preparationDraft: null } })?.chat).toEqual({ ...draftSnapshot.chat, preparationDraft: null });
     expect(sanitizeRuntimeSnapshot({ ...draftSnapshot, schemaVersion: 21 })).toBeNull();
     for (const invalid of [{ ...preparationDraft, autoSubmit: true }, { ...preparationDraft, id: "bad" }, { ...preparationDraft, source: "watcher" }, { ...preparationDraft, text: "x".repeat(4001) }, { ...preparationDraft, text: "bad\u0000text" }, { ...preparationDraft, execute: true }]) {

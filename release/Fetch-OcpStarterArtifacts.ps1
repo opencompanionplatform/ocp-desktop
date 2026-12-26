@@ -26,7 +26,7 @@ if ($releaseTag -notmatch '^[0-9A-Za-z][0-9A-Za-z._-]*$') {
 }
 
 $expected = @{
-    'character'   = 'character.bible-1.0.0.ocp'
+    'character'   = 'character.bible-1.0.1.ocp'
     'effect-pack' = 'effect.starter-neon-1.0.0.ocp'
 }
 $artifacts = @($config.artifacts)

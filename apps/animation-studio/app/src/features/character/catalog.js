@@ -67,7 +67,7 @@ export function labelFor(name) {
 }
 
 export function normalizeSourceName(name) {
-  return name.toLowerCase().replace(/\.[^.]+$/, "").replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+  return name.toLowerCase().replace(/\.[^.]+$/, "").replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").replace(/^\d+_/, "");
 }
 
 export function inferAnimationName(fileName, candidates = BUILTIN_ANIMATION_NAMES) {

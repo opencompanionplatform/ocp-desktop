@@ -98,6 +98,179 @@ export function isClassicGreenKey(keyColor) {
   return green >= 45 && green - maxRedBlue >= 18 && green >= red * 1.28 && green >= blue * 1.22 && saturation >= 0.35;
 }
 
+// Normal blue-screen clips need luminance-invariant matching: a shadow can
+// have the same chromaticity as the sampled screen but be far away in RGB.
+export function isClassicBlueKey(key) {
+  if (!key) return false;
+  const { red: r, green: g, blue: b } = key;
+  return b >= 65 && b - g >= 25 && b - r >= 60 && r <= g + 12
+    && (b - Math.min(r, g)) / b >= 0.55;
+}
+
+function blueChromaMatch(r, g, b, key, tolerance, shadowCut = 50, enclosed = false) {
+  if (!isClassicBlueKey(key) || b < 8 || b - g < 5 || b - r < 8) return false;
+  const range = b - r;
+  const hue = (g - r) / range;
+  const keyHue = (key.green - key.red) / (key.blue - key.red);
+  // Dark compressed shadows have quantized chroma; allow a small extra
+  // hue margin only at low luminance. Cyan and purple remain outside the gate.
+  const darkMargin = b < 50 ? (1 - b / 50) * 0.11 * shadowCut / 100 : 0;
+  const hueTolerance = (enclosed ? 0.085 + tolerance * 0.10 : 0.10 + tolerance * 0.15) + darkMargin;
+  const minSaturation = enclosed ? 0.65 - tolerance * 0.10 : 0.65 - tolerance * 0.16;
+  const minBrightness = 8 + (1 - shadowCut / 100) * 8;
+  return b >= minBrightness && range / b >= minSaturation
+    && hue >= Math.max(-0.03, keyHue - hueTolerance)
+    && hue <= Math.min(0.70, keyHue + hueTolerance);
+}
+
+export function isSampledKeySpill(r, g, b, a, key, nearTransparent = false) {
+  if (a <= 0) return false;
+  // Dark screen-colored pixels deep inside an opaque face are not evidence
+  // of spill. Flag dark candidates only on the boundary of transparent areas.
+  if (isClassicBlueKey(key)) return (b>=Math.max(75,key.blue*.30)||nearTransparent) && blueChromaMatch(r, g, b, key, 0.65, 100);
+  return (!key || isClassicGreenKey(key)) && g - Math.max(r, b) > 4;
+}
+
+function adaptiveBlueBackgroundMatte(image, preset) {
+  const { data, width, height } = image;
+  const key = preset.keyColor;
+  const count = width * height;
+  const source = new Uint8ClampedArray(data);
+  const candidate = new Uint8Array(count);
+  const removed = new Uint8Array(count);
+  const queue = new Int32Array(count);
+  const cut = clamp01(Number(preset.chromaSensitivity ?? 50) / 100);
+  const tolerance = clamp01(Number(preset.keyTolerance ?? 45) / 100);
+  const strength = Math.max(0.5, Math.min(1.5, Number(preset.strength ?? 1)));
+  const protect = clamp01(Number(preset.foregroundProtect ?? 70) / 100);
+  const tuned = clamp01((tolerance * 0.65 + cut * 0.35) * strength + (0.7 - protect) * 0.25);
+  const shadow = Math.max(0, Math.min(100, Number(preset.shadowCut ?? 50)));
+  const enclosed = clamp01(Number(preset.interiorCut ?? 100) / 100);
+  const despill = clamp01(Number(preset.despill ?? 100) / 100);
+  let head = 0;
+  let tail = 0;
+  let removedPixels = 0;
+  let softenedPixels = 0;
+  for (let p = 0; p < count; p++) {
+    const i = p * 4;
+    if (source[i + 3] <= 20 || blueChromaMatch(source[i], source[i+1], source[i+2], key, tuned, shadow)) candidate[p] = 1;
+  }
+  const enqueue = (p) => {
+    if (candidate[p] && !removed[p]) {
+      removed[p] = 1;
+      queue[tail++] = p;
+    }
+  };
+  for (let x = 0; x < width; x++) { enqueue(x); enqueue((height - 1)*width+x); }
+  for (let y = 0; y < height; y++) { enqueue(y*width); enqueue(y*width+width-1); }
+  while (head < tail) forEachNeighbour(width, height, queue[head++], enqueue);
+
+  // Dark chromaticity alone cannot identify an enclosed background hole:
+  // the black face/screen can have the same hue at very low luminance.
+  // Only cut an enclosed connected component when it contains a convincing
+  // population of brighter, saturated sampled-screen pixels. Pure dark
+  // enclosed components remain foreground, even at 100% shadow cut.
+  const enclosedMask = new Uint8Array(count);
+  if (enclosed > 0) {
+    const visited = new Uint8Array(count);
+    const keyHue = (key.green-key.red)/(key.blue-key.red);
+    const qualifies = (p) => {
+      const i=p*4;
+      return !removed[p] && source[i+3]>20 && blueChromaMatch(source[i],source[i+1],source[i+2],key,tuned,shadow,true);
+    };
+    for (let start=0; start<count; start++) {
+      if (visited[start] || !qualifies(start)) continue;
+      head=0; tail=0;
+      visited[start]=1; queue[tail++]=start;
+      let strong=0;
+      while(head<tail) {
+        const p=queue[head++], i=p*4;
+        const r=source[i],g=source[i+1],b=source[i+2];
+        if(b>=Math.max(75,key.blue*.42) && (b-r)/b>=.8 && Math.abs((g-r)/(b-r)-keyHue)<=.10) strong++;
+        forEachNeighbour(width,height,p,(q)=>{
+          if(!visited[q] && qualifies(q)) {visited[q]=1;queue[tail++]=q;}
+        });
+      }
+      if(strong>=Math.max(1,Math.ceil(tail*.08))) {
+        for(let q=0;q<tail;q++) enclosedMask[queue[q]]=1;
+      }
+    }
+  }
+  for (let p = 0; p < count; p++) {
+    const i=p*4, a=source[i+3];
+    if (a<=20) continue;
+    if (removed[p]) {
+      data.fill(0,i,i+4);
+      removedPixels++;
+    } else if (enclosedMask[p]) {
+      data[i+3]=Math.round(a*(1-enclosed));
+      if(data[i+3]<=10){data.fill(0,i,i+4);removed[p]=1;removedPixels++;}
+      else softenedPixels++;
+    }
+  }
+
+  // Remove a bounded fringe of compressed screen color around already removed
+  // opaque background. Do not expand from transparent canvas padding or
+  // erase unrelated blue details in the subject interior.
+  for (let pass = 0; pass < 2; pass++) {
+    const fringe = [];
+    for (let p = 0; p < count; p++) {
+      const i=p*4;
+      if (removed[p] || source[i+3]<200 || data[i+3]<=20) continue;
+      if (!blueChromaMatch(source[i], source[i+1], source[i+2], key,
+        Math.min(1,tuned+0.18), Math.min(100,shadow+35))) continue;
+      let adjacent=false;
+      forEachNeighbour(width,height,p,(q)=>{ if(removed[q] && source[q*4+3]>=200) adjacent=true; });
+      if(adjacent) fringe.push(p);
+    }
+    if (!fringe.length) break;
+    for (const p of fringe) { removed[p]=1; data.fill(0,p*4,p*4+4); removedPixels++; }
+  }
+
+  // Refine only the one-pixel boundary of removed screen. Fit the observed
+  // color to nearby actual background and opaque subject RGB, rather than
+  // subtracting a fixed blue channel (which can create yellow/ochre halos).
+  const edge = new Uint8Array(count);
+  for (let p = 0; p < count; p++) {
+    if (removed[p] || source[p*4+3] < 200) continue;
+    forEachNeighbour(width, height, p, (q) => { if (removed[q] && source[q*4+3] >= 200) edge[p] = 1; });
+  }
+  for (let p = 0; p < count; p++) {
+    if (!edge[p]) continue;
+    const i = p*4, x = p%width, y = Math.floor(p/width);
+    let bg = -1, bgDistance = Infinity;
+    forEachNeighbour(width, height, p, (q) => {
+      if (!removed[q] || source[q*4+3] < 200) return;
+      const d = rgbDistance(source[i], source[i+1], source[i+2], {red:source[q*4],green:source[q*4+1],blue:source[q*4+2]});
+      if (d < bgDistance) { bgDistance = d; bg = q*4; }
+    });
+    if (bg < 0) continue;
+    let best = null;
+    for (let dy=-2; dy<=2; dy++) for (let dx=-2; dx<=2; dx++) {
+      const nx=x+dx, ny=y+dy;
+      if (nx<0 || nx>=width || ny<0 || ny>=height) continue;
+      const q=ny*width+nx, j=q*4;
+      if (q===p || removed[q] || candidate[q] || edge[q] || source[j+3]<245) continue;
+      const vr=source[j]-source[bg], vg=source[j+1]-source[bg+1], vb=source[j+2]-source[bg+2];
+      const norm=vr*vr+vg*vg+vb*vb;
+      if(norm<2500) continue;
+      const dr=source[i]-source[bg], dg=source[i+1]-source[bg+1], db=source[i+2]-source[bg+2];
+      const alpha=(dr*vr+dg*vg+db*vb)/norm;
+      if(alpha<0.04 || alpha>0.93) continue;
+      const residual=Math.hypot(dr-alpha*vr,dg-alpha*vg,db-alpha*vb);
+      if(residual>15) continue;
+      const score=residual + Math.hypot(dx,dy)*2;
+      if(!best || score<best.score) best={score,alpha,j};
+    }
+    if(!best) continue;
+    data[i+3]=Math.round(source[i+3]*best.alpha);
+    if(data[i+3]<=10) { data.fill(0,i,i+4); removedPixels++; continue; }
+    for(let c=0;c<3;c++) data[i+c]=Math.round(source[i+c]*(1-despill)+source[best.j+c]*despill);
+    softenedPixels++;
+  }
+  return { removedPixels, softenedPixels, keyColor:key };
+}
+
 /**
  * Auto matte for a flat solid background of any color (gray, white, blue, etc.).
  * It samples one solid key color, grows only from the exterior canvas border, then
@@ -109,6 +282,9 @@ export function autoSolidBackgroundMatte(image, preset) {
     return { removedPixels: 0, softenedPixels: 0, keyColor: preset?.keyColor ?? null };
   }
 
+  if (isClassicBlueKey(preset.keyColor) && !preset.preserveGlow && preset.presetName !== "fx") {
+    return adaptiveBlueBackgroundMatte(image, preset);
+  }
   const { data, width, height } = image;
   const key = preset.keyColor;
   const pixelCount = width * height;
@@ -121,6 +297,7 @@ export function autoSolidBackgroundMatte(image, preset) {
   const cut = clamp01((Number(preset.chromaSensitivity) || 50) / 100);
   const tolerance = clamp01((Number(preset.keyTolerance) || 45) / 100);
   const preserveGlow = Boolean(preset.preserveGlow || preset.presetName === "fx");
+  const blueFxSource = preserveGlow && isClassicBlueKey(key) ? new Uint8ClampedArray(data) : null;
   const hardDistance = 5 + cut * 10 + tolerance * 4;
   const softDistance = hardDistance + 10 + tolerance * 18;
   const maxDistance = 4 + Math.round(tolerance * 3);
@@ -234,5 +411,32 @@ export function autoSolidBackgroundMatte(image, preset) {
     }
   }
 
+  // Blue-screen glow can illuminate an entire backdrop beyond the connected
+  // matte's RGB-distance cutoff. Treat screen-hued luminous pixels as a
+  // translucent mixture, not an opaque sheet. Unmix the sampled screen and
+  // keep the RGB energy of actual light. Dark facial detail, white fur,
+  // purple material and cyan highlights are not part of this hue gate.
+  if (blueFxSource) {
+    const keyHue = (key.green-key.red)/(key.blue-key.red);
+    const strength = Math.max(0.5, Math.min(1.5, Number(preset.strength ?? 1)));
+    const channelContribution = (value, bg) => Math.max(0, Math.abs(value-bg)-5) / Math.max(48, value>=bg ? 255-bg : bg);
+    for(let p=0;p<pixelCount;p++) {
+      const i=p*4;
+      if(data[i+3]<=10 || blueFxSource[i+3]<180) continue;
+      const r=blueFxSource[i],g=blueFxSource[i+1],b=blueFxSource[i+2];
+      if(b<Math.max(150,key.blue*.65)||b-r<90||b-g<38||(b-r)/b<.54) continue;
+      const hue=(g-r)/(b-r);
+      if(Math.abs(hue-keyHue)>.20) continue;
+      const alpha=clamp01(Math.max(channelContribution(r,key.red),channelContribution(g,key.green),channelContribution(b,key.blue))/strength);
+      const nextAlpha=Math.min(data[i+3],Math.round(255*alpha));
+      if(nextAlpha>=data[i+3])continue;
+      if(nextAlpha<=10){data.fill(0,i,i+4);removedPixels++;continue;}
+      data[i+3]=nextAlpha;
+      data[i]=recoverChannel(r,key.red,nextAlpha/255);
+      data[i+1]=recoverChannel(g,key.green,nextAlpha/255);
+      data[i+2]=recoverChannel(b,key.blue,nextAlpha/255);
+      softenedPixels++;
+    }
+  }
   return { removedPixels, softenedPixels, keyColor: key };
 }

@@ -110,6 +110,7 @@ export function studioSignerExecutablePath(options: Readonly<{
   resourcesPath: string;
   dirname: string;
   arch: NodeJS.Architecture;
+  devCargoTargetDir?: string;
 }>): string {
   const binaryName = options.arch === "arm64"
     ? "ocp-package-signer-arm64.exe"
@@ -118,6 +119,11 @@ export function studioSignerExecutablePath(options: Readonly<{
       : "";
   if (!binaryName) return "";
   if (options.packaged) return path.join(options.resourcesPath, "tools", binaryName);
+  // Managed DEV builds native tools incrementally into its isolated Cargo cache.
+  // Packaged execution above never uses development environment paths.
+  if (options.devCargoTargetDir && path.isAbsolute(options.devCargoTargetDir)) {
+    return path.join(options.devCargoTargetDir, "debug", "ocp-package-signer.exe");
+  }
   const target = options.arch === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc";
   return path.resolve(options.dirname, "../../../../target", target, "release", "ocp-package-signer.exe");
 }

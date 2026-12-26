@@ -975,7 +975,7 @@ func _load_active_character(_payload: Dictionary) -> void:
 				print("[RuntimeV3] embedded-starter status=%s package=%s@%s" % [
 					str(starter_result.get("status", "ready")),
 					str(starter_result.get("packageId", "character.bible")),
-					str(starter_result.get("version", "1.0.0")),
+					str(starter_result.get("version", PackageServiceScript.EMBEDDED_STARTER_VERSION)),
 				])
 		else:
 			push_warning("[RuntimeV3] embedded Bible unavailable: %s" % str(starter_result.get("error", "unknown error")))

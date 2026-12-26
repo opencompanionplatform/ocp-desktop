@@ -99,6 +99,13 @@ export type RuntimeSystemCommand =
   | Readonly<{ type: "shell.pet-mini-chat"; active: boolean }>
   | Readonly<{ type: "shell.companion-suppression"; active: boolean }>;
 export type RuntimeBridgeMessage = Readonly<{ id: string; token: string; command: RuntimeBridgeCommand | RuntimeSystemCommand }>;
+export type RuntimeCharacterProvenance = Readonly<{
+  source: "marketplace-release" | "marketplace-staging" | "store-basic-release" | "store-basic-staging" | "local-beta" | "starter" | "local-unverified" | "unknown";
+  publisherId: string;
+  sequence: number;
+  revocationStale: boolean;
+  verifiedAtUnix: number;
+}>;
 export type RuntimeCharacter = Readonly<{
   packageId: string;
   version: string;
@@ -108,6 +115,7 @@ export type RuntimeCharacter = Readonly<{
   thumbnailPngBase64?: string;
   thumbnailWidth?: number;
   thumbnailHeight?: number;
+  provenance?: RuntimeCharacterProvenance;
 }>;
 
 export type RuntimeProgressionSkill = Readonly<{
@@ -256,6 +264,7 @@ export type RuntimeCloudState = Readonly<{
     status: "idle" | "authorizing" | "downloading" | "installed" | "error";
     packageId: string;
     version: string;
+    feedback?: Readonly<{ phase: "authorizing" | "transfer" | "verifying" | "installed" | "error" | "idle"; bytes: number; totalBytes: number; reason: string }>;
     trust?: Readonly<{
       mode: "none" | "local-beta" | "marketplace-release";
       sequence: number;
@@ -265,7 +274,7 @@ export type RuntimeCloudState = Readonly<{
   }>;
 }>;
 export type RuntimeSnapshot = Readonly<{
-  schemaVersion: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23;
+  schemaVersion: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24;
   schedulerContext?: Readonly<{generation:number;status:"disabled"|"pending"|"live"|"unavailable"}>;
   status: "connected" | "unavailable";
   appearance: ShellAppearance;
@@ -499,10 +508,24 @@ export function sanitizeRuntimeBridgeCommand(value: unknown): RuntimeBridgeComma
   return null;
 }
 
+export function sanitizeCharacterProvenance(value: unknown): RuntimeCharacterProvenance | null {
+  if (!isRecord(value) || !hasOnlyKeys(value, ["source", "publisherId", "sequence", "revocationStale", "verifiedAtUnix"]) || Object.keys(value).length !== 5) return null;
+  const { source, publisherId, sequence, revocationStale, verifiedAtUnix } = value;
+  if (typeof source !== "string" || typeof publisherId !== "string" || typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence < 0 || typeof revocationStale !== "boolean" || typeof verifiedAtUnix !== "number" || !Number.isSafeInteger(verifiedAtUnix) || verifiedAtUnix < 0 || verifiedAtUnix > 253402300799) return null;
+  const signed = ["marketplace-release", "marketplace-staging", "store-basic-release", "store-basic-staging", "local-beta"].includes(source);
+  if (signed) {
+    if (!PACKAGE_ID_PATTERN.test(publisherId) || verifiedAtUnix === 0) return null;
+  } else {
+    if (!["starter", "local-unverified", "unknown"].includes(source) || publisherId !== "" || sequence !== 0 || revocationStale !== false || (source === "starter" ? verifiedAtUnix === 0 : verifiedAtUnix !== 0)) return null;
+  }
+  return { source: source as RuntimeCharacterProvenance["source"], publisherId, sequence, revocationStale, verifiedAtUnix };
+}
+
 function sanitizeCharacter(value: unknown, schemaVersion: RuntimeSnapshot["schemaVersion"]): RuntimeCharacter | null {
   const keys = schemaVersion >= 11
     ? ["packageId", "version", "name", "active", "animations", "thumbnailPngBase64", "thumbnailWidth", "thumbnailHeight"]
     : ["packageId", "version", "name", "active", "animations"];
+  if (schemaVersion >= 24) keys.push("provenance");
   if (!isRecord(value) || !hasOnlyKeys(value, keys) || Object.keys(value).length !== keys.length) return null;
   if (typeof value.packageId !== "string" || typeof value.version !== "string" || !PACKAGE_ID_PATTERN.test(value.packageId) || !VERSION_PATTERN.test(value.version) || !validText(value.name, 160) || typeof value.active !== "boolean" || !Array.isArray(value.animations) || value.animations.length > 256 || !value.animations.every((animation) => validText(animation, 80))) return null;
   if (schemaVersion < 11) return { packageId: value.packageId, version: value.version, name: value.name, active: value.active, animations: value.animations };
@@ -511,7 +534,9 @@ function sanitizeCharacter(value: unknown, schemaVersion: RuntimeSnapshot["schem
   const thumbnailHeight = value.thumbnailHeight;
   if (!validOptionalText(thumbnailPngBase64, 87_384) || typeof thumbnailWidth !== "number" || !Number.isInteger(thumbnailWidth) || typeof thumbnailHeight !== "number" || !Number.isInteger(thumbnailHeight) || thumbnailWidth < 0 || thumbnailWidth > 128 || thumbnailHeight < 0 || thumbnailHeight > 128) return null;
   if ((thumbnailWidth === 0) !== (thumbnailHeight === 0) || (thumbnailWidth === 0) !== (thumbnailPngBase64.length === 0) || (thumbnailPngBase64.length > 0 && !BASE64_PATTERN.test(thumbnailPngBase64))) return null;
-  return { packageId: value.packageId, version: value.version, name: value.name, active: value.active, animations: value.animations, thumbnailPngBase64, thumbnailWidth, thumbnailHeight };
+  const provenance = schemaVersion >= 24 ? sanitizeCharacterProvenance(value.provenance) : null;
+  if (schemaVersion >= 24 && !provenance) return null;
+  return { packageId: value.packageId, version: value.version, name: value.name, active: value.active, animations: value.animations, thumbnailPngBase64, thumbnailWidth, thumbnailHeight, ...(provenance ? { provenance } : {}) };
 }
 
 function sanitizeProgression(value: unknown, schemaVersion: RuntimeSnapshot["schemaVersion"]): RuntimeProgression | null {
@@ -798,7 +823,13 @@ function sanitizeCloudState(value: unknown, schemaVersion: number): RuntimeCloud
   const syncStatuses: readonly RuntimeCloudState["sync"]["status"][] = ["signed-out", "idle", "syncing", "synced", "error", "device-registration-required"];
   if (!syncStatuses.includes(value.sync.status as RuntimeCloudState["sync"]["status"]) || typeof value.sync.deviceRegistered !== "boolean" || typeof value.sync.progressionRevision !== "number" || !Number.isSafeInteger(value.sync.progressionRevision) || value.sync.progressionRevision < 0) return null;
   const downloadKeys = schemaVersion >= 17 ? ["status", "packageId", "version", "trust"] : ["status", "packageId", "version"];
-  if (!isRecord(value.download) || !hasOnlyKeys(value.download, downloadKeys) || Object.keys(value.download).length !== downloadKeys.length) return null;
+  if (!isRecord(value.download) || !hasOnlyKeys(value.download, [...downloadKeys, "feedback"]) || Object.keys(value.download).length !== downloadKeys.length + (value.download.feedback === undefined ? 0 : 1)) return null;
+  let feedback: RuntimeCloudState["download"]["feedback"];
+  if (value.download.feedback !== undefined) {
+    const f = value.download.feedback;
+    if (!isRecord(f) || !hasOnlyKeys(f, ["phase", "bytes", "totalBytes", "reason"]) || Object.keys(f).length !== 4 || !["authorizing", "transfer", "verifying", "installed", "error", "idle"].includes(String(f.phase)) || typeof f.bytes !== "number" || !Number.isSafeInteger(f.bytes) || f.bytes < 0 || f.bytes > 134217728 || typeof f.totalBytes !== "number" || !Number.isSafeInteger(f.totalBytes) || f.totalBytes < 0 || f.totalBytes > 134217728 || (f.totalBytes > 0 && f.bytes > f.totalBytes) || typeof f.reason !== "string" || !/^[a-z0-9-]{0,80}$/.test(f.reason)) return null;
+    feedback = { phase: f.phase as NonNullable<RuntimeCloudState["download"]["feedback"]>["phase"], bytes: f.bytes, totalBytes: f.totalBytes, reason: f.reason };
+  }
   const downloadStatuses: readonly RuntimeCloudState["download"]["status"][] = ["idle", "authorizing", "downloading", "installed", "error"];
   if (!downloadStatuses.includes(value.download.status as RuntimeCloudState["download"]["status"]) || !validOptionalText(value.download.packageId, 160) || !validOptionalText(value.download.version, 64)) return null;
   let trust: RuntimeCloudState["download"]["trust"] | undefined;
@@ -815,7 +846,7 @@ function sanitizeCloudState(value: unknown, schemaVersion: number): RuntimeCloud
   return {
     library: { status: value.library.status as RuntimeCloudState["library"]["status"], items },
     sync: { status: value.sync.status as RuntimeCloudState["sync"]["status"], deviceRegistered: value.sync.deviceRegistered, progressionRevision: value.sync.progressionRevision },
-    download: { status: value.download.status as RuntimeCloudState["download"]["status"], packageId: value.download.packageId, version: value.download.version, ...(trust ? { trust } : {}) },
+    download: { status: value.download.status as RuntimeCloudState["download"]["status"], packageId: value.download.packageId, version: value.download.version, ...(trust ? { trust } : {}), ...(feedback ? { feedback } : {}) },
   };
 }
 
@@ -853,7 +884,7 @@ export function sanitizePreparationDraft(value: unknown): RuntimePreparationDraf
 }
 
 export function sanitizeRuntimeSnapshot(value: unknown): RuntimeSnapshot | null {
-  if (!isRecord(value) || ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23].includes(value.schemaVersion as number) || (value.status !== "connected" && value.status !== "unavailable")) return null;
+  if (!isRecord(value) || ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24].includes(value.schemaVersion as number) || (value.status !== "connected" && value.status !== "unavailable")) return null;
   const schemaVersion = value.schemaVersion as RuntimeSnapshot["schemaVersion"];
   const runtimeStatus = value.status as RuntimeSnapshot["status"];
   const expectedKeys = value.schemaVersion === 1

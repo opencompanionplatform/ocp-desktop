@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 
 import type { LocalCharacterInstallResult, LocalEffectInstallResult, ShellBootstrap } from "../electron/preload";
+import type { CatalogCharacterVersion } from "./contracts/character-updates";
 import type { ShellAppearance } from "./contracts/appearance";
 import type { ShellIntent, ShellView } from "./contracts/shell-intent";
 import type { StoreDeepLink } from "./contracts/store-deep-link";
@@ -19,6 +20,7 @@ declare global {
       completeOnboarding: (reason: OnboardingCompletionReason) => Promise<OnboardingState>;
       openView: (view: ShellView) => Promise<void>;
       openAnimationStudio: () => Promise<void>;
+      getCharacterCatalog: () => Promise<readonly CatalogCharacterVersion[]>;
       openStore: () => Promise<void>;
       confirmCharacterUninstall: (packageId: string, version: string, locale: "en" | "th") => Promise<boolean>;
       openAccount: (connectDesktop?: boolean) => Promise<void>;

@@ -6,7 +6,7 @@ const Installer = preload("res://scripts/runtime/packages/character_package_inst
 const Integrity = preload("res://scripts/runtime/packages/embedded_starter_integrity.gd")
 const Lease = preload("res://scripts/runtime/packages/embedded_starter_lease.gd")
 const Repository = preload("res://scripts/runtime/packages/installed_character_repository.gd")
-const DEST := "user://packages/characters/character.bible/1.0.0"
+const DEST := "user://packages/characters/character.bible/1.0.1"
 
 class Context extends Node:
 	var package: Dictionary = {}
@@ -22,7 +22,7 @@ class FaultInstaller extends Installer:
 	var mode := 0
 	func _rename_staged_directory(source: String, destination: String) -> Error:
 		var staging := source.replace("\\", "/").contains("/packages/.staging/")
-		var target := destination.replace("\\", "/").ends_with("/packages/characters/character.bible/1.0.0")
+		var target := destination.replace("\\", "/").ends_with("/packages/characters/character.bible/1.0.1")
 		if mode != 0 and staging and target:
 			if mode == 2:
 				DirAccess.make_dir_recursive_absolute(destination)
@@ -77,7 +77,7 @@ func _run() -> void:
 	var second_lock := Lease.new()
 	var exclusive := first_lock and not second_lock.acquire()
 	var blocked: Dictionary = await service.recover_to_embedded_starter()
-	var denied := not bool(blocked.get("ok", true)) and DirAccess.dir_exists_absolute(Lease.LOCK_PATH) and not Repository.new().uninstall("character.bible", "1.0.0") and FileAccess.get_file_as_string(DEST.path_join("keep.txt")) == "valid-original"
+	var denied := not bool(blocked.get("ok", true)) and DirAccess.dir_exists_absolute(Lease.LOCK_PATH) and not Repository.new().uninstall("character.bible", "1.0.1") and FileAccess.get_file_as_string(DEST.path_join("keep.txt")) == "valid-original"
 	lease.release()
 	var cases := {}
 	for relative in ["manifest.json", "assets/character.json", "assets/idle.webp"]:

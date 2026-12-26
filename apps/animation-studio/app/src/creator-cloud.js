@@ -456,7 +456,7 @@ export const creatorIdentity = defaultCreatorIdentity ? {
   redeemDesktopHandoff: (grant) => defaultCreatorIdentity.redeemDesktopHandoff(grant),
   signOut: () => defaultCreatorIdentity.signOut(),
   onAuthStateChange(callback) {
-    return defaultCreatorIdentity.onAuthStateChange((_event, session) => callback(session));
+    return defaultCreatorIdentity.onAuthStateChange(callback);
   },
 } : null;
 
@@ -475,6 +475,11 @@ export async function findCreatorCloudProfile(accessToken) {
 export async function listCreatorCloudPublishers(accessToken) {
   if (!defaultCreatorCloud) throw new Error("Creator Cloud is not configured");
   return await defaultCreatorCloud.listCreatorPublishers(accessToken);
+}
+
+export async function listCreatorCloudSubmissions(accessToken, publisherId = "") {
+  if (!defaultCreatorCloud) throw new Error("Creator Cloud is not configured");
+  return await defaultCreatorCloud.listSubmissions(accessToken, publisherId);
 }
 
 export async function findPendingCreatorCloudSubmission(accessToken, publisherId = "") {

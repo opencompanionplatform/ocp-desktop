@@ -70,6 +70,22 @@ fn keystore_operation_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+// Source DEV windows use a distinct OS-keystore service namespace. A release
+// build ignores the DEV marker, so production key lookup and signing trust
+// cannot be changed by a DEV environment variable.
+fn scoped_service(service: String, debug: bool, profile: Option<&str>) -> String {
+    if !debug || !matches!(service.as_str(), "ocp-ai-provider" | "ocp-cloud-session") {
+        return service;
+    }
+    match profile {
+        None => service,
+        Some(value) if value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            format!("ocp-dev-{}-{}", value.to_ascii_lowercase(), service)
+        }
+        Some(_) => format!("ocp-dev-invalid-{}", service),
+    }
+}
+
 impl OsKeystoreCredentialStore {
     /// `service` is typically a fixed constant for the whole app (e.g.
     /// `"ocp-ai-provider"`) — pass the same value every time so `set`/`get`/
@@ -77,7 +93,11 @@ impl OsKeystoreCredentialStore {
     #[must_use]
     pub fn new(service: impl Into<String>) -> Self {
         Self {
-            service: service.into(),
+            service: scoped_service(
+                service.into(),
+                cfg!(debug_assertions),
+                std::env::var("OCP_DEV_PROFILE_ID").ok().as_deref(),
+            ),
         }
     }
 
@@ -131,6 +151,23 @@ impl CredentialStore for OsKeystoreCredentialStore {
 mod os_keystore_tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn managed_dev_service_isolated_from_release_without_touching_keystore() {
+        let id = "0123456789abcdef";
+        for name in ["ocp-ai-provider", "ocp-cloud-session"] {
+            assert_eq!(scoped_service(name.into(), false, Some(id)), name);
+            assert_eq!(scoped_service(name.into(), true, None), name);
+            assert_eq!(
+                scoped_service(name.into(), true, Some(id)),
+                format!("ocp-dev-{id}-{name}")
+            );
+            assert_eq!(
+                scoped_service(name.into(), true, Some("bad")),
+                format!("ocp-dev-invalid-{name}")
+            );
+        }
+    }
 
     // A dedicated service namespace so these tests can never collide with
     // (or clobber) a real stored provider credential — deliberately not the

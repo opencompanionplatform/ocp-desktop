@@ -16,7 +16,12 @@ describe("Chat presentation ownership policy", () => {
     const characterPreviewActive = isCharacterPreviewActive({ view: "characters", visible: true, focused: true, minimized: false });
     expect(characterPreviewActive).toBe(true);
     expect(isChatPresentationActive({ view: "chat", visible: true, focused: false, minimized: false }, characterPreviewActive)).toBe(false);
-    expect(isCharacterPreviewActive({ view: "characters", visible: true, focused: false, minimized: false })).toBe(false);
+    const visibleUnfocusedManager = { view: "characters", visible: true, focused: false, minimized: false } as const;
+    // External focus loss (e.g. screenshot capture) is not an ownership handoff.
+    expect(isCharacterPreviewActive(visibleUnfocusedManager)).toBe(true);
+    expect(isCharacterPreviewActive(visibleUnfocusedManager, true)).toBe(false);
+    expect(isCharacterPreviewActive({ ...visibleUnfocusedManager, focused: true }, true)).toBe(true);
+    expect(isCharacterPreviewActive({ ...visibleUnfocusedManager, visible: false })).toBe(false);
     expect(isCharacterPreviewActive({ view: "characters", visible: true, focused: true, minimized: true })).toBe(false);
     expect(isChatPresentationActive({ view: "chat", visible: true, focused: true, minimized: false }, false)).toBe(true);
   });

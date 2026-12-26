@@ -49,7 +49,7 @@ fn main() -> Result<(), String> {
     }
 
     let verified_target = root.join(&installed.id).join(&installed.version);
-    if cloud_package::verify_installed(&verified_target)?.is_none() {
+    if cloud_package::verify_installed_with_evidence(&verified_target)?.is_none() {
         return Err(
             "installed Store Skill did not classify as Cloud-managed verified bytes".into(),
         );

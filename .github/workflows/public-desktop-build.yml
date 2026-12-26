@@ -164,7 +164,7 @@ jobs:
             -BuildGodotExe $buildGodot `
             -RuntimeGodotExe $runtimeGodot `
             -GodotExportTimeoutSeconds 180 `
-            -StarterPackagePath release/out/starter-input/character.bible-1.0.0.ocp `
+            -StarterPackagePath release/out/starter-input/character.bible-1.0.1.ocp `
             -EffectStarterPackagePath release/out/starter-input/effect.starter-neon-1.0.0.ocp `
             -StoreOrigin $env:OCP_RELEASE_STORE_ORIGIN `
             -OutputDirectory release/out

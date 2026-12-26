@@ -42,7 +42,7 @@ func _run() -> void:
 		return
 
 	var active: Dictionary = RepositoryScript.new().get_active_candidate()
-	if str(active.get("packageId", "")) != "character.bible" or str(active.get("version", "")) != "1.0.0":
+	if str(active.get("packageId", "")) != "character.bible" or str(active.get("version", "")) != "1.0.1":
 		push_error("embedded starter active identity mismatch: %s" % str(active))
 		quit(4)
 		return
@@ -94,7 +94,7 @@ func _run() -> void:
 	var recovered_active: Dictionary = service.get_active_candidate()
 	if not bool(recovered.get("ok", false)) \
 	or str(recovered_active.get("packageId", "")) != "character.bible" \
-	or str(recovered_active.get("version", "")) != "1.0.0":
+	or str(recovered_active.get("version", "")) != "1.0.1":
 		push_error("embedded starter trust recovery failed: result=%s active=%s" % [str(recovered), str(recovered_active)])
 		quit(9)
 		return
@@ -105,7 +105,7 @@ func _run() -> void:
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(stale_dir.path_join("manifest.json")))
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(stale_dir))
 
-	print("[EMBEDDED-STARTER] PASS package=character.bible@1.0.0 first=%s second=%s recovery=%s" % [
+	print("[EMBEDDED-STARTER] PASS package=character.bible@1.0.1 first=%s second=%s recovery=%s" % [
 		str(result.get("status", "")),
 		str(second.get("status", "")),
 		str(recovered.get("status", "")),

@@ -680,7 +680,7 @@ func _run() -> void:
 	var cloud_sync_result_ok: bool = adapter.command_results.any(func(entry: Dictionary) -> bool:
 		return entry.get("id", "") == "cloud-sync-1" and entry.get("status", "") == "accepted"
 	)
-	var cloud_s6_commands_ok: bool = services.cloud_library_service.library_refreshes == 1 \
+	var cloud_s6_commands_ok: bool = services.cloud_library_service.library_refreshes == 2 \
 		and services.cloud_download_service.requested == "character.sabai@1.2.0" \
 		and services.cloud_progression_service.sync_calls == 1 \
 		and services.cloud_progression_service.refresh_calls == 1 \

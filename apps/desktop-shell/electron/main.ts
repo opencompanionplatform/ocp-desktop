@@ -9,6 +9,9 @@ import { DEFAULT_SHELL_APPEARANCE, sanitizeShellAppearance, type ShellAppearance
 import { parseShellIntentArgs, sanitizeShellIntent, shellViews, type ShellIntent, type ShellView } from "../src/contracts/shell-intent";
 import { findStoreDeepLinkArg, parseStoreDeepLink, sanitizeStoreDeepLink, type StoreDeepLink } from "../src/contracts/store-deep-link";
 import { findInstallHandoffArg, parseInstallHandoff, sanitizeInstallHandoff, type InstallHandoff } from "./install-handoff";
+import { characterCatalogEndpoint, fetchCharacterCatalog } from "./character-catalog";
+import type { CatalogCharacterVersion } from "../src/contracts/character-updates";
+import { openRuntimePackageResponse } from "./cloud-download-transport";
 import { CredentialBrokerClient, parseCredentialBrokerLaunch, sanitizeCredentialStoreInput } from "./credential-broker";
 import { ChatGPTPlanCoordinator } from "./chatgpt-plan-coordinator";
 import { summarizeProtocolInvocation } from "./protocol-invocation-diagnostic";
@@ -71,8 +74,7 @@ import {
   studioSigningIdentityFromConfiguration,
 } from "./studio-signing";
 import {
-  resolveStudioCloudApiBase,
-  resolveStudioSupabaseAuthBase,
+  resolveStudioNetworkBases,
   sanitizeStudioAuthRequest,
   sanitizeStudioCloudRequest,
   sanitizeStudioPresignedUploadInput,
@@ -86,6 +88,9 @@ const GEMINI_API_KEYS_URL = "https://aistudio.google.com/api-keys";
 const shellProcessStartedAtMs = Date.now();
 let storeLoopbackServer: StoreLoopbackServer | null = null;
 let storeBrowserPairingKey: string | null = null;
+let devAuthPairingKey: string | null = null;
+let devAuthProtocol: { helper: string; args: string[] } | null = null;
+const DEV_AUTH_SCHEME = "ocp-dev-auth";
 let studioOAuthLoopback: StudioOAuthLoopback | null = null;
 const initialWarmLaunch = isWarmShellLaunch(process.argv.slice(1));
 const initialRuntimeOwnerShutdown = isRuntimeOwnerShutdownLaunch(process.argv.slice(1));
@@ -378,12 +383,15 @@ function persistStudioDesktopState(): void {
     lastOutputPath: studioLastOutputPath,
   });
 }
-function studioCloudApiBase(): URL {
-  return resolveStudioCloudApiBase(process.env.OCP_STUDIO_CLOUD_API_URL);
+function studioNetworkBases() {
+  return resolveStudioNetworkBases(
+    app.isPackaged && process.defaultApp !== true,
+    process.env.OCP_STUDIO_CLOUD_API_URL,
+    process.env.OCP_STUDIO_SUPABASE_URL,
+  );
 }
-function studioSupabaseAuthBase(): URL {
-  return resolveStudioSupabaseAuthBase(process.env.OCP_STUDIO_SUPABASE_URL);
-}
+function studioCloudApiBase(): URL { return studioNetworkBases().cloud; }
+function studioSupabaseAuthBase(): URL { return studioNetworkBases().auth; }
 let studioCloudSessionPromise: Promise<Session> | null = null;
 function studioCloudSession(): Promise<Session> {
   if (studioCloudSessionPromise !== null) return studioCloudSessionPromise;
@@ -496,12 +504,10 @@ async function serviceRuntimeNetworkTransfer(): Promise<void> {
   let fileDescriptor: number | null = null;
   try {
     const cloudSession = await studioCloudSession();
-    const response = await cloudSession.fetch(request.url, {
-      method: "GET",
-      headers: { accept: "application/octet-stream" },
-      redirect: "error",
-      signal: AbortSignal.timeout(10 * 60_000),
-    });
+    const { response, transport } = await openRuntimePackageResponse(
+      request.url, cloudSession, AbortSignal.timeout(10 * 60_000),
+    );
+    console.info(`[DesktopCloudDownload] transport=${transport} id=${request.id}`);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     if (!response.body) throw new Error("download-body-missing");
     const declaredLength = Number(response.headers.get("content-length") ?? "0");
@@ -512,6 +518,15 @@ async function serviceRuntimeNetworkTransfer(): Promise<void> {
     const reader = response.body.getReader();
     let totalBytes = 0;
     let lastProgressAtMs = Date.now();
+    let lastUiProgressAtMs = 0;
+    const progressPath = `${request.outputPath}.progress.json`;
+    const reportProgress = (bytes: number): void => {
+      try {
+        writeFileSync(`${progressPath}.tmp`, JSON.stringify({ bytes, totalBytes: Number.isSafeInteger(declaredLength) && declaredLength > 0 && !response.headers.get("content-encoding") ? declaredLength : 0 }), { encoding: "utf8", mode: 0o600 });
+        renameSync(`${progressPath}.tmp`, progressPath);
+      } catch { /* telemetry must never interrupt the authenticated transfer */ }
+    };
+    reportProgress(0);
     let nextProgressBytes = 5 * 1024 * 1024;
     try {
       while (true) {
@@ -526,6 +541,10 @@ async function serviceRuntimeNetworkTransfer(): Promise<void> {
           offset += writeSync(fileDescriptor, chunk, offset, chunk.length - offset);
         }
         const now = Date.now();
+        if (now - lastUiProgressAtMs >= 500) {
+          reportProgress(totalBytes);
+          lastUiProgressAtMs = now;
+        }
         if (totalBytes >= nextProgressBytes || now - lastProgressAtMs >= 10_000) {
           console.info(`[DesktopCloudDownload] progress id=${request.id} bytes=${totalBytes}`);
           lastProgressAtMs = now;
@@ -555,6 +574,7 @@ async function serviceRuntimeNetworkTransfer(): Promise<void> {
     });
     console.warn(`[DesktopCloudDownload] failed id=${request.id}`, reason);
   } finally {
+    try { rmSync(`${request.outputPath}.progress.json`, { force: true }); rmSync(`${request.outputPath}.progress.json.tmp`, { force: true }); } catch { /* optional telemetry */ }
     runtimeNetworkTransferActive = false;
   }
 }
@@ -568,6 +588,7 @@ function studioSignerPath(): string {
     resourcesPath: process.resourcesPath,
     dirname: __dirname,
     arch: process.arch,
+    devCargoTargetDir: process.defaultApp === true ? process.env.CARGO_TARGET_DIR : undefined,
   });
 }
 function studioSigningSecretPath(): string {
@@ -952,17 +973,6 @@ function syncPreviewOwner(owner: PreviewOwner, window: BrowserWindow | null): vo
 
 function syncChatPresentation(): void {
   const characters = shellWindows.get("characters");
-  // Window visibility is the presentation truth. The warm flag is only a
-  // lifecycle/reuse hint and can briefly lag a reveal request; using it here
-  // could leave a visibly open Chat stuck with Runtime owner=native and a
-  // paused idle frame.
-  const characterPreviewActive = Boolean(characters && !characters.window.isDestroyed() && !closingShellWindows.has(characters.window) && isCharacterPreviewActive({
-    view: characters.view,
-    visible: characters.window.isVisible(),
-    focused: characters.window.isFocused(),
-    minimized: characters.window.isMinimized(),
-  }));
-
   const record = shellWindows.get("chat");
   const petMiniChatActive = Boolean(record && !record.window.isDestroyed() && isPetMiniChatActive({
     view: record.view,
@@ -970,6 +980,18 @@ function syncChatPresentation(): void {
     focused: record.window.isFocused(),
     minimized: record.window.isMinimized(),
   }, isPetMiniChatIntent(record.intent), closingShellWindows.has(record.window)));
+  // External focus changes must not destroy a visible Manager preview. Keep
+  // one authenticated owner; foreground full Chat still takes the channel,
+  // and retains it during external focus loss until the Manager is focused.
+  const chatClaimsPreview = Boolean(record && !record.window.isDestroyed() && !petMiniChatActive
+    && !closingShellWindows.has(record.window) && record.window.isVisible() && !record.window.isMinimized()
+    && (record.window.isFocused() || (previewLease?.owner === "chat" && previewLease.window === record.window)));
+  const characterPreviewActive = Boolean(characters && !characters.window.isDestroyed() && !closingShellWindows.has(characters.window) && isCharacterPreviewActive({
+    view: characters.view,
+    visible: characters.window.isVisible(),
+    focused: characters.window.isFocused(),
+    minimized: characters.window.isMinimized(),
+  }, chatClaimsPreview));
   const active = record && !record.window.isDestroyed() && !petMiniChatActive ? isChatPresentationActive({
     view: record.view,
     visible: record.window.isVisible(),
@@ -1096,6 +1118,7 @@ function routeDesktopAuthHandoff(handoff: DesktopAuthHandoff): void {
   agentConsentSession.invalidate();
     invalidateCharacterUninstallConsent();
   runtimeBridgeClient.submitSystemAuthHandoff(handoff);
+  if (devCloudRequested()) routeIntent({ view: currentIntent.view, source: "shell-navigation" });
   console.info("[DesktopShell] account-auth-handoff=submitted-runtime-bridge");
 }
 
@@ -1127,14 +1150,32 @@ function configuredStoreLoopbackOrigins(): Set<string> {
   return origins;
 }
 
+function devCloudRequested(): boolean {
+  return process.platform === "win32" && process.defaultApp === true &&
+    process.env.OCP_MANAGED_DEV === "1" && process.env.OCP_DEV_CLOUD === "1";
+}
+
+function devStoreVerifier(): string | null {
+  if (!devCloudRequested()) return null;
+  const helper = process.env.OCP_DEV_STORE_AUTH_HELPER;
+  const exe = path.basename(process.execPath).toLowerCase();
+  if (!helper || !path.isAbsolute(helper) || path.basename(helper).toLowerCase() !== "ocp-launcher.exe" ||
+      path.basename(path.dirname(helper)).toLowerCase() !== "debug" || !existsSync(helper) ||
+      !["ocp-desktop-dev.exe", "electron.exe"].includes(exe)) return null;
+  return helper;
+}
+
 async function startStoreLoopbackReceiver(): Promise<void> {
   const allowedOrigins = configuredStoreLoopbackOrigins();
   if (allowedOrigins.size === 0) return;
-  const sessionScoped = process.platform === "win32" && app.isPackaged;
-  const descriptor = process.env.OCP_STORE_BRIDGE_DESCRIPTOR;
-  const verifier = process.env.OCP_STORE_PEER_VERIFIER;
-  // Never bind a machine-wide legacy listener in the packaged Windows app.
-  if (sessionScoped && (!descriptor || !verifier || !path.isAbsolute(descriptor) || !path.isAbsolute(verifier))) {
+  const devRequested = devCloudRequested();
+  const devVerifier = devStoreVerifier();
+  const sessionScoped = process.platform === "win32" && (app.isPackaged || devRequested);
+  const descriptor = devRequested ? undefined : process.env.OCP_STORE_BRIDGE_DESCRIPTOR;
+  const verifier = devRequested ? devVerifier : process.env.OCP_STORE_PEER_VERIFIER;
+  // Never bind a machine-wide legacy listener in packaged Windows or Cloud DEV.
+  if (sessionScoped && (!verifier || !path.isAbsolute(verifier) ||
+      (!devRequested && (!descriptor || !path.isAbsolute(descriptor))))) {
     console.warn("[DesktopShell] Store session bridge configuration unavailable");
     return;
   }
@@ -1145,11 +1186,15 @@ async function startStoreLoopbackReceiver(): Promise<void> {
       ...(sessionScoped && verifier && pairingKey ? {
         browserPairingKey: pairingKey,
         authorizePeer: (serverPort: number, clientPort: number, nativeOnly: boolean) => new Promise<boolean>((resolve) => {
-          execFile(verifier, ["--ocp-verify-store-peer", String(serverPort), String(clientPort), nativeOnly ? "native" : "session"],
+          const args = devVerifier
+            ? ["--ocp-dev-verify-store-peer", String(serverPort), String(clientPort), process.execPath, nativeOnly ? "native" : "session"]
+            : ["--ocp-verify-store-peer", String(serverPort), String(clientPort), nativeOnly ? "native" : "session"];
+          execFile(verifier, args,
             { windowsHide: true, timeout: 3000, maxBuffer: 1024 }, (error) => resolve(!error));
         }),
       } : {}),
       allowedOrigins,
+      requireAuthPairing: devRequested,
       runtimeAvailable: () => runtimeBridgeClient?.isCommandChannelLive() === true,
       runtimeState: () => ({
         runtimeAvailable: runtimeBridgeClient?.isCommandChannelLive() === true && runtimeSnapshot !== null,
@@ -1177,6 +1222,7 @@ async function startStoreLoopbackReceiver(): Promise<void> {
       onAuthHandoff: routeDesktopAuthHandoff,
       onSkillUninstall: routeStoreSkillUninstall,
     });
+    if (devRequested) devAuthPairingKey = pairingKey;
     if (sessionScoped && descriptor) {
       // Only the non-secret port is published to the launcher rendezvous.
       const temporary = descriptor + "." + process.pid + ".tmp";
@@ -1192,6 +1238,7 @@ async function startStoreLoopbackReceiver(): Promise<void> {
     console.info(`[DesktopShell] store-loopback-ready port=${storeLoopbackServer.port}`);
   } catch {
     storeBrowserPairingKey = null;
+    devAuthPairingKey = null;
     const failed = storeLoopbackServer;
     storeLoopbackServer = null;
     if (failed) await failed.close().catch(() => undefined);
@@ -1201,12 +1248,12 @@ async function startStoreLoopbackReceiver(): Promise<void> {
 
 // The browser receives the ephemeral pairing only in the URL fragment,
 // never in query parameters, renderer bootstrap, logs or persistent storage.
-function pairedStoreUrl(raw: string): string {
+function pairedStoreUrl(raw: string, pairingKey = storeBrowserPairingKey): string {
   const url = new URL(raw);
-  if (storeLoopbackServer && storeBrowserPairingKey) {
+  if (storeLoopbackServer && pairingKey) {
     const fragment = new URLSearchParams(url.hash.slice(1));
     fragment.set("ocp_bridge_port", String(storeLoopbackServer.port));
-    fragment.set("ocp_bridge_key", storeBrowserPairingKey);
+    fragment.set("ocp_bridge_key", pairingKey);
     url.hash = fragment.toString();
   }
   return url.toString();
@@ -1632,7 +1679,7 @@ ipcMain.handle("ocp:studio:oauth-open", async (event, candidate: unknown): Promi
   if (!trustedStudioSender(event)) throw new Error("untrusted Studio renderer");
   if (!studioOAuthLoopback) throw new Error("Studio OAuth callback is not active");
   const input = sanitizeStudioOAuthOpenInput(candidate);
-  if (!input) throw new Error("invalid Studio OAuth URL");
+  if (!input || new URL(input.url).origin !== studioSupabaseAuthBase().origin) throw new Error("invalid Studio OAuth URL");
   await shell.openExternal(input.url);
 });
 ipcMain.handle("ocp:studio:oauth-wait", async (event): Promise<StudioOAuthCallbackResult> => {
@@ -1841,6 +1888,26 @@ ipcMain.handle("ocp:studio:install-last-signed-skill", async (event, candidate: 
   if (result.status !== "succeeded") return { status: "failed", error: result.errorCode || "Runtime rejected the signed Skill package", requestId };
   return { status: "installed", sha256, requestId };
 });
+let catalogCache: { checkedAt: number; items: readonly CatalogCharacterVersion[] } | null = null;
+let catalogRequest: Promise<readonly CatalogCharacterVersion[]> | null = null;
+ipcMain.handle("ocp:character-catalog", async (event): Promise<readonly CatalogCharacterVersion[]> => {
+  if (!senderWindow(event)) throw new Error("untrusted renderer");
+  const endpoint = characterCatalogEndpoint(storeUrl, studioCloudApiBase());
+  if (!endpoint) throw new Error("character catalog unavailable");
+  if (catalogCache && Date.now() - catalogCache.checkedAt < 60_000) return catalogCache.items;
+  if (catalogRequest) return catalogRequest;
+  catalogRequest = (async () => {
+    const catalogSession = session.fromPartition("ocp-character-catalog");
+    await catalogSession.setProxy({ mode: "system" });
+    const signal = AbortSignal.timeout(30_000);
+    const items = await fetchCharacterCatalog(endpoint, (url) => catalogSession.fetch(url.toString(), {
+      method: "GET", headers: { accept: "application/json" }, credentials: "omit", redirect: "error", signal,
+    }));
+    catalogCache = { checkedAt: Date.now(), items };
+    return items;
+  })().finally(() => { catalogRequest = null; });
+  return catalogRequest;
+});
 ipcMain.handle("ocp:open-store", async (event) => { if (!senderWindow(event) || !storeUrl) throw new Error("store unavailable"); await shell.openExternal(pairedStoreUrl(storeUrl)); });
 ipcMain.handle("ocp:confirm-character-uninstall", async (event, candidate: unknown) => {
   const record = senderWindow(event);
@@ -1885,6 +1952,24 @@ ipcMain.handle("ocp:confirm-character-uninstall", async (event, candidate: unkno
 ipcMain.handle("ocp:open-account", async (event, connectDesktop: unknown) => {
   if (!senderWindow(event) || !storeUrl || typeof connectDesktop !== "boolean") throw new Error("store unavailable or request invalid");
   const accountUrl = new URL(storeUrl);
+  if (connectDesktop && devCloudRequested()) {
+    const helper = devStoreVerifier();
+    const bridge = storeLoopbackServer;
+    if (!helper || !bridge || !devAuthPairingKey || accountUrl.origin !== "https://ocp-store-staging.pages.dev") {
+      throw new Error("DEV native Store sign-in unavailable");
+    }
+    const args = ["--ocp-dev-browser-auth", String(bridge.port), process.execPath];
+    // A separate source-tree-only scheme never replaces the installed ocp:// handler.
+    if (!app.setAsDefaultProtocolClient(DEV_AUTH_SCHEME, helper, args) ||
+        !app.isDefaultProtocolClient(DEV_AUTH_SCHEME, helper, args)) {
+      throw new Error("DEV Store callback registration unavailable");
+    }
+    devAuthProtocol = { helper, args };
+    accountUrl.searchParams.set("view", "account");
+    accountUrl.searchParams.set("desktop", "dev");
+    await shell.openExternal(pairedStoreUrl(accountUrl.toString(), devAuthPairingKey));
+    return;
+  }
   accountUrl.searchParams.set("view", "account");
   if (connectDesktop) accountUrl.searchParams.set("desktop", "1");
   else accountUrl.searchParams.delete("desktop");
@@ -2266,6 +2351,12 @@ app.whenReady().then(() => {
 });
 app.on("before-quit", () => {
   appQuitting = true;
+  const registration = devAuthProtocol;
+  devAuthProtocol = null;
+  devAuthPairingKey = null;
+  if (registration && app.isDefaultProtocolClient(DEV_AUTH_SCHEME, registration.helper, registration.args)) {
+    app.removeAsDefaultProtocolClient(DEV_AUTH_SCHEME, registration.helper, registration.args);
+  }
   for (const view of shellWindows.keys()) flushWindowState(view);
   const server = storeLoopbackServer;
   storeLoopbackServer = null;

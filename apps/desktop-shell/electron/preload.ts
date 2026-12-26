@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
+import type { CatalogCharacterVersion } from "../src/contracts/character-updates";
 import type { ShellAppearance } from "../src/contracts/appearance";
 import type { NativeApprovalPreview } from "./native-action-review";
 import type { ShellIntent, ShellView } from "../src/contracts/shell-intent";
@@ -21,6 +22,7 @@ const shellApi = Object.freeze({
   completeOnboarding: (reason: OnboardingCompletionReason): Promise<OnboardingState> => ipcRenderer.invoke("ocp:complete-onboarding", reason) as Promise<OnboardingState>,
   openView: (view: ShellView): Promise<void> => ipcRenderer.invoke("ocp:open-view", view) as Promise<void>,
   openAnimationStudio: (): Promise<void> => ipcRenderer.invoke("ocp:open-animation-studio") as Promise<void>,
+  getCharacterCatalog: (): Promise<readonly CatalogCharacterVersion[]> => ipcRenderer.invoke("ocp:character-catalog") as Promise<readonly CatalogCharacterVersion[]>,
   openStore: (): Promise<void> => ipcRenderer.invoke("ocp:open-store") as Promise<void>,
   confirmCharacterUninstall: (packageId: string, version: string, locale: "en" | "th"): Promise<boolean> => ipcRenderer.invoke("ocp:confirm-character-uninstall", { packageId, version, locale }) as Promise<boolean>,
   openAccount: (connectDesktop = false): Promise<void> => ipcRenderer.invoke("ocp:open-account", connectDesktop) as Promise<void>,

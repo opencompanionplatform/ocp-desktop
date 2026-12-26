@@ -768,33 +768,45 @@ func build_preview_animation_payload(package_info: Dictionary, animation_name: S
 	var output_width := 0
 	var output_height := 0
 	var encoded_bytes := 0
-	# Pass 2: crop directly from the atlas; only one output Image is live.
-	for region in source_regions:
-		if canceled.is_valid() and bool(canceled.call()):
-			return {"ok": false, "canceled": true}
-		var output := atlas.get_region(Rect2i(region.position + stable_used_rect.position, stable_used_rect.size))
-		if output.get_width() > MAX_FRAME_WIDTH or output.get_height() > MAX_FRAME_HEIGHT:
-			var factor := minf(
-				float(MAX_FRAME_WIDTH) / float(output.get_width()),
-				float(MAX_FRAME_HEIGHT) / float(output.get_height())
-			)
-			output.resize(
-				maxi(1, int(round(output.get_width() * factor))),
-				maxi(1, int(round(output.get_height() * factor))),
-				Image.INTERPOLATE_LANCZOS
-			)
-		var png_bytes := output.save_png_to_buffer()
-		if png_bytes.is_empty() or png_bytes.size() > MAX_FRAME_PNG_BYTES:
-			return {"ok": false, "error": "preview frame exceeds PNG bound"}
-		var encoded := Marshalls.raw_to_base64(png_bytes)
-		if encoded.is_empty() or encoded.length() > MAX_FRAME_BASE64_LENGTH:
-			return {"ok": false, "error": "preview frame exceeds base64 bound"}
-		encoded_bytes += encoded.length()
-		if encoded_bytes > MAX_PAYLOAD_BASE64_BYTES:
-			return {"ok": false, "error": "preview animation exceeds memory bound"}
-		encoded_frames.append(encoded)
-		output_width = output.get_width()
-		output_height = output.get_height()
+	var encoded_ok := false
+	# Preview-only adaptive encoding. High-detail transparent FX may exceed the
+	# PNG/base64 or animation budget at 384px. Retry the whole clip at a common
+	# smaller resolution; never enlarge limits or change per-frame geometry.
+	# Each attempt keeps only one output Image live and discards prior buffers.
+	for limit_value in [mini(MAX_FRAME_WIDTH, MAX_FRAME_HEIGHT), 320, 256, 192, 128, 96, 64, 48, 32]:
+		var limit := int(limit_value)
+		var factor := minf(1.0, float(limit) / float(maxi(stable_used_rect.size.x, stable_used_rect.size.y)))
+		var next_width := maxi(1, int(round(stable_used_rect.size.x * factor)))
+		var next_height := maxi(1, int(round(stable_used_rect.size.y * factor)))
+		if next_width == output_width and next_height == output_height:
+			continue
+		output_width = next_width
+		output_height = next_height
+		encoded_frames.clear()
+		encoded_bytes = 0
+		var within_budget := true
+		for region in source_regions:
+			if canceled.is_valid() and bool(canceled.call()):
+				return {"ok": false, "canceled": true}
+			var output := atlas.get_region(Rect2i(region.position + stable_used_rect.position, stable_used_rect.size))
+			if output.get_width() != output_width or output.get_height() != output_height:
+				output.resize(output_width, output_height, Image.INTERPOLATE_LANCZOS)
+			var png_bytes := output.save_png_to_buffer()
+			if png_bytes.is_empty() or png_bytes.size() > MAX_FRAME_PNG_BYTES:
+				within_budget = false
+				break
+			var encoded := Marshalls.raw_to_base64(png_bytes)
+			if encoded.is_empty() or encoded.length() > MAX_FRAME_BASE64_LENGTH or encoded_bytes + encoded.length() > MAX_PAYLOAD_BASE64_BYTES:
+				within_budget = false
+				break
+			encoded_bytes += encoded.length()
+			encoded_frames.append(encoded)
+		if within_budget and encoded_frames.size() == source_regions.size():
+			encoded_ok = true
+			break
+	if not encoded_ok:
+		return {"ok": false, "error": "preview encoding exceeds bounded resolution budget", "error_code": "preview-encoding-budget"}
+
 
 	var visual_profiles_value: Variant = entry.get("visualProfiles", {})
 	var visual_profiles: Dictionary = visual_profiles_value if visual_profiles_value is Dictionary else {}

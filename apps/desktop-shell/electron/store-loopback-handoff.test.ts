@@ -195,6 +195,29 @@ describe("M03 Windows session authorization", () => {
     expect(called).toBe(0);
   });
 
+  it("DEV requires both the current pairing and native identity for auth", async () => {
+    let called = 0;
+    let nativeVerified = false;
+    active = await startStoreLoopbackHandoffServer({
+      port: 0, allowedOrigins: new Set([ORIGIN]), browserPairingKey: pairingKey,
+      requireAuthPairing: true,
+      authorizePeer: async (_server, _client, nativeOnly) => nativeOnly && nativeVerified,
+      runtimeAvailable: () => true, onHandoff: () => {},
+      onAuthHandoff: () => { called++; },
+    });
+    const url = "http://127.0.0.1:" + active.port + "/v1/auth-handoff";
+    const send = (key?: string) => fetch(url, {
+      method: "POST", headers: { Origin: ORIGIN, "Content-Type": "application/json",
+        ...(key ? { "X-OCP-Store-Pairing": key } : {}) }, body: JSON.stringify({ grant: GRANT }),
+    });
+    assertStatus(await send(pairingKey), 403);
+    nativeVerified = true;
+    assertStatus(await send(), 403);
+    assertStatus(await send("b".repeat(64)), 403);
+    assertStatus(await send(pairingKey), 202);
+    expect(called).toBe(1);
+  });
+
   it("allows paired browser status but requires native identity for grants", async () => {
     let called = 0;
     const modes: boolean[] = [];

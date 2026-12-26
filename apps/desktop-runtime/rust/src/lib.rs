@@ -3039,11 +3039,11 @@ impl OcpRuntimeBridge {
     #[func]
     fn verify_installed_cloud_package(package_path: GString) -> Dictionary<Variant, Variant> {
         let mut result = Dictionary::new();
-        match cloud_package::verify_installed(Path::new(&package_path.to_string())) {
+        match cloud_package::verify_installed_with_evidence(Path::new(&package_path.to_string())) {
             Ok(package) => {
                 result.set("ok", true);
                 result.set("managed", package.is_some());
-                if let Some(package) = package {
+                if let Some((package, evidence)) = package {
                     match cloud_package::member(&package, &package.manifest.entry).and_then(
                         |bytes| {
                             String::from_utf8(bytes)
@@ -3052,6 +3052,12 @@ impl OcpRuntimeBridge {
                     ) {
                         Ok(entry) => {
                             result.set("entry_json", entry);
+                            // Native verifier returned a trusted publisher binding and the same trust result.
+                            result.set("trust_mode", evidence.mode);
+                            result.set("trust_sequence", i64::try_from(evidence.sequence).unwrap_or(i64::MAX));
+                            result.set("revocation_stale", evidence.revocation_stale);
+                            result.set("verified_publisher_id", package.manifest.publisher.id.as_str());
+                            result.set("verified_at_unix", chrono::Utc::now().timestamp());
                             result.set(
                                 "manifest_json",
                                 serde_json::to_string(&package.manifest)

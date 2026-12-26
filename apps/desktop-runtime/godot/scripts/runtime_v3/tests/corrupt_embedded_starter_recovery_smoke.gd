@@ -3,7 +3,7 @@ extends SceneTree
 const Service = preload("res://scripts/runtime_v3/services/package_service.gd")
 const Repository = preload("res://scripts/runtime/packages/installed_character_repository.gd")
 const Installer = preload("res://scripts/runtime/packages/character_package_installer.gd")
-const DEST := "user://packages/characters/character.bible/1.0.0"
+const DEST := "user://packages/characters/character.bible/1.0.1"
 
 class Context extends Node:
 	var package: Dictionary = {}
@@ -37,7 +37,7 @@ func _run() -> void:
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	file.store_string("{}")
 	file.close()
-	var corrupt_not_installed := Repository.new().find_exact("character.bible", "1.0.0").is_empty()
+	var corrupt_not_installed := Repository.new().find_exact("character.bible", "1.0.1").is_empty()
 	var recovered: Dictionary = await service.recover_to_embedded_starter()
 	var restored := FileAccess.get_sha256(path) == original
 	var pointer_same := FileAccess.get_file_as_string(Installer.STATE_FILE) == before

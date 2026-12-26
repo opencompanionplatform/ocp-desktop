@@ -527,7 +527,7 @@ export function sanitizeUpdateControlSnapshot(value: unknown): UpdateControlSnap
   return value as UpdateControlSnapshot;
 }
 
-export function sanitizeControlCenterSnapshot(value: unknown, schemaVersion: 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 = 2): ControlCenterSnapshot | null {
+export function sanitizeControlCenterSnapshot(value: unknown, schemaVersion: 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 = 2): ControlCenterSnapshot | null {
   const keys = schemaVersion >= 4 ? CONTROL_CENTER_V4_KEYS : schemaVersion === 3 ? CONTROL_CENTER_V3_KEYS : CONTROL_CENTER_V2_KEYS;
   if (!isRecord(value) || !hasExactKeys(value, keys)) return null;
   const settings = sanitizeControlCenterSettings(value.settings);

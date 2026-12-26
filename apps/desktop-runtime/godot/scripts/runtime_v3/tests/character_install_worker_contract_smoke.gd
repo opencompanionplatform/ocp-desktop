@@ -81,7 +81,7 @@ func _run() -> void:
 	service.stop()
 	var stop_ms := Time.get_ticks_msec() - stop_started
 	await process_frame
-	var canceled_clean := service._install_thread == null and not FileAccess.file_exists(Installer.STATE_FILE) and not DirAccess.dir_exists_absolute("user://packages/characters/character.bible/1.0.0") and not events.has(&"package.installed")
+	var canceled_clean := service._install_thread == null and not FileAccess.file_exists(Installer.STATE_FILE) and not DirAccess.dir_exists_absolute("user://packages/characters/character.bible/1.0.1") and not events.has(&"package.installed")
 	service.start()
 	service.fail_count = 2
 	bus.publish(&"package.install_requested", {"path": path})

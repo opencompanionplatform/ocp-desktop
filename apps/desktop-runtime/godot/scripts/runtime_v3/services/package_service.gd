@@ -8,9 +8,10 @@ const RepositoryScript = preload("res://scripts/runtime/packages/installed_chara
 const PackageVerification = preload("res://scripts/runtime/packages/installed_package_verification.gd")
 const StarterLease = preload("res://scripts/runtime/packages/embedded_starter_lease.gd")
 
-const EMBEDDED_STARTER_ID := "character.bible"
-const EMBEDDED_STARTER_VERSION := "1.0.0"
-const EMBEDDED_STARTER_FILENAME := "character.bible-1.0.0.ocp"
+const StarterIntegrity = preload("res://scripts/runtime/packages/embedded_starter_integrity.gd")
+const EMBEDDED_STARTER_ID := StarterIntegrity.ID
+const EMBEDDED_STARTER_VERSION := StarterIntegrity.VERSION
+const EMBEDDED_STARTER_FILENAME := EMBEDDED_STARTER_ID + "-" + EMBEDDED_STARTER_VERSION + ".ocp"
 const EMBEDDED_STARTER_ENV := "OCP_EMBEDDED_STARTER_PACKAGE"
 const InstallWorker = preload("res://scripts/runtime_v3/services/character_install_worker.gd")
 var _install_thread: Thread

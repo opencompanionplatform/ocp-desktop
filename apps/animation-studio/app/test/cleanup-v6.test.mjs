@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { autoSolidBackgroundMatte, estimateEdgeBackgroundKey, isClassicGreenKey } from "../src/features/character/cleanup-v6.js";
+import { autoSolidBackgroundMatte, estimateEdgeBackgroundKey, isClassicGreenKey, isClassicBlueKey, isSampledKeySpill } from "../src/features/character/cleanup-v6.js";
 
 function makeImage(width, height, fill = [213, 213, 213, 255]) {
   const data = new Uint8ClampedArray(width * height * 4);
@@ -96,4 +96,96 @@ test("Cleanup V6 removes neutral FX background while preserving bright glow", ()
   assert.ok(glowEdgeAlpha > 40 && glowEdgeAlpha < 240, `expected translucent glow edge, got alpha ${glowEdgeAlpha}`);
   assert.ok(result.removedPixels > 0);
   assert.ok(result.softenedPixels > 0);
+});
+
+const BLUE = { red: 1, green: 87, blue: 238 };
+const BLUE_PRESET = {...PRESET, keyColor: BLUE, chromaSensitivity: 50, keyTolerance: 45, shadowCut: 50, despill: 100};
+
+test("Adaptive blue removes exterior shadows and enclosed blue gaps, preserves Bible colors", () => {
+  const image = makeImage(17,17,[1,87,238,255]);
+  for (let y=3;y<14;y++) for (let x=3;x<14;x++) setPixel(image,x,y,[246,240,235,255]);
+  for (let y=6;y<11;y++) for (let x=6;x<11;x++) setPixel(image,x,y,[1,42,130,255]);
+  setPixel(image,8,8,[0,7,21,255]);
+  setPixel(image,1,8,[0,7,21,255]);
+  setPixel(image,4,4,[6,200,245,255]);
+  setPixel(image,12,12,[94,27,153,255]);
+  setPixel(image,4,12,[10,9,12,255]);
+  autoSolidBackgroundMatte(image, BLUE_PRESET);
+  for (const [x,y] of [[0,0],[1,8],[7,7],[8,8]]) assert.deepEqual(getPixel(image,x,y),[0,0,0,0]);
+  assert.deepEqual(getPixel(image,4,4),[6,200,245,255]);
+  assert.deepEqual(getPixel(image,12,12),[94,27,153,255]);
+  assert.deepEqual(getPixel(image,4,12),[10,9,12,255]);
+  assert.equal(getPixel(image,5,5)[3],255);
+});
+
+test("Dark blue-black face island remains opaque even at maximum shadow cut",()=>{
+  const image=makeImage(25,25,[1,87,238,255]);
+  for(let y=3;y<22;y++)for(let x=3;x<22;x++)setPixel(image,x,y,[246,240,235,255]);
+  // The interior display contains genuinely dark blue reflections, bright cyan
+  // eye details, and no actual saturated bright blue background seed.
+  for(let y=6;y<15;y++)for(let x=6;x<19;x++)setPixel(image,x,y,[2,12,35,255]);
+  setPixel(image,9,10,[4,195,244,255]);
+  setPixel(image,15,10,[4,195,244,255]);
+  // A separate genuine enclosed screen hole contains bright key evidence.
+  for(let y=17;y<21;y++)for(let x=8;x<17;x++)setPixel(image,x,y,[1,45,130,255]);
+  setPixel(image,12,18,[0,8,23,255]);
+  autoSolidBackgroundMatte(image,{...BLUE_PRESET,shadowCut:100,keyTolerance:100,chromaSensitivity:100});
+  assert.deepEqual(getPixel(image,10,11),[2,12,35,255]);
+  assert.deepEqual(getPixel(image,9,10),[4,195,244,255]);
+  assert.equal(getPixel(image,12,18)[3],0);
+  assert.equal(getPixel(image,0,0)[3],0);
+  assert.equal(isSampledKeySpill(2,12,35,255,BLUE),false);
+});
+
+test("Adaptive blue does not remove enclosed key when enclosed cut is disabled", () => {
+  const image = makeImage(11,11,[1,87,238,255]);
+  for (let y=2;y<9;y++) for (let x=2;x<9;x++) setPixel(image,x,y,[246,240,235,255]);
+  setPixel(image,5,5,[1,42,130,255]);
+  autoSolidBackgroundMatte(image,{...BLUE_PRESET,interiorCut:0});
+  assert.equal(getPixel(image,5,5)[3],255);
+});
+
+test("Adaptive blue edge fit recovers white fur instead of introducing yellow fringe", () => {
+  const image = makeImage(12,12,[1,87,238,255]);
+  for(let y=3;y<9;y++) for(let x=5;x<10;x++) setPixel(image,x,y,[245,245,245,255]);
+  setPixel(image,4,6,[123,166,242,255]);
+  autoSolidBackgroundMatte(image,BLUE_PRESET);
+  const edge=getPixel(image,4,6);
+  assert.ok(edge[3]>100 && edge[3]<160, JSON.stringify(edge));
+  assert.ok(edge.slice(0,3).every(c=>c>=240),JSON.stringify(edge));
+});
+
+test("Spill detector follows selected key, not the color of genuine cyan eyes or purple scarf", () => {
+  assert.equal(isClassicBlueKey(BLUE),true);
+  assert.equal(isClassicBlueKey({red:30,green:220,blue:235}),false);
+  assert.equal(isSampledKeySpill(1,42,130,255,BLUE),true);
+  assert.equal(isSampledKeySpill(2,200,245,255,BLUE),false);
+  assert.equal(isSampledKeySpill(94,27,153,255,BLUE),false);
+  assert.equal(isSampledKeySpill(1,87,238,0,BLUE),false);
+  assert.equal(isSampledKeySpill(10,180,12,255,{red:10,green:180,blue:12}),true);
+});
+
+test("Blue FX illuminated backdrop is translucent without removing material and bright cyan", () => {
+  const image=makeImage(25,25,[1,87,238,255]);
+  for(let y=3;y<22;y++)for(let x=3;x<22;x++)setPixel(image,x,y,[43,125,236,255]);
+  for(let y=9;y<16;y++)for(let x=9;x<16;x++)setPixel(image,x,y,[246,240,235,255]);
+  setPixel(image,12,12,[4,195,244,255]);
+  setPixel(image,13,12,[94,27,153,255]);
+  setPixel(image,12,13,[10,9,12,255]);
+  autoSolidBackgroundMatte(image,{...BLUE_PRESET,presetName:"fx",preserveGlow:true});
+  assert.ok(getPixel(image,6,6)[3]>10 && getPixel(image,6,6)[3]<90);
+  assert.equal(getPixel(image,0,0)[3],0);
+  assert.deepEqual(getPixel(image,12,12),[4,195,244,255]);
+  assert.deepEqual(getPixel(image,13,12),[94,27,153,255]);
+  assert.deepEqual(getPixel(image,12,13),[10,9,12,255]);
+  assert.equal(getPixel(image,11,11)[3],255);
+});
+
+test("Blue FX with preserveGlow stays on generic matte, not adaptive shadow removal", () => {
+  const image=makeImage(11,11,[1,87,238,255]);
+  for(let y=2;y<9;y++) for(let x=2;x<9;x++) setPixel(image,x,y,[246,240,235,255]);
+  setPixel(image,5,5,[1,42,130,255]);
+  autoSolidBackgroundMatte(image,{...BLUE_PRESET,presetName:"fx",preserveGlow:true});
+  // Verified pre-change generic matte output for this exact fixture.
+  assert.deepEqual(getPixel(image,5,5),[1,0,29,132]);
 });

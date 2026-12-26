@@ -16,6 +16,7 @@ const BASE_DIR   := "user://packages/characters"
 const STATE_FILE := "user://runtime/state.json"
 const Verification = preload("res://scripts/runtime/packages/installed_package_verification.gd")
 const StarterLease = preload("res://scripts/runtime/packages/embedded_starter_lease.gd")
+const StarterIntegrity = preload("res://scripts/runtime/packages/embedded_starter_integrity.gd")
 
 
 ## Return Array of info dictionaries for every installed character package.
@@ -152,7 +153,7 @@ func get_active_candidate() -> Dictionary:
 ## Uninstall a specific packageId@version by deleting its directory.
 ## Returns true on success.
 func uninstall(package_id: String, version: String) -> bool:
-	if package_id != "character.bible" or version != "1.0.0":
+	if not StarterIntegrity.is_protected_identity(package_id, version):
 		return _uninstall_owned(package_id, version)
 	var lease := StarterLease.new()
 	if not lease.acquire():

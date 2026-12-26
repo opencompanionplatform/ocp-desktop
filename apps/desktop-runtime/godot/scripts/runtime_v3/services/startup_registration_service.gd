@@ -12,8 +12,15 @@ const DEV_VALUE_NAME := "OpenCompanionPlatformDev"
 var last_error := ""
 
 
+func _is_managed_dev() -> bool:
+	return OS.is_debug_build() and OS.get_environment("OCP_MANAGED_DEV") == "1"
+
+
 func set_enabled(enabled: bool) -> bool:
 	last_error = ""
+	if _is_managed_dev():
+		last_error = "Start with Windows is disabled in the isolated DEV profile"
+		return not enabled
 	if OS.get_name() != "Windows":
 		last_error = "Start with Windows is only supported on Windows"
 		return false
@@ -66,7 +73,7 @@ func _registration_matches(enabled: bool, command: String) -> bool:
 
 
 func is_enabled() -> bool:
-	if OS.get_name() != "Windows" or _is_portable_packaged_runtime():
+	if _is_managed_dev() or OS.get_name() != "Windows" or _is_portable_packaged_runtime():
 		return false
 	var command := startup_command()
 	return not command.is_empty() and _registered_command_matches(registered_command(), command)
@@ -79,7 +86,7 @@ func _value_name() -> String:
 
 
 func registered_command() -> String:
-	if OS.get_name() != "Windows" or _is_portable_packaged_runtime():
+	if _is_managed_dev() or OS.get_name() != "Windows" or _is_portable_packaged_runtime():
 		return ""
 	var output: Array = []
 	var reg := _reg_executable()

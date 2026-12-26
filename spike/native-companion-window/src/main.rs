@@ -4014,21 +4014,22 @@ mod windows_spike {
                 // Consume, rather than defer, an autonomous request while the
                 // OS says interruptions are unavailable. This prevents a
                 // stale offer from replaying when DND or the lock screen ends.
-                LAST_BUBBLE_SEQUENCE.store(sequence as isize, Ordering::Relaxed);
+                let already_consumed =
+                    LAST_BUBBLE_SEQUENCE.swap(sequence as isize, Ordering::Relaxed)
+                        == sequence as isize;
                 ShowWindow(BUBBLE_WINDOW.load(Ordering::Relaxed), SW_HIDE);
                 if let Some(until) = BUBBLE_UNTIL.get() {
                     if let Ok(mut value) = until.lock() {
                         *value = None;
                     }
                 }
-                println!(
-                    "[native-spike] phase=bubble-request sequence={} visible=false suppressed=true source={}",
-                    sequence as isize, source
-                );
-                qa_native_diagnostic(&format!(
-                    "bubble_request= suppressed sequence={} source={} interruptions_suppressed={} session_unavailable={}",
-                    sequence as isize, source, interruptions_suppressed, session_unavailable
-                ));
+                // Suppression is normal, not an error. Preserve opt-in QA evidence once.
+                if !already_consumed {
+                    qa_native_diagnostic(&format!(
+                        "bubble_request= suppressed sequence={} source={} interruptions_suppressed={} session_unavailable={}",
+                        sequence as isize, source, interruptions_suppressed, session_unavailable
+                    ));
+                }
                 return;
             }
         }

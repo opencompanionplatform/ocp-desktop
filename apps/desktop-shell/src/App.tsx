@@ -1,17 +1,23 @@
 import { fontFamilyStacks, textScaleValues, themes } from "@ocp/design-system-core";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { createPortal } from "react-dom";
-import { ArrowDown, ArrowUp, Bell, Bot, ChevronLeft, ChevronRight, CircleDot, EllipsisVertical, Maximize2, Minimize2, Footprints, Gamepad2, Gift, Hand, Heart, Home, ImageOff, Info, ListFilter, LoaderCircle, MessageSquare, Moon, NotebookTabs, PackagePlus, Pause, Play, RefreshCw, Search, Settings as SettingsIcon, Sparkles, Square, Store, Trash2, UsersRound, X, Zap } from "lucide-react";
+import { ArrowDown, ArrowUp, Bell, Bot, ChevronLeft, ChevronRight, CircleDot, EllipsisVertical, Maximize2, Minimize2, Footprints, Gamepad2, Gift, Hand, Heart, Home, ImageOff, Info, ListFilter, LoaderCircle, MessageSquare, Moon, NotebookTabs, PackagePlus, Pause, Play, RefreshCw, Search, Settings as SettingsIcon, ShieldCheck, ShieldOff, Sparkles, Square, Store, Trash2, UsersRound, X, Zap } from "lucide-react";
 import { DEFAULT_SHELL_APPEARANCE, type LocaleName, type ShellAppearance } from "./contracts/appearance";
 import { controlPageForShellView, type ControlCenterPage, type ControlFontFamily } from "./contracts/control-center";
 import type { ShellIntent, ShellView } from "./contracts/shell-intent";
 import type { StoreDeepLink } from "./contracts/store-deep-link";
-import type { RuntimeSnapshot } from "../electron/runtime-bridge";
+import type { RuntimeCharacter, RuntimeCloudLibraryItem, RuntimeSnapshot } from "../electron/runtime-bridge";
+import { characterTrustPresentation } from "./contracts/package-trust-presentation";
+import { relationshipXpPresentation } from "./contracts/relationship-xp-presentation";
 import type { OnboardingCompletionReason, OnboardingState } from "../electron/onboarding-state";
-import { characterDisplayName, characterInitials, cloudCharacterThumbnailUrl, previewStatusLabel } from "./contracts/character-presentation";
+import { characterDisplayName, characterInitials, characterVersionIdentity, cloudCharacterThumbnailUrl, previewStatusLabel } from "./contracts/character-presentation";
 import { buildPreviewFrameSource, previewFallbackText } from "./contracts/preview-frame";
 import { selectInstalledStoreSkills } from "./contracts/store-skill-inventory";
 import { effectSelectionOutcome } from "./contracts/effect-selection";
+import { characterUpdates } from "./contracts/character-updates";
+import { groupInstalledCharacters, selectCharacterGroup, visibleOwnedCharacters, isOlderRetainedCandidate } from "./contracts/character-version-groups";
+import { useCharacterCatalog, type CatalogStatus } from "./contracts/use-character-catalog";
+import { cloudTransferPercent, cloudInstallMessage } from "./contracts/cloud-install-feedback";
 import { ControlCenter } from "./components/ControlCenter";
 import { ChatView } from "./components/ChatView";
 import { ActionReviewPanel, type ActionReviewPreview } from "./components/ActionReviewPanel";
@@ -62,6 +68,22 @@ function CharacterArtwork({
   const source = [remoteSource, localSource].find((candidate) => candidate && !failedSources.includes(candidate)) ?? "";
   if (!source) return <span className="character-artwork-fallback">{characterInitials(name)}</span>;
   return <img alt={alt} loading="lazy" referrerPolicy="no-referrer" src={source} onError={() => setFailedSources((current) => current.includes(source) ? current : [...current, source])} />;
+}
+function CharacterTrustBadge({ character, locale }: Readonly<{ character: RuntimeCharacter; locale: LocaleName }>): ReactElement {
+  const trust = characterTrustPresentation(character.provenance);
+  const label = translate(locale, trust.label);
+  return <span className="character-trust-badges"><span className={`character-trust-badge tone-${trust.tone}`} title={label}><span aria-hidden="true">{trust.tone === "verified" || trust.tone === "starter" ? <ShieldCheck size={13} /> : <ShieldOff size={13} />}</span>{label}</span>{trust.stale && <span className="character-trust-badge tone-caution">{translate(locale, "characters.trust.stale")}</span>}{trust.official && <span className="character-trust-badge tone-official">{translate(locale, "characters.trust.official")}</span>}</span>;
+}
+
+function CharacterTrustDetails({ character, locale }: Readonly<{ character: RuntimeCharacter; locale: LocaleName }>): ReactElement {
+  const trust = characterTrustPresentation(character.provenance);
+  const provenance = character.provenance;
+  return <section className="character-trust-details"><h4>{translate(locale, "characters.trust.title")}</h4><CharacterTrustBadge character={character} locale={locale} /><dl>
+    <div><dt>{translate(locale, "characters.trust.publisher")}</dt><dd>{provenance?.publisherId || translate(locale, "characters.trust.not_verified")}</dd></div>
+    <div><dt>{translate(locale, "characters.trust.signature")}</dt><dd>{translate(locale, trust.signature)}</dd></div>
+    <div><dt>{translate(locale, "characters.trust.revocation")}</dt><dd>{translate(locale, trust.revocation)}{trust.signed ? ` · seq ${provenance?.sequence}` : ""}</dd></div>
+    <div><dt>{translate(locale, "characters.trust.checked_at")}</dt><dd>{provenance?.verifiedAtUnix ? new Date(provenance.verifiedAtUnix * 1000).toLocaleString(locale === "th" ? "th-TH" : "en-US") : translate(locale, "characters.trust.not_verified")}</dd></div>
+  </dl><p>{translate(locale, "characters.trust.snapshot_note")}</p></section>;
 }
 const nativeNavigation = ["characters", "chat", "settings"] as const;
 const SHORTCUT_PAGE_SIZE = 6;
@@ -126,14 +148,25 @@ function effectPreviewTuningFromConfig(slot: EffectSlotName, config: Readonly<Re
   };
 }
 
-function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "installed", onRetryRuntime }: Readonly<{ runtime: RuntimeSnapshot | null; storeAvailable: boolean; locale: LocaleName; storeLink?: StoreDeepLink | null; initialTab?: "installed" | "library"; onRetryRuntime: () => Promise<boolean> }>): ReactElement {
+function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "installed", onRetryRuntime, updates, catalogStatus, refreshCatalog }: Readonly<{ runtime: RuntimeSnapshot | null; storeAvailable: boolean; locale: LocaleName; storeLink?: StoreDeepLink | null; initialTab?: "installed" | "library"; onRetryRuntime: () => Promise<boolean>; updates: ReadonlyMap<string, string>; catalogStatus: CatalogStatus; refreshCatalog: () => Promise<void> }>): ReactElement {
   const t = useCallback((key: string, fallback?: string, values?: Readonly<Record<string, string | number>>): string => translate(locale, key, fallback, values), [locale]);
   const [tab, setTab] = useState<"installed" | "library">(initialTab);
   const [selectedId, setSelectedId] = useState("");
   const [selectedCloudId, setSelectedCloudId] = useState("");
+  const [selectedVersionOverride, setSelectedVersionOverride] = useState("");
+  const [versionsOpen, setVersionsOpen] = useState(false);
+  const [cloudSyncOpen, setCloudSyncOpen] = useState(false);
+  useEffect(() => {
+    if (!versionsOpen && !cloudSyncOpen) return;
+    const keydown = (event: KeyboardEvent): void => { if (event.key === "Escape") { setVersionsOpen(false); setCloudSyncOpen(false); } };
+    window.addEventListener("keydown", keydown);
+    return () => window.removeEventListener("keydown", keydown);
+  }, [versionsOpen, cloudSyncOpen]);
   const [animationSearch, setAnimationSearch] = useState("");
   const [installNotice, setInstallNotice] = useState("");
   const [installBusy, setInstallBusy] = useState(false);
+  const [cloudInstallPending, setCloudInstallPending] = useState<{ id: string; packageId: string; version: string; name: string } | null>(null);
+  const [cloudInstallToast, setCloudInstallToast] = useState<{ kind: "success" | "error"; text: string; name: string } | null>(null);
   const [activationTarget, setActivationTarget] = useState("");
   const [runtimeRetryBusy, setRuntimeRetryBusy] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -146,6 +179,9 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
   const [storeSkillsPage, setStoreSkillsPage] = useState(0);
   const [previewRequest, setPreviewRequest] = useState<{ animation: string; kind: "select" | "play" } | null>(null);
   const [previewLoadingVisible, setPreviewLoadingVisible] = useState(false);
+  const [previewTimeoutIdentity, setPreviewTimeoutIdentity] = useState("");
+  const [previewRetryEpoch, setPreviewRetryEpoch] = useState(0);
+  const previewOpenRetried = useRef("");
   const [effectPreviewMode, setEffectPreviewMode] = useState<"" | "all" | "bodyAura" | "groundRune" | "levelUpBurst">("");
   const [previewSidebarTab, setPreviewSidebarTab] = useState<"animations" | "effects">("animations");
   const [effectTuneSlot, setEffectTuneSlot] = useState<EffectSlotName>("bodyAura");
@@ -165,21 +201,70 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
   const submit = useCallback((command: Parameters<typeof window.ocpShell.sendRuntimeCommand>[0]): void => { void window.ocpShell.sendRuntimeCommand(command).catch(() => undefined); }, []);
   const characters = runtime?.characters ?? [];
   const cloud = runtime?.cloud;
-  const cloudItems = cloud?.library.items.filter((item) => item.productType === "character" && item.entitled && !item.revokedAt) ?? [];
-  const selectedCloud = cloudItems.find((item) => item.productId === selectedCloudId) ?? cloudItems[0];
-  const selectedCloudInstalled = selectedCloud ? characters.find((character) => character.packageId === selectedCloud.productId) : undefined;
-  const cloudDownloadBusy = cloud?.download.status === "authorizing" || cloud?.download.status === "downloading";
-  const selected = characters.find((character) => character.packageId === selectedId) ?? characters.find((character) => character.active) ?? characters[0];
+  const groups = groupInstalledCharacters(characters);
+  const installedGroup = selectCharacterGroup(groups, selectedId);
+  const signedIn = runtime?.account?.signedIn === true;
+  const owned = visibleOwnedCharacters(cloud?.library.items ?? [], groups.map((group) => group.packageId));
+  const cloudItems = signedIn ? owned.visible : [];
+  const selectedCloud = cloudItems.find((item) => item.productId === selectedCloudId)
+    ?? cloudItems.find((item) => item.productId === installedGroup?.packageId) ?? cloudItems[0];
+  const selectedCloudGroup = selectedCloud ? groups.find((group) => group.packageId === selectedCloud.productId) : undefined;
+  const selectedGroup = tab === "library" ? selectedCloudGroup : installedGroup;
+  const libraryStatus = cloud?.library.status ?? (signedIn ? "idle" : "signed-out");
+  const syncStatus = cloud?.sync.status ?? (signedIn ? "idle" : "signed-out");
+  const cloudDownloadBusy = Boolean(cloudInstallPending) || cloud?.download.status === "authorizing" || cloud?.download.status === "downloading";
+  const cloudPercent = cloudTransferPercent(cloud?.download);
+  const thai = locale === "th";
+  const downloadLabel = cloud?.download.feedback?.phase === "verifying" ? (thai ? "กำลังตรวจสอบและติดตั้ง…" : "Verifying and installing…") : cloud?.download.status === "downloading" ? (thai ? "กำลังดาวน์โหลด" : "Downloading") + (cloudPercent === undefined ? "…" : ` ${cloudPercent}%`) : (thai ? "กำลังตรวจสอบสิทธิ์…" : "Authorizing…");
+  useEffect(() => {
+    if (!cloudInstallPending?.id) return;
+    const result = runtime?.commandResults.find((item) => item.id === cloudInstallPending.id && item.type === "cloud.library.install");
+    if (!result || !["succeeded", "failed"].includes(result.status)) return;
+    const matches = cloud?.download.packageId === cloudInstallPending.packageId && cloud.download.version === cloudInstallPending.version;
+    const reason = (matches && cloud.download.status === "error" ? cloud.download.feedback?.reason : "") || result.errorCode || "install-failed";
+    setCloudInstallToast({ kind: result.status === "succeeded" ? "success" : "error", name: cloudInstallPending.name, text: result.status === "succeeded" ? (thai ? "ติดตั้งสำเร็จ" : "Installation complete") : cloudInstallMessage(reason, thai) + ` (${reason})` });
+    if (result.status === "succeeded") setSelectedVersionOverride("");
+    setCloudInstallPending(null);
+  }, [cloudInstallPending, runtime?.commandResults, cloud?.download, thai]);
+  useEffect(() => {
+    if (!cloudInstallToast || cloudInstallToast.kind === "error") return;
+    const timer = window.setTimeout(() => setCloudInstallToast(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [cloudInstallToast]);
+  const installCloudVersion = async (packageId: string, version: string, name: string): Promise<void> => {
+    if (!version || cloudDownloadBusy) return;
+    if (runtime?.account?.signedIn !== true) {
+      void window.ocpShell.openAccount(true).catch(() => setCloudInstallToast({ kind: "error", name, text: t("characters.store_open_failed", "Unable to open the OCP Store right now.") }));
+      return;
+    }
+    const pending = { id: "", packageId, version, name };
+    setCloudInstallToast(null);
+    setCloudInstallPending(pending);
+    try {
+      const id = await window.ocpShell.sendRuntimeCommand({ type: "cloud.library.install", packageId, version });
+      setCloudInstallPending({ ...pending, id });
+    } catch {
+      setCloudInstallPending(null);
+      setCloudInstallToast({ kind: "error", name, text: thai ? "ไม่สามารถส่งคำสั่งติดตั้งไปยัง Runtime ได้" : "Could not send the install command to Runtime." });
+    }
+  };
+  const selected = selectedGroup?.versions.find((item) => characterVersionIdentity(item) === selectedVersionOverride) ?? selectedGroup?.representative;
+  const libraryUpdates = libraryStatus === "synced" ? characterUpdates(characters, cloudItems.map((item) => ({ packageId: item.productId, version: item.latestVersion }))) : new Map<string, string>();
+  const selectedUpdate = selected ? updates.get(selected.packageId) ?? (tab === "library" ? libraryUpdates.get(selected.packageId) : undefined) : undefined;
   const selectedDisplayName = selected ? characterDisplayName(selected.name, selected.packageId) : "";
   const selectedPackageId = selected?.packageId ?? "";
   const selectedVersion = selected?.version ?? "";
   const selectedIdentity = selectedPackageId && selectedVersion ? `${selectedPackageId}@${selectedVersion}` : "";
+  const runtimePreviewMatches = runtime?.preview.packageId === selectedPackageId && runtime?.preview.version === selectedVersion;
+  const runtimePreviewReady = Boolean(runtime && buildPreviewFrameSource(runtime.preview, runtimePreviewMatches));
+  const runtimePreviewFailed = runtimePreviewMatches && runtime?.preview.status === "failed";
+  const runtimePreviewNeedsOpen = !runtimePreviewMatches || runtime?.preview.status === "idle";
   const [pendingEffectSelection, setPendingEffectSelection] = useState<{ id: string; slot: EffectSlotName; character: string } | null>(null);
   const effectSelectionSequence = useRef(0);
   const selectedActivationBusy = activationTarget === selectedIdentity;
   const progressionCompanion = runtime?.progression?.companions.find((companion) => companion.characterId === selectedPackageId);
   const relationshipLevel = Math.max(1, progressionCompanion?.relationship.level ?? 1);
-  const relationshipXp = Math.max(0, progressionCompanion?.relationship.xp ?? 0);
+  const relationshipXp = relationshipXpPresentation(progressionCompanion?.relationship);
   const relationshipCap = runtime?.progression?.levelCap ?? 200;
   const relationshipName = progressionCompanion?.relationship.bondRank?.replaceAll("-", " ") ?? "";
   const canonicalProgress = progressionCompanion?.relationship.progressPermille;
@@ -262,7 +347,7 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
     const stillInstalled = characters.some((character) => character.packageId === pendingUninstall.packageId && character.version === pendingUninstall.version);
     const result = runtime?.commandResults.find((item) => item.id === pendingUninstall.id && item.type === "character.uninstall");
     if (!stillInstalled || result?.status === "succeeded") {
-      if (selectedId === pendingUninstall.packageId) setSelectedId("");
+      if (selectedVersionOverride === characterVersionIdentity(pendingUninstall)) setSelectedVersionOverride("");
       setInstallNotice(t("characters.uninstall_succeeded", "Removed {name} from this computer.", { name: pendingUninstall.name }));
       setPendingUninstall(null);
       return;
@@ -271,7 +356,7 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
       setInstallNotice(t("characters.uninstall_failed", "Unable to uninstall {name}. Please try again.", { name: pendingUninstall.name }) + (result.errorCode ? ` (${result.errorCode})` : ""));
       setPendingUninstall(null);
     }
-  }, [characters, pendingUninstall, runtime?.commandResults, selectedId, t]);
+  }, [characters, pendingUninstall, runtime?.commandResults, selectedVersionOverride, t]);
   useEffect(() => {
     if (!pendingUninstall) return;
     const pending = pendingUninstall;
@@ -290,6 +375,7 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
       appliedStoreLink.current = identity;
       setTab("installed");
       setSelectedId(installedMatch.packageId);
+      setSelectedVersionOverride(characterVersionIdentity(installedMatch));
       return;
     }
     const cloudMatch = cloudItems.find((item) => item.productId === storeLink.packageId && (!item.latestVersion || item.latestVersion === storeLink.version));
@@ -297,16 +383,17 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
       appliedStoreLink.current = identity;
       setTab("library");
       setSelectedCloudId(cloudMatch.productId);
+      setSelectedVersionOverride("");
     }
   }, [characters, cloudItems, storeLink]);
   useEffect(() => {
     if (selectedCloud?.productId && selectedCloud.productId !== selectedCloudId) setSelectedCloudId(selectedCloud.productId);
   }, [selectedCloud, selectedCloudId]);
   useEffect(() => {
-    if (selectedPackageId && selectedPackageId !== selectedId) setSelectedId(selectedPackageId);
-  }, [selectedId, selectedPackageId]);
+    if (tab === "installed" && selectedPackageId && selectedPackageId !== selectedId) setSelectedId(selectedPackageId);
+  }, [tab, selectedId, selectedPackageId]);
   useEffect(() => {
-    if (tab !== "installed" || !selectedPackageId || !selectedVersion) return;
+    if (!selectedPackageId || !selectedVersion) return;
     const identity = `${selectedPackageId}@${selectedVersion}`;
     requestedPreview.current = identity;
     requestedThumbnailPage.current = "";
@@ -322,7 +409,26 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
       requestedPreview.current = "";
       submit({ type: "character.preview.close", packageId: selectedPackageId, version: selectedVersion });
     };
-  }, [selectedPackageId, selectedVersion, submit, tab]);
+  }, [selectedPackageId, selectedVersion, submit]);
+  useEffect(() => {
+    // A lost initial open can otherwise leave Preparing forever. Use one
+    // bounded retry only when no matching preview has opened; never restart
+    // a matching load/animation or send competing commands in background Chat.
+    if (!selectedIdentity || runtimePreviewReady || runtimePreviewFailed) {
+      previewOpenRetried.current = "";
+      setPreviewTimeoutIdentity("");
+      return;
+    }
+    setPreviewTimeoutIdentity("");
+    const retry = window.setTimeout(() => {
+      if (!runtimePreviewNeedsOpen || !document.hasFocus() || previewOpenRetried.current === selectedIdentity) return;
+      previewOpenRetried.current = selectedIdentity;
+      requestedPreview.current = selectedIdentity;
+      submit({ type: "character.preview.open", packageId: selectedPackageId, version: selectedVersion });
+    }, 4_000);
+    const timeout = window.setTimeout(() => setPreviewTimeoutIdentity(selectedIdentity), 12_000);
+    return () => { window.clearTimeout(retry); window.clearTimeout(timeout); };
+  }, [selectedIdentity, selectedPackageId, selectedVersion, runtimePreviewReady, runtimePreviewFailed, runtimePreviewNeedsOpen, previewRetryEpoch, submit]);
   useEffect(() => {
     if (!runtime || !selected) return;
     const previewState = runtime.preview;
@@ -386,7 +492,7 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
     setPreviewRequest(null);
   }, [previewRequest, runtime, selected]);
   useEffect(() => {
-    if (!runtime || !selected || tab !== "installed") return;
+    if (!runtime || !selected) return;
     const previewState = runtime.preview;
     const identityMatches = previewState.packageId === selected.packageId && previewState.version === selected.version;
     const stateReady = ["ready", "playing", "paused"].includes(previewState.status);
@@ -489,8 +595,10 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
   };
   const beginUninstall = async (target: { packageId: string; version: string; name: string }): Promise<void> => {
     if (uninstallBusy || pendingUninstall) return;
-    requestedPreview.current = "";
-    requestedThumbnailPage.current = "";
+    if (selectedIdentity === characterVersionIdentity(target)) {
+      requestedPreview.current = "";
+      requestedThumbnailPage.current = "";
+    }
     setUninstallBusy(true);
     setInstallNotice(t("characters.uninstall_pending", "Removing {name}…", { name: target.name }));
     try {
@@ -502,11 +610,11 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
       setUninstallBusy(false);
     }
   };
-  const requestUninstall = async (): Promise<void> => {
-    if (!selected || pendingUninstall || uninstallBusy) return;
+  const requestUninstallVersion = async (character: RuntimeCharacter): Promise<void> => {
+    if (pendingUninstall || uninstallBusy) return;
     setMoreOpen(false);
     setInstallNotice("");
-    const target = { packageId: selected.packageId, version: selected.version, name: selectedDisplayName };
+    const target = { packageId: character.packageId, version: character.version, name: characterDisplayName(character.name, character.packageId) + " · v" + character.version };
     let confirmed = false;
     try {
       confirmed = await window.ocpShell.confirmCharacterUninstall(target.packageId, target.version, locale);
@@ -516,6 +624,33 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
     }
     if (!confirmed) return;
     await beginUninstall(target);
+  };
+  const requestUninstall = async (): Promise<void> => {
+    if (selected) await requestUninstallVersion(selected);
+  };
+  const choosePackage = (packageId: string): void => {
+    if (selectedPackageId !== packageId) requestedPreview.current = "";
+    requestedRememberedAnimation.current = "";
+    requestedThumbnailPage.current = "";
+    setShortcutPage(0);
+    setAnimationSearch("");
+    setDetailsOpen(false);
+    setMoreOpen(false);
+    setVersionsOpen(false);
+    setSelectedVersionOverride("");
+    if (tab === "library") setSelectedCloudId(packageId);
+    else setSelectedId(packageId);
+  };
+  const chooseTab = (next: "installed" | "library"): void => {
+    if (next === tab) return;
+    setSelectedVersionOverride("");
+    setDetailsOpen(false);
+    setMoreOpen(false);
+    setVersionsOpen(false);
+    setCloudSyncOpen(false);
+    if (next === "library" && cloudItems.some((item) => item.productId === selectedPackageId)) setSelectedCloudId(selectedPackageId);
+    if (next === "installed" && selectedCloudGroup) setSelectedId(selectedCloudGroup.packageId);
+    setTab(next);
   };
   const retryRuntime = async (): Promise<void> => {
     if (runtimeRetryBusy) return;
@@ -528,52 +663,64 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
     <aside className="preview-panel panel"><h2>{t("characters.preview")}</h2><input aria-label={t("characters.search")} disabled placeholder={t("characters.search")} /><p>{t("characters.library_count", undefined, { count: "unavailable" })}</p><div className="animation-empty">{t("characters.runtime_unavailable")}</div></aside>
   </main>;
 
-  if (tab === "library") {
-    const signedIn = runtime.account?.signedIn === true;
-    const libraryStatus = cloud?.library.status ?? (signedIn ? "idle" : "signed-out");
-    const syncStatus = cloud?.sync.status ?? (signedIn ? "idle" : "signed-out");
-    const selectedInstalledCurrent = Boolean(selectedCloud && selectedCloudInstalled && selectedCloud.latestVersion && selectedCloudInstalled.version === selectedCloud.latestVersion);
-    const selectedInstalledActive = selectedInstalledCurrent && selectedCloudInstalled?.active === true;
-    const selectedDownloadBusy = Boolean(selectedCloud && cloudDownloadBusy && cloud?.download.packageId === selectedCloud.productId);
-    const refreshLibrary = (): void => submit({ type: "cloud.library.refresh" });
-    const syncNow = (): void => submit({ type: "cloud.sync.now" });
-    const installSelectedCloud = (): void => {
-      if (!selectedCloud?.latestVersion) return;
-      submit({ type: "cloud.library.install", packageId: selectedCloud.productId, version: selectedCloud.latestVersion });
-    };
-    return <main className="characters-layout cloud-library-layout">
-      <aside className="character-list panel">
-        <div className="character-list-heading"><h2>{t("characters.my")}</h2><button className="store-link" disabled={!storeAvailable} onClick={openStore} type="button">{t("characters.explore")}</button></div>
-        <div className="tabs"><button onClick={() => setTab("installed")} type="button">{t("characters.installed")}</button><button className="selected" type="button">{t("characters.library")}</button></div>
-        {!signedIn ? <div className="cloud-library-empty"><Store size={24} /><b>{t("library.sign_in_title", "Sign in to My Library")}</b><p>{t("library.sign_in_detail", "Your OCP Cloud entitlements appear here while installed characters remain available offline.")}</p><button className="button primary" disabled={!storeAvailable} onClick={() => void window.ocpShell.openAccount(true)} type="button">{t("account.sign_in", "Sign in")}</button></div> : <>
-          <div className="cloud-library-toolbar"><span className={`cloud-state state-${libraryStatus}`}>{t(`library.status.${libraryStatus}`, libraryStatus)}</span><button aria-label={t("library.refresh", "Refresh Library")} disabled={libraryStatus === "loading"} onClick={refreshLibrary} type="button"><RefreshCw className={libraryStatus === "loading" ? "spin" : ""} size={15} /></button></div>
-          <div className="character-cards cloud-library-cards">{cloudItems.map((item, index) => {
-            const installed = characters.find((character) => character.packageId === item.productId);
-            const current = Boolean(installed && item.latestVersion && installed.version === item.latestVersion);
-            return <button className={item.productId === selectedCloud?.productId ? "character-card selected" : "character-card"} key={item.productId} onClick={() => setSelectedCloudId(item.productId)} type="button"><i className={`character-avatar avatar-${index % 3}`} aria-hidden="true"><CharacterArtwork name={item.name || item.productId} remoteUrl={item.thumbnailUrl} localPngBase64={installed?.thumbnailPngBase64 ?? ""} /></i><span className="character-card-copy"><b>{item.name || item.productId}</b><small>{item.latestVersion ? `v${item.latestVersion}` : item.productId}</small><em className={current ? "active" : ""}>{current ? t("library.installed", "Installed") : installed ? t("library.update_available", "Update available") : t("library.cloud_ready", "Ready from Cloud")}</em></span>{item.productId === selectedCloud?.productId && <span className="selected-check" aria-label="Selected">✓</span>}</button>;
-          })}{cloudItems.length === 0 && <div className="cloud-library-empty compact"><Store size={22} /><b>{libraryStatus === "loading" ? t("library.loading", "Loading My Library…") : t("library.empty", "Your Library is empty")}</b><p>{t("library.empty_detail", "Add a free or purchased character from OCP Store and refresh this list.")}</p></div>}</div>
-        </>}
-        <div className="character-library-actions"><button className="library-store-button" disabled={!storeAvailable} onClick={openStore} type="button"><Store size={16} />{t("characters.explore")}</button>{signedIn && <button className="library-local-button" disabled={libraryStatus === "loading"} onClick={refreshLibrary} type="button"><RefreshCw size={16} />{t("library.refresh", "Refresh Library")}</button>}</div>
-      </aside>
+  const refreshLibrary = (): void => { submit({ type: "cloud.library.refresh" }); void refreshCatalog(); };
+  const syncNow = (): void => submit({ type: "cloud.sync.now" });
+  const catalogLabel = catalogStatus === "checking" ? t("characters.update_checking", "Checking Store…") : catalogStatus === "unavailable" ? t("characters.update_unavailable", "Store check unavailable") : updates.size > 0 ? t("characters.update_count", "{count} character update(s)", { count: updates.size }) : catalogStatus === "ready" ? t("characters.update_current", "No new versions") : t("characters.update_check", "Check for character updates");
+  const renderCharacterCard = (packageId: string, character: RuntimeCharacter | undefined, item: RuntimeCloudLibraryItem | undefined, index: number): ReactElement => {
+    const group = groups.find((entry) => entry.packageId === packageId);
+    const name = characterDisplayName(character?.name || item?.name || "", packageId);
+    const version = character?.version || item?.latestVersion;
+    const updateVersion = character ? updates.get(packageId) ?? (tab === "library" ? libraryUpdates.get(packageId) : undefined) : undefined;
+    const isSelected = tab === "library" ? selectedCloud?.productId === packageId : selectedPackageId === packageId;
+    return <button className={isSelected ? "character-card selected" : "character-card"} key={packageId} onClick={() => choosePackage(packageId)} type="button">
+      <i className={`character-avatar avatar-${index % 3}`} aria-hidden="true"><CharacterArtwork name={name} localPngBase64={character?.thumbnailPngBase64 ?? ""} remoteUrl={character ? "" : item?.thumbnailUrl ?? ""} /></i>
+      <span className="character-card-copy"><b>{name}</b><small>{packageId}{version ? ` · v${version}` : ""}</small>
+        <em className={character?.active ? "active" : ""}>{character ? `${t("characters.installed")} · ${character.active ? t("characters.active") : t("characters.ready")}` : t("library.cloud_ready", "Ready from Cloud")}</em>
+        {character && <CharacterTrustBadge character={character} locale={locale} />}
+        {group && group.versions.length > 1 && <span className="character-version-count">{t("characters.version_count", "{count} versions installed", { count: group.versions.length })}</span>}
+        {updateVersion && <span className="character-update-badge"><ArrowUp size={13} />{t("characters.update_available", "Update available")} · v{updateVersion}</span>}
+      </span>{isSelected && <span className="selected-check" aria-label="Selected">✓</span>}</button>;
+  };
+  const sidebar = <aside className="character-list panel">
+    <div className="character-list-heading"><h2>{t("characters.my")}</h2><button className="store-link" disabled={!storeAvailable} onClick={openStore} type="button">{t("characters.explore")}</button></div>
+    <div className="tabs"><button className={tab === "installed" ? "selected" : ""} onClick={() => chooseTab("installed")} type="button">{t("characters.installed")}</button><button className={tab === "library" ? "selected" : ""} onClick={() => chooseTab("library")} type="button">{t("characters.library")}</button></div>
+    {storeAvailable && <div className="character-update-toolbar"><span role="status">{catalogLabel}</span><button className="icon-button" type="button" disabled={catalogStatus === "checking"} aria-label={t("characters.update_check", "Check for character updates")} onClick={() => void refreshCatalog()}><RefreshCw size={14} className={catalogStatus === "checking" ? "spin" : ""} /></button></div>}
+    {tab === "library" && signedIn && <div className="cloud-library-toolbar"><span className={`cloud-state state-${libraryStatus}`}>{t(`library.status.${libraryStatus}`, libraryStatus)}</span><button aria-label={t("library.refresh", "Refresh Library")} disabled={libraryStatus === "loading"} onClick={refreshLibrary} type="button"><RefreshCw className={libraryStatus === "loading" ? "spin" : ""} size={15} /></button></div>}
+    {tab === "library" && !signedIn ? <div className="cloud-library-empty"><Store size={24} /><b>{t("library.sign_in_title", "Sign in to My Library")}</b><p>{t("library.sign_in_detail")}</p><button className="button primary" disabled={!storeAvailable} onClick={() => void window.ocpShell.openAccount(true)} type="button">{t("account.sign_in", "Sign in")}</button></div> : <div className="character-cards">
+      {tab === "library" ? cloudItems.map((item, index) => renderCharacterCard(item.productId, groups.find((group) => group.packageId === item.productId)?.representative, item, index)) : groups.map((group, index) => renderCharacterCard(group.packageId, group.representative, undefined, index))}
+      {tab === "library" && cloudItems.length === 0 && <div className="cloud-library-empty compact"><Store size={22} /><b>{libraryStatus === "loading" ? t("library.loading", "Loading My Library…") : t("library.empty", "Your Library is empty")}</b><p>{t("library.empty_detail")}</p></div>}
+      {tab === "installed" && groups.length === 0 && <p className="empty-state">{t("characters.none_installed")}</p>}
+    </div>}
+    <div className="character-library-actions"><button className="library-store-button" disabled={!storeAvailable} onClick={openStore} type="button"><Store size={16} />{t("characters.add")}</button>
+      {tab === "installed" ? <button className="library-local-button" disabled={installBusy} onClick={() => void installLocal()} type="button"><PackagePlus size={16} />{installBusy ? t("characters.installing") : t("characters.install_local")}</button> : signedIn && <button className="library-local-button" onClick={() => setCloudSyncOpen(true)} type="button"><RefreshCw size={16} />{t("account.cloud_sync", "Cloud Sync")}</button>}
+    </div>{installNotice && <p className="install-notice">{installNotice}</p>}
+  </aside>;
+  const cloudSyncContent = <>
+    <p>{t("library.sync_detail", "Runtime synchronizes Cloud-owned progression and keeps local activity queued when offline.")}</p>
+    <div className="cloud-sync-facts"><div><span>{t("library.account", "Account")}</span><b>{runtime.account?.email || "—"}</b></div><div><span>{t("library.device", "Device")}</span><b>{cloud?.sync.deviceRegistered ? t("library.registered", "Registered") : t("account.device_pending", "Device registration pending")}</b></div><div><span>{t("library.sync_status", "Sync status")}</span><b>{t(`library.sync.${syncStatus}`, syncStatus)}</b></div><div><span>{t("library.cloud_revision", "Cloud revision")}</span><b>{cloud?.sync.progressionRevision ?? runtime.progression?.revision ?? 0}</b></div></div>
+    {owned.unavailable.length > 0 && <p className="character-unavailable-note">{t("library.unavailable_entitlements", "{count} unavailable items are kept in your Cloud history.", {count: owned.unavailable.length})}</p>}
+    <button className="button secondary cloud-sync-button" disabled={!signedIn || syncStatus === "syncing" || !cloud?.sync.deviceRegistered} onClick={syncNow} type="button"><RefreshCw className={syncStatus === "syncing" ? "spin" : ""} size={16} />{syncStatus === "syncing" ? t("library.syncing", "Syncing…") : t("library.sync_now", "Sync now")}</button>
+    <section className="about"><h3>{t("library.security", "Cloud security")}</h3><div><p>{t("library.security.session", "Session")}<b>{signedIn ? t("library.secure_session", "Secure OS credential") : t("library.signed_out", "Signed out")}</b></p><p>{t("library.security.install", "Install authority")}<b>{t("library.runtime_verified", "Runtime + signed package")}</b></p><p>{t("library.security.trust", "Package trust")}<b>{cloud?.download.trust?.mode === "marketplace-release" ? `${t("library.marketplace_verified", "Marketplace verified")} · seq ${cloud.download.trust.sequence}` : cloud?.download.trust?.mode === "local-beta" ? `${t("library.local_beta_verified", "Local Beta verified")} · seq ${cloud.download.trust.sequence}` : t("library.trust_pending", "Verified on install")}</b></p><p>{t("library.security.offline", "Offline")}<b>{t("library.queue_local", "Local activity queue")}</b></p></div></section>
+  </>;
+  const syncDialog = cloudSyncOpen ? createPortal(<div className="store-skills-modal-backdrop" onClick={() => setCloudSyncOpen(false)}><section className="store-skills-modal character-sync-dialog" role="dialog" aria-modal="true" aria-label={t("account.cloud_sync", "Cloud Sync")} onClick={(event) => event.stopPropagation()}><header className="store-skills-modal-header"><h2>{t("account.cloud_sync", "Cloud Sync")}</h2><button className="icon-button" type="button" aria-label={t("common.cancel")} onClick={() => setCloudSyncOpen(false)}><X size={18} /></button></header>{cloudSyncContent}</section></div>, document.body) : null;
+  const installToast = cloudInstallToast && createPortal(<div className={`cloud-install-toast ${cloudInstallToast.kind}`} role={cloudInstallToast.kind === "error" ? "alert" : "status"}><div><strong>{cloudInstallToast.name}</strong><p>{cloudInstallToast.text}</p></div><button type="button" onClick={() => setCloudInstallToast(null)} aria-label={t("common.cancel")}><X size={18} /></button></div>, document.body);
+
+  if (!selected && tab === "library") {
+    const downloading = Boolean(selectedCloud && cloudDownloadBusy && (cloud?.download.packageId === selectedCloud.productId || cloudInstallPending?.packageId === selectedCloud.productId));
+    const name = selectedCloud ? characterDisplayName(selectedCloud.name, selectedCloud.productId) : "";
+    return <main className="characters-layout cloud-library-layout">{installToast}{syncDialog}{sidebar}
       <section className="character-stage panel cloud-library-stage">
-        {!signedIn ? <div className="cloud-library-hero"><Store size={40} /><span>{t("characters.library", "My Library")}</span><h1>{t("library.sign_in_title", "Sign in to My Library")}</h1><p>{t("library.sign_in_detail", "Your OCP Cloud entitlements appear here while installed characters remain available offline.")}</p></div> : !selectedCloud ? <div className="cloud-library-hero"><Store size={40} /><span>{t("characters.library", "My Library")}</span><h1>{libraryStatus === "loading" ? t("library.loading", "Loading My Library…") : t("library.empty", "Your Library is empty")}</h1><p>{t("library.empty_detail", "Add a free or purchased character from OCP Store and refresh this list.")}</p></div> : <>
-          <div className="stage-heading"><div><span>{t("library.cloud_character", "CLOUD CHARACTER")}</span><h1>{selectedCloud.name || selectedCloud.productId}</h1><p><i className="status-dot" /> {t("library.entitled", "Entitled")} · {t(`library.source.${selectedCloud.source}`, selectedCloud.source)}</p><small className="version-chip">⌁ {selectedCloud.latestVersion ? `v${selectedCloud.latestVersion}` : t("library.metadata_loading", "metadata loading")}</small></div><div className="stage-heading-actions">{selectedInstalledCurrent ? <button className="button primary" disabled={selectedInstalledActive || Boolean(activationTarget)} onClick={() => selectedCloudInstalled && activateCharacter(selectedCloudInstalled.packageId, selectedCloudInstalled.version)} type="button">{selectedCloudInstalled && activationTarget === `${selectedCloudInstalled.packageId}@${selectedCloudInstalled.version}` ? <><LoaderCircle className="spin" size={16} />{t("characters.activating", "Switching…")}</> : selectedInstalledActive ? t("characters.active_button") : t("characters.use")}</button> : <button className="button primary" disabled={!selectedCloud.latestVersion || cloudDownloadBusy} onClick={installSelectedCloud} type="button">{selectedDownloadBusy ? <><LoaderCircle className="spin" size={16} />{cloud?.download.status === "downloading" ? t("library.downloading", "Downloading…") : t("library.authorizing", "Authorizing…")}</> : selectedCloudInstalled ? t("library.update", "Update") : t("library.install", "Install")}</button>}<button className="button secondary" disabled={!storeAvailable} onClick={openStore} type="button"><Store size={16} />{t("library.view_store", "View Store")}</button></div></div>
-          <div className="cloud-library-visual"><CharacterArtwork name={selectedCloud.name || selectedCloud.productId} remoteUrl={selectedCloud.thumbnailUrl} localPngBase64={selectedCloudInstalled?.thumbnailPngBase64 ?? ""} alt={`${selectedCloud.name || selectedCloud.productId} thumbnail`} /></div>
-          <div className="cloud-library-meta"><div><span>{t("characters.package", "Package")}</span><b>{selectedCloud.productId}</b></div><div><span>{t("characters.version", "Version")}</span><b>{selectedCloud.latestVersion || "—"}</b></div><div><span>{t("library.entitlement", "Entitlement")}</span><b>{t(`library.source.${selectedCloud.source}`, selectedCloud.source)}</b></div><div><span>{t("characters.status", "Status")}</span><b>{selectedInstalledCurrent ? t("library.installed", "Installed") : selectedCloudInstalled ? t("library.update_available", "Update available") : t("library.cloud_ready", "Ready from Cloud")}</b></div></div>
+        {!signedIn ? <div className="cloud-library-hero"><Store size={40} /><h1>{t("library.sign_in_title")}</h1><p>{t("library.sign_in_detail")}</p></div> : !selectedCloud ? <div className="cloud-library-hero"><Store size={40} /><h1>{libraryStatus === "loading" ? t("library.loading", "Loading My Library…") : t("library.empty", "Your Library is empty")}</h1><p>{t("library.empty_detail")}</p></div> : <>
+          <div className="cloud-install-header"><div className="stage-heading"><div><span>{t("library.cloud_character", "CLOUD CHARACTER")}</span><h1>{name}</h1><p>{t("library.entitled", "Entitled")} · {t(`library.source.${selectedCloud.source}`, selectedCloud.source)}</p><small className="version-chip">{selectedCloud.productId} · v{selectedCloud.latestVersion}</small></div><div className="stage-heading-actions"><button className="button primary" disabled={!selectedCloud.latestVersion || cloudDownloadBusy} onClick={() => void installCloudVersion(selectedCloud.productId, selectedCloud.latestVersion, name)} type="button">{downloading ? downloadLabel : t("library.install", "Install")}</button><button className="button secondary" disabled={!storeAvailable} onClick={openStore} type="button"><Store size={16} />{t("library.view_store", "View Store")}</button></div></div>
+          {downloading && <div className="cloud-install-progress" role="status"><strong>{downloadLabel}</strong><progress aria-label={downloadLabel} max={100} value={cloudPercent} /></div>}
+          {!downloading && cloud?.download.packageId === selectedCloud.productId && cloud.download.status === "error" && <div className="cloud-install-progress error" role="status"><strong>{cloudInstallMessage(cloud.download.feedback?.reason || "install-failed", thai)}</strong><small>{cloud.download.feedback?.reason || "install-failed"}</small></div>}</div>
+          <div className="cloud-library-visual"><CharacterArtwork name={name} remoteUrl={selectedCloud.thumbnailUrl} alt={name} /></div>
+          <div className="cloud-library-meta"><div><span>{t("characters.package")}</span><b>{selectedCloud.productId}</b></div><div><span>{t("characters.version")}</span><b>{selectedCloud.latestVersion}</b></div><div><span>{t("library.entitlement", "Entitlement")}</span><b>{t(`library.source.${selectedCloud.source}`, selectedCloud.source)}</b></div><div><span>{t("characters.status")}</span><b>{t("library.trust_pending", "Verified on install")}</b></div></div>
         </>}
-      </section>
-      <aside className="preview-panel panel cloud-sync-panel">
-        <div className="cloud-sync-heading"><h2>{t("account.cloud_sync", "Cloud Sync")}</h2><button aria-label={t("library.sync_now", "Sync now")} disabled={!signedIn || syncStatus === "syncing" || !cloud?.sync.deviceRegistered} onClick={syncNow} type="button"><RefreshCw className={syncStatus === "syncing" ? "spin" : ""} size={16} /></button></div>
-        <p>{t("library.sync_detail", "Runtime synchronizes Cloud-owned progression and keeps local activity queued when offline.")}</p>
-        <div className="cloud-sync-facts"><div><span>{t("library.account", "Account")}</span><b>{runtime.account?.email || "—"}</b></div><div><span>{t("library.device", "Device")}</span><b>{cloud?.sync.deviceRegistered ? t("library.registered", "Registered") : t("account.device_pending", "Device registration pending")}</b></div><div><span>{t("library.sync_status", "Sync status")}</span><b>{t(`library.sync.${syncStatus}`, syncStatus)}</b></div><div><span>{t("library.cloud_revision", "Cloud revision")}</span><b>{cloud?.sync.progressionRevision ?? runtime.progression?.revision ?? 0}</b></div></div>
-        <button className="button secondary cloud-sync-button" disabled={!signedIn || syncStatus === "syncing" || !cloud?.sync.deviceRegistered} onClick={syncNow} type="button"><RefreshCw className={syncStatus === "syncing" ? "spin" : ""} size={16} />{syncStatus === "syncing" ? t("library.syncing", "Syncing…") : t("library.sync_now", "Sync now")}</button>
-        <section className="about"><h3>{t("library.security", "Cloud security")}</h3><div><p>{t("library.security.session", "Session")}<b>{signedIn ? t("library.secure_session", "Secure OS credential") : t("library.signed_out", "Signed out")}</b></p><p>{t("library.security.install", "Install authority")}<b>{t("library.runtime_verified", "Runtime + signed package")}</b></p><p>{t("library.security.trust", "Package trust")}<b>{cloud?.download.trust?.mode === "marketplace-release" ? `${t("library.marketplace_verified", "Marketplace verified")} · seq ${cloud.download.trust.sequence}` : cloud?.download.trust?.mode === "local-beta" ? `${t("library.local_beta_verified", "Local Beta verified")} · seq ${cloud.download.trust.sequence}` : t("library.trust_pending", "Verified on install")}</b></p><p>{t("library.security.offline", "Offline") }<b>{t("library.queue_local", "Local activity queue")}</b></p></div></section>
-      </aside>
-    </main>;
+      </section><aside className="preview-panel panel cloud-sync-panel"><div className="cloud-sync-heading"><h2>{t("account.cloud_sync", "Cloud Sync")}</h2><button aria-label={t("library.sync_now", "Sync now")} disabled={!signedIn || syncStatus === "syncing" || !cloud?.sync.deviceRegistered} onClick={syncNow} type="button"><RefreshCw size={16} /></button></div>{cloudSyncContent}</aside></main>;
   }
 
-  if (!selected) return <main className="characters-layout character-empty-layout">
-    <aside className="character-list panel"><div className="character-list-heading"><h2>{t("characters.my")}</h2><button className="store-link" disabled={!storeAvailable} onClick={openStore} type="button">{t("characters.explore")}</button></div><div className="tabs"><button className="selected" type="button">{t("characters.installed")}</button><button onClick={() => setTab("library")} type="button">{t("characters.library")}</button></div><p className="empty-state">{t("characters.none_installed")}</p><div className="character-library-actions"><button className="library-store-button" disabled={!storeAvailable} onClick={openStore} type="button"><Store size={16} />{t("characters.add")}</button><button className="library-local-button" disabled={installBusy} onClick={() => void installLocal()} type="button"><PackagePlus size={16} />{installBusy ? t("characters.installing") : t("characters.install_local")}</button></div>{installNotice && <p className="install-notice">{installNotice}</p>}</aside>
+  if (!selected) return <main className="characters-layout character-empty-layout">{installToast}{sidebar}
     <section className="character-stage panel runtime-offline"><span>{t("characters.eyebrow")}</span><h1>{t("characters.none_title")}</h1><p>{t("characters.none_detail")}</p></section>
     <aside className="preview-panel panel"><h2>{t("characters.preview")}</h2><input aria-label={t("characters.search")} disabled placeholder={t("characters.search")} /><p>{t("characters.library_count", undefined, { count: 0 })}</p><div className="animation-empty">{t("characters.none_preview")}</div></aside>
   </main>;
@@ -581,14 +728,18 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
   const preview = runtime.preview;
   const previewMatches = preview.packageId === selected.packageId && preview.version === selected.version;
   const previewAvailable = previewMatches && ["ready", "playing", "paused"].includes(preview.status);
+  const previewCatalogAvailable = previewAvailable || (previewMatches && preview.status === "failed"
+    && preview.clips.length > 0 && ["preview-encoding-budget", "svg-preview-requires-raster-export"].includes(preview.errorCode));
   const previewPlaying = previewMatches && preview.isPlaying;
   const previewLoop = previewMatches ? preview.loop : false;
   const previewSpeed = previewMatches ? preview.speed : 1;
   const clips = previewMatches ? preview.clips.filter((clip) => clip.toLocaleLowerCase().includes(animationSearch.toLocaleLowerCase())) : [];
   const frameSource = buildPreviewFrameSource(preview, previewMatches);
-  const previewDisplayLoading = previewLoadingVisible
+  const previewTimedOut = previewTimeoutIdentity === selectedIdentity && !frameSource;
+  const previewUnavailable = previewTimedOut || (previewMatches && preview.status === "failed");
+  const previewDisplayLoading = !previewUnavailable && (previewLoadingVisible
     || (previewMatches && preview.status === "loading")
-    || (previewAvailable && !frameSource);
+    || (previewAvailable && !frameSource));
   const staticPreviewSource = selected.thumbnailPngBase64 ? `data:image/png;base64,${selected.thumbnailPngBase64}` : "";
   const loadingAnimation = previewRequest?.animation ?? preview.selectedAnimation;
   const loadingThumbnailBase64 = previewMatches ? (preview.clipThumbnailPngBase64?.[loadingAnimation] ?? "") : "";
@@ -599,9 +750,18 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
   const shortcuts = previewMatches ? preview.clips.slice(shortcutStart, shortcutStart + SHORTCUT_PAGE_SIZE) : [];
   const statusLabel = previewMatches && frameSource
     ? previewStatusLabel(preview.status, preview.selectedAnimation)
-    : "Preparing preview";
+    : previewMatches && preview.status === "failed"
+      ? previewFallbackText(preview, true)
+      : previewTimedOut ? (thai ? "พรีวิวไม่ตอบสนอง · กดลองใหม่" : "Preview not responding · Retry")
+      : (thai ? "กำลังเตรียมพรีวิว" : "Preparing preview");
   const openPreview = (): void => {
     requestedPreview.current = `${selected.packageId}@${selected.version}`;
+    previewOpenRetried.current = "";
+    previewMediaRecovery.current = "";
+    requestedThumbnailPage.current = "";
+    setPreviewTimeoutIdentity("");
+    setPreviewRetryEpoch((value) => value + 1);
+    setPreviewRequest(null);
     submit({ type: "character.preview.open", packageId: selected.packageId, version: selected.version });
   };
   const selectPreviewAnimation = (name: string): void => {
@@ -764,6 +924,24 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
     </label>
   </div>;
 
+  const openVersions = (): void => { closeMoreMenu(); setDetailsOpen(false); setVersionsOpen(true); };
+  const versionDialog = versionsOpen && selectedGroup ? createPortal(
+    <div className="store-skills-modal-backdrop" onClick={() => setVersionsOpen(false)}>
+      <section className="store-skills-modal character-versions-dialog" role="dialog" aria-modal="true" aria-label={t("characters.manage_versions", "Manage versions")} onClick={(event) => event.stopPropagation()}>
+        <header className="store-skills-modal-header"><div><span className="character-version-eyebrow">{selectedGroup.packageId}</span><h2>{selectedDisplayName} · {t("characters.manage_versions", "Manage versions")}</h2></div><button className="icon-button" type="button" aria-label={t("common.cancel")} onClick={() => setVersionsOpen(false)}><X size={18} /></button></header>
+        <p>{t("characters.version_policy", "Keep the latest and previous versions for rollback. Remove older inactive versions only when you choose.")}</p>
+        <div className="character-version-rows">{selectedGroup.versions.map((version, index) => <div className="character-version-row" key={version.version}>
+          <div className="character-version-info"><strong>v{version.version}</strong><span className="character-version-status">{version.active ? t("characters.active") : index === 0 ? t("characters.version_latest", "Latest installed") : t("characters.version_previous", "Rollback version")}{isOlderRetainedCandidate(selectedGroup, version) ? ` · ${t("characters.version_cleanup", "Older version")}` : ""}</span><CharacterTrustBadge character={version} locale={locale} /></div>
+          <div className="character-version-actions"><button className="button secondary" type="button" onClick={() => { setSelectedVersionOverride(characterVersionIdentity(version)); setVersionsOpen(false); }}>{t("characters.preview_version", "Preview")}</button>
+            <button className="button secondary" type="button" disabled={version.active || Boolean(activationTarget) || cloudDownloadBusy || Boolean(pendingUninstall)} onClick={() => { setSelectedVersionOverride(""); activateCharacter(version.packageId, version.version); }}>{version.active ? t("characters.active_button") : index === 0 ? t("characters.use") : t("characters.rollback", "Rollback")}</button>
+            <button className="button secondary character-remove-version" type="button" disabled={version.active || uninstallBusy || Boolean(pendingUninstall) || Boolean(activationTarget) || cloudDownloadBusy} aria-label={t("characters.remove_version", "Uninstall version {version}", { version: version.version })} onClick={() => void requestUninstallVersion(version)}><Trash2 size={15} />{t("characters.uninstall", "Uninstall")}</button>
+          </div>
+        </div>)}</div>
+        {installNotice && <p className="install-notice" role="status">{installNotice}</p>}
+        <footer><button className="button primary" type="button" onClick={() => setVersionsOpen(false)}>{t("characters.version_close", "Close")}</button></footer>
+      </section>
+    </div>, document.body,
+  ) : null;
   const moreMenu = moreOpen && moreMenuPosition ? createPortal(
     <div
       className="character-more-menu character-more-menu-portal"
@@ -773,33 +951,28 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
       <button onClick={(event) => { if (event.detail === 0) void installLocal(); }} onPointerDown={(event) => { if (event.button !== 0) return; event.preventDefault(); event.stopPropagation(); void installLocal(); }} type="button"><PackagePlus size={15} />{t("characters.install_local")}</button>
       <button onClick={(event) => { if (event.detail !== 0) return; closeMoreMenu(); openPreview(); }} onPointerDown={(event) => { if (event.button !== 0) return; event.preventDefault(); event.stopPropagation(); closeMoreMenu(); openPreview(); }} type="button"><RefreshCw size={15} />{t("characters.refresh_preview")}</button>
       <button onClick={(event) => { if (event.detail !== 0) return; openStore(); }} onPointerDown={(event) => { if (event.button !== 0) return; event.preventDefault(); event.stopPropagation(); openStore(); }} type="button"><Store size={15} />{t("characters.explore")}</button>
+      <button onClick={(event) => { if (event.detail === 0) openVersions(); }} onPointerDown={(event) => { if (event.button !== 0) return; event.preventDefault(); event.stopPropagation(); openVersions(); }} type="button"><ListFilter size={15} />{t("characters.manage_versions", "Manage versions")}</button>
       <button className="danger" disabled={Boolean(pendingUninstall)} onClick={(event) => { if (event.detail === 0) void requestUninstall(); }} onPointerDown={(event) => { if (event.button !== 0 || pendingUninstall) return; event.preventDefault(); event.stopPropagation(); void requestUninstall(); }} type="button"><Trash2 size={15} />{pendingUninstall ? t("characters.uninstalling", "Removing…") : t("characters.uninstall", "Uninstall")}</button>
     </div>,
     document.body,
   ) : null;
 
-  return <><main className={`characters-layout${previewFocus ? " preview-focus-mode" : ""}`}>
-    <aside className="character-list panel">
-      <div className="character-list-heading"><h2>{t("characters.my")}</h2><button className="store-link" disabled={!storeAvailable} onClick={openStore} type="button">{t("characters.explore")}</button></div>
-      <div className="tabs"><button className="selected" type="button">{t("characters.installed")}</button><button onClick={() => setTab("library")} type="button">{t("characters.library")}</button></div>
-      <div className="character-cards">{characters.map((character, index) => <button className={character.packageId === selected.packageId ? "character-card selected" : "character-card"} key={`${character.packageId}@${character.version}`} onClick={() => { requestedPreview.current = ""; requestedRememberedAnimation.current = ""; requestedThumbnailPage.current = ""; setShortcutPage(0); setAnimationSearch(""); setDetailsOpen(false); setMoreOpen(false); setSelectedId(character.packageId); }} type="button"><i className={`character-avatar avatar-${index % 3}`} aria-hidden="true">{character.thumbnailPngBase64 ? <img alt="" src={`data:image/png;base64,${character.thumbnailPngBase64}`} /> : characterInitials(characterDisplayName(character.name, character.packageId))}</i><span className="character-card-copy"><b>{characterDisplayName(character.name, character.packageId)}</b><small>{character.packageId} · v{character.version}</small><em className={character.active ? "active" : ""}>{t("characters.installed")} · {character.active ? t("characters.active") : t("characters.ready")}</em></span>{character.packageId === selected.packageId && <span className="selected-check" aria-label="Selected">✓</span>}</button>)}</div>
-      <div className="character-library-actions">
-        <button className="library-store-button" disabled={!storeAvailable} onClick={openStore} type="button"><Store size={16} />{t("characters.add")}</button>
-        <button className="library-local-button" disabled={installBusy} onClick={() => void installLocal()} type="button"><PackagePlus size={16} />{installBusy ? t("characters.installing") : t("characters.install_local")}</button>
-      </div>
-      {installNotice && <p className="install-notice">{installNotice}</p>}
-    </aside>
+  return <>{installToast}{syncDialog}{versionDialog}<main className={`characters-layout${previewFocus ? " preview-focus-mode" : ""}`}>
+    {sidebar}
     <section className="character-stage panel">
-      <div className="stage-heading"><div><span>{t("characters.selected")}</span><h1>{selectedDisplayName}</h1><p><i className="status-dot" /> {t("characters.installed")} · {selected.active ? t("characters.active") : t("characters.ready")}</p><small className="version-chip">{selected.packageId} · v{selected.version}</small></div><div className="stage-heading-actions"><button className="button primary" disabled={selected.active || Boolean(activationTarget)} onClick={() => activateCharacter(selected.packageId, selected.version)} type="button">{selectedActivationBusy ? <><LoaderCircle className="spin" size={16} />{t("characters.activating", "Switching…")}</> : selected.active ? t("characters.active_button") : t("characters.use")}</button><button aria-label={previewFocus ? "Exit large preview" : "Enlarge character and FX preview"} aria-pressed={previewFocus} className={`button secondary preview-focus-button${previewFocus ? " active" : ""}`} onClick={() => setPreviewFocus((value) => !value)} title={previewFocus ? "Exit large preview" : "Enlarge character and FX preview"} type="button">{previewFocus ? <Minimize2 size={16} /> : <Maximize2 size={16} />}{previewFocus ? "Exit Preview" : "Large Preview"}</button><button className="button secondary" onClick={() => setDetailsOpen((value) => !value)} type="button"><Info size={16} />{t("characters.details")}</button><div className="character-more-wrap"><button ref={moreButtonRef} className="icon-button" aria-expanded={moreOpen} aria-label={t("characters.more")} onClick={toggleMoreMenu} type="button"><EllipsisVertical size={18} /></button>{moreMenu}</div></div></div>
-      {detailsOpen && <section className="character-details-sheet"><div><span>{t("characters.details_eyebrow")}</span><h3>{selectedDisplayName}</h3><button aria-label={t("common.cancel")} onClick={() => setDetailsOpen(false)} type="button"><X size={16} /></button></div><dl><div><dt>{t("characters.package")}</dt><dd>{selected.packageId}</dd></div><div><dt>{t("characters.version")}</dt><dd>{selected.version}</dd></div><div><dt>{t("characters.status")}</dt><dd>{selected.active ? t("characters.active") : t("characters.ready")}</dd></div><div><dt>{t("characters.library_count_short")}</dt><dd>{previewMatches ? preview.clips.length : selected.animations.length}</dd></div></dl><p>{t("characters.details_note")}</p><button className="details-uninstall" disabled={Boolean(pendingUninstall)} onClick={() => void requestUninstall()} type="button"><Trash2 size={15} />{pendingUninstall ? t("characters.uninstalling", "Removing…") : t("characters.uninstall", "Uninstall")}</button></section>}
+      <div className="character-stage-header"><div className="stage-heading"><div><span>{t("characters.selected")}</span><h1>{selectedDisplayName}</h1><p><i className="status-dot" /> {t("characters.installed")} · {selected.active ? t("characters.active") : t("characters.ready")}</p></div><div className="stage-heading-actions"><button className="button primary" disabled={selected.active || Boolean(activationTarget)} onClick={() => activateCharacter(selected.packageId, selected.version)} type="button">{selectedActivationBusy ? <><LoaderCircle className="spin" size={16} />{t("characters.activating", "Switching…")}</> : selected.active ? t("characters.active_button") : t("characters.use")}</button><button aria-label={previewFocus ? "Exit large preview" : "Enlarge character and FX preview"} aria-pressed={previewFocus} className={`button secondary preview-focus-button${previewFocus ? " active" : ""}`} onClick={() => setPreviewFocus((value) => !value)} title={previewFocus ? "Exit large preview" : "Enlarge character and FX preview"} type="button">{previewFocus ? <Minimize2 size={16} /> : <Maximize2 size={16} />}{previewFocus ? "Exit Preview" : "Large Preview"}</button><button className="button secondary" onClick={() => setDetailsOpen((value) => !value)} type="button"><Info size={16} />{t("characters.details")}</button><div className="character-more-wrap"><button ref={moreButtonRef} className="icon-button" aria-expanded={moreOpen} aria-label={t("characters.more")} onClick={toggleMoreMenu} type="button"><EllipsisVertical size={18} /></button>{moreMenu}</div></div><div className="stage-meta-row"><small className="version-chip">{selected.packageId} · v{selected.version}</small><CharacterTrustBadge character={selected} locale={locale} /><button className="character-manage-versions" type="button" onClick={openVersions}><ListFilter size={13} />{t("characters.manage_versions", "Manage versions")} ({selectedGroup?.versions.length ?? 1})</button></div></div>
+      {selectedUpdate && <div className="character-update-panel" role="status"><div><strong><ArrowUp size={16} /> {t("characters.update_available", "Update available")}</strong><small>v{selected.version} → v{selectedUpdate}</small></div><button className="button primary" type="button" disabled={cloudDownloadBusy || !runtime} onClick={() => void installCloudVersion(selected.packageId, selectedUpdate, selectedDisplayName)}>{runtime?.account?.signedIn === true ? t("library.update", "Update") : t("characters.update_signin", "Sign in to update")}</button></div>}
+      {(cloudInstallPending?.packageId === selected.packageId || (cloud?.download.packageId === selected.packageId && cloudDownloadBusy)) && <div className="cloud-install-progress" role="status"><div><strong>{downloadLabel}</strong><span>{cloud?.download.feedback?.phase === "transfer" ? `${(cloud.download.feedback.bytes / 1048576).toFixed(1)} MB` : ""}</span></div><progress aria-label={downloadLabel} max={100} value={cloud?.download.packageId === selected.packageId ? cloudPercent : undefined} /></div>}
+      </div>
+      {detailsOpen && <section className="character-details-sheet"><div><span>{t("characters.details_eyebrow")}</span><h3>{selectedDisplayName}</h3><button aria-label={t("common.cancel")} onClick={() => setDetailsOpen(false)} type="button"><X size={16} /></button></div><dl><div><dt>{t("characters.package")}</dt><dd>{selected.packageId}</dd></div><div><dt>{t("characters.version")}</dt><dd>{selected.version}</dd></div><div><dt>{t("characters.status")}</dt><dd>{selected.active ? t("characters.active") : t("characters.ready")}</dd></div><div><dt>{t("characters.library_count_short")}</dt><dd>{previewMatches ? preview.clips.length : selected.animations.length}</dd></div></dl><CharacterTrustDetails character={selected} locale={locale} /><p>{t("characters.details_note")}</p><button className="details-uninstall" type="button" onClick={openVersions}><ListFilter size={15} />{t("characters.manage_versions", "Manage versions")}</button><button className="details-uninstall" disabled={Boolean(pendingUninstall)} onClick={() => void requestUninstall()} type="button"><Trash2 size={15} />{pendingUninstall ? t("characters.uninstalling", "Removing…") : t("characters.uninstall", "Uninstall")}</button></section>}
       <div className="stage-canvas"><div className={`runtime-preview-stage${effectPreviewMode ? " is-effect-preview" : ""}`} aria-busy={previewDisplayLoading} aria-live="polite">{previewDisplayLoading && stagePlaceholderSource ? <img className="static-preview-image preview-loading-placeholder" alt={`${selectedDisplayName} ${loadingAnimation} loading preview`} src={stagePlaceholderSource} /> : frameSource ? <img className="live-preview-image" alt={`${selectedDisplayName} ${preview.selectedAnimation} preview`} height={preview.frameHeight} src={frameSource} width={preview.frameWidth} /> : stagePlaceholderSource ? <img className="static-preview-image" alt={`${selectedDisplayName} static preview`} src={stagePlaceholderSource} /> : <p>{previewFallbackText(preview, previewMatches)}</p>}{effectPreviewMode && <span className="effect-preview-badge"><Sparkles size={13} />FX Preview · {effectPreviewMode === "all" ? "All" : effectPreviewMode === "bodyAura" ? "Aura" : effectPreviewMode === "groundRune" ? "Ground Rune" : "Burst"}</span>}{previewDisplayLoading && <div className="preview-loading-overlay"><span aria-hidden="true" className="preview-spinner" /><span>{t("characters.preview_loading", "Loading animation…")}</span></div>}</div></div>
-      <button className="stage-preview-status" onClick={openPreview} type="button">{statusLabel}<i className={previewAvailable ? "ready" : ""} /></button>
+      <button className="stage-preview-status" onClick={openPreview} type="button">{previewUnavailable && <RefreshCw size={14} />}{statusLabel}<i className={previewAvailable && frameSource ? "ready" : ""} /></button>
       <div className="animation-shortcut-carousel">
         <button className="shortcut-nav" aria-label="Previous animations" disabled={!previewAvailable || shortcutPage <= 0} onClick={() => { requestedThumbnailPage.current = ""; setShortcutPage((page) => Math.max(0, page - 1)); }} type="button"><ChevronLeft size={20} /></button>
         <div className="animation-shortcuts">{shortcuts.map((name) => {
           const thumbnailBase64 = preview.clipThumbnailPngBase64?.[name] ?? "";
           const thumbnailSource = thumbnailBase64 ? `data:image/png;base64,${thumbnailBase64}` : "";
-          return <button className={name === preview.selectedAnimation ? "selected" : ""} disabled={!previewAvailable} key={name} onClick={() => selectPreviewAnimation(name)} type="button"><span className="shortcut-visual">{thumbnailSource ? <img alt={`${name} animation thumbnail`} src={thumbnailSource} /> : <i className="shortcut-no-preview"><ImageOff size={18} /><small>{t("characters.no_preview", "No preview")}</small></i>}</span><span className="shortcut-name">{name}</span></button>;
+          return <button className={name === preview.selectedAnimation ? "selected" : ""} disabled={!previewCatalogAvailable} key={name} onClick={() => selectPreviewAnimation(name)} type="button"><span className="shortcut-visual">{thumbnailSource ? <img alt={`${name} animation thumbnail`} src={thumbnailSource} /> : <i className="shortcut-no-preview"><ImageOff size={18} /><small>{t("characters.no_preview", "No preview")}</small></i>}</span><span className="shortcut-name">{name}</span></button>;
         })}</div>
         <button className="shortcut-nav" aria-label="Next animations" disabled={!previewAvailable || shortcutPage >= shortcutPageCount - 1} onClick={() => { requestedThumbnailPage.current = ""; setShortcutPage((page) => Math.min(shortcutPageCount - 1, page + 1)); }} type="button"><ChevronRight size={20} /></button>
         <span className="shortcut-page-indicator">{Math.min(shortcutPage + 1, shortcutPageCount)} / {shortcutPageCount}</span>
@@ -812,9 +985,9 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
       </div>
       {previewSidebarTab === "animations" ? <>
         <div className="preview-sidebar-section-heading"><h2>{t("characters.preview")}</h2><span>{t("characters.library_count", undefined, { count: previewMatches ? preview.clips.length : 0 })}</span></div>
-        <div className="animation-search"><span className="search-icon"><Search size={16} /></span><input aria-label={t("characters.search")} disabled={!previewAvailable} onChange={(event) => setAnimationSearch(event.target.value)} placeholder={t("characters.search")} value={animationSearch} /><button disabled aria-label={t("characters.filter")} title={t("characters.filter")} type="button"><ListFilter size={17} /></button></div>
-        <div className="animation-list">{clips.map((name) => <button className={name === preview.selectedAnimation ? "selected" : ""} disabled={!previewAvailable} key={name} onClick={() => selectPreviewAnimation(name)} type="button"><i><AnimationIcon name={name} size={16} /></i><span>{name}</span><em aria-label="Available" /></button>)}{clips.length === 0 && <div className="animation-empty">{previewAvailable ? t("characters.no_match") : statusLabel}</div>}</div>
-        <div className="preview-controls"><button className="button primary" disabled={!previewAvailable || previewDisplayLoading} onClick={togglePreviewPlayback} type="button">{previewDisplayLoading ? <span aria-hidden="true" className="preview-spinner preview-spinner-small" /> : previewPlaying ? <Pause size={16} /> : <Play size={16} />}{previewDisplayLoading ? t("characters.preview_loading_short", "Loading…") : previewPlaying ? t("characters.pause") : t("characters.play")}</button><label className="toggle"><input checked={previewLoop} disabled={!previewAvailable || previewDisplayLoading} onChange={(event) => submit({ type: "character.preview.set-loop", packageId: selected.packageId, version: selected.version, enabled: event.target.checked })} type="checkbox" /> {t("characters.loop")}</label><select aria-label="Preview speed" disabled={!previewAvailable || previewDisplayLoading} onChange={(event) => submit({ type: "character.preview.set-speed", packageId: selected.packageId, version: selected.version, speed: Number(event.target.value) as 0.5 | 1 | 1.5 | 2 })} value={previewSpeed}><option value={0.5}>0.5×</option><option value={1}>1×</option><option value={1.5}>1.5×</option><option value={2}>2×</option></select></div>
+        <div className="animation-search"><span className="search-icon"><Search size={16} /></span><input aria-label={t("characters.search")} disabled={!previewCatalogAvailable} onChange={(event) => setAnimationSearch(event.target.value)} placeholder={t("characters.search")} value={animationSearch} /><button disabled aria-label={t("characters.filter")} title={t("characters.filter")} type="button"><ListFilter size={17} /></button></div>
+        <div className="animation-list">{clips.map((name) => <button className={name === preview.selectedAnimation ? "selected" : ""} disabled={!previewCatalogAvailable} key={name} onClick={() => selectPreviewAnimation(name)} type="button"><i><AnimationIcon name={name} size={16} /></i><span>{name}</span><em aria-label="Available" /></button>)}{clips.length === 0 && <div className="animation-empty">{previewAvailable && !previewUnavailable ? t("characters.no_match") : statusLabel}{previewUnavailable && <button className="button secondary" onClick={openPreview} type="button"><RefreshCw size={14} />{thai ? "ลองใหม่" : "Retry preview"}</button>}</div>}</div>
+        <div className="preview-controls"><button className="button primary" disabled={!previewAvailable || !frameSource || previewDisplayLoading} onClick={togglePreviewPlayback} type="button">{previewDisplayLoading ? <span aria-hidden="true" className="preview-spinner preview-spinner-small" /> : previewPlaying ? <Pause size={16} /> : <Play size={16} />}{previewDisplayLoading ? t("characters.preview_loading_short", "Loading…") : previewPlaying ? t("characters.pause") : t("characters.play")}</button><label className="toggle"><input checked={previewLoop} disabled={!previewAvailable || previewDisplayLoading} onChange={(event) => submit({ type: "character.preview.set-loop", packageId: selected.packageId, version: selected.version, enabled: event.target.checked })} type="checkbox" /> {t("characters.loop")}</label><select aria-label="Preview speed" disabled={!previewAvailable || previewDisplayLoading} onChange={(event) => submit({ type: "character.preview.set-speed", packageId: selected.packageId, version: selected.version, speed: Number(event.target.value) as 0.5 | 1 | 1.5 | 2 })} value={previewSpeed}><option value={0.5}>0.5×</option><option value={1}>1×</option><option value={1.5}>1.5×</option><option value={2}>2×</option></select></div>
         <section className="about"><h3>{t("characters.about")}</h3><div><p>{t("characters.package")}<b>{selected.packageId}</b></p><p>{t("characters.version")}<b>{selected.version}</b></p><p>{t("characters.authority")}<b>{t("characters.godot")}</b></p><p>{t("characters.status")}<b>{selected.active ? t("characters.active") : t("characters.ready")}</b></p></div></section>
       </> : <div className="effect-sidebar-scroll">{effectPanel}</div>}
     </aside>
@@ -832,11 +1005,11 @@ function Characters({ runtime, storeAvailable, locale, storeLink, initialTab = "
           <span style={{ width: `${relationshipProgress}%` }} />
         </div>
         <div className="relationship-meta">
-          <b>{relationshipXp.toLocaleString()} XP</b>
+          <b title={relationshipXp ? t("characters.xp_exact_total", "Total: {xp} XP", { xp: relationshipXp.exactTotal }) : undefined}>{relationshipXp ? relationshipXp.total+" XP" : "— XP"}</b>
           <span>{relationshipLevel} / {relationshipCap}</span>
         </div>
         <div className="relationship-next">
-          <span>{canonicalProgress === undefined ? t("characters.progress_pending", "Waiting for canonical EXP progress") : relationshipLevel < relationshipCap ? `${t("characters.next_level", "Next")}: Lv. ${relationshipLevel + 1}` : t("characters.max_relationship", "Maximum relationship reached")}</span>
+          <span title={relationshipXp?.inLevel ? t("characters.xp_level_progress", "{earned} / {required} XP to Lv. {level}", { earned: relationshipXp.inLevel.exactEarned, required: relationshipXp.inLevel.exactRequired, level: relationshipLevel + 1 }) : undefined}>{canonicalProgress === undefined ? t("characters.progress_pending", "Waiting for canonical EXP progress") : relationshipLevel >= relationshipCap ? t("characters.max_relationship", "Maximum relationship reached") : relationshipXp?.inLevel ? t("characters.xp_level_progress", "{earned} / {required} XP to Lv. {level}", { earned: relationshipXp.inLevel.earned, required: relationshipXp.inLevel.required, level: relationshipLevel + 1 }) : t("characters.next_level", "Next") + ": Lv. " + (relationshipLevel + 1)}</span>
           <button aria-label={t("characters.rewards", "Rewards")} disabled type="button"><Gift size={20} /></button>
         </div>
       </article>
@@ -993,6 +1166,23 @@ export function App(): ReactElement {
   const [runtime, setRuntime] = useState<RuntimeSnapshot | null>(null);
   const [storeLink, setStoreLink] = useState<StoreDeepLink | null>(null);
   const [storeAvailable, setStoreAvailable] = useState(false);
+  const catalog = useCharacterCatalog(storeAvailable);
+  const updates = useMemo(() => characterUpdates(runtime?.characters ?? [], catalog.items), [runtime?.characters, catalog.items]);
+  const announcedUpdates = useRef(new Set<string>());
+  const [updateNotice, setUpdateNotice] = useState(false);
+  useEffect(() => {
+    let found = false;
+    for (const [packageId, version] of updates) {
+      const key = `${packageId}@${version}`;
+      if (!announcedUpdates.current.has(key)) { announcedUpdates.current.add(key); found = true; }
+    }
+    if (found) setUpdateNotice(true);
+  }, [updates]);
+  useEffect(() => {
+    if (!updateNotice) return;
+    const timeout = window.setTimeout(() => setUpdateNotice(false), 9_000);
+    return () => window.clearTimeout(timeout);
+  }, [updateNotice]);
   const [onboarding, setOnboarding] = useState<OnboardingState | null>(null);
   const [nativeApprovalPreview, setNativeApprovalPreview] = useState<NativeApprovalPreview | null>(null);
   const [manualFirstRun, setManualFirstRun] = useState(false);
@@ -1108,7 +1298,8 @@ export function App(): ReactElement {
   return <div className={reduceMotion ? "shell reduce-motion" : "shell"} data-theme={effectiveTheme} style={variables}>
     {view !== "chat" && <Header locale={locale} runtime={runtime} storeAvailable={storeAvailable} view={view} />}
     {view === "home" && <ControlCenter locale={locale} onAppearancePreview={previewSettings} onRunSetup={() => setManualFirstRun(true)} page={controlPage} runtime={runtime} setPage={setControlPage} />}
-    {(view === "characters" || view === "library") && <Characters initialTab={view === "library" ? "library" : "installed"} locale={locale} onRetryRuntime={retryRuntimeConnection} runtime={runtime} storeAvailable={storeAvailable} storeLink={storeLink} />}
+    {(view === "characters" || view === "library") && <Characters initialTab={view === "library" ? "library" : "installed"} locale={locale} onRetryRuntime={retryRuntimeConnection} runtime={runtime} storeAvailable={storeAvailable} storeLink={storeLink} updates={updates} catalogStatus={catalog.status} refreshCatalog={catalog.refresh} />}
+    {updateNotice && updates.size > 0 && <div className="cloud-install-toast character-update-notice" role="status"><div><strong>{translate(locale, "characters.update_count", "{count} character update(s)", { count: updates.size })}</strong><p>{translate(locale, "characters.update_notification", "New character versions are available in the Store.")}</p><button type="button" onClick={() => { setView("characters"); setUpdateNotice(false); }}>{translate(locale, "characters.update_view", "View updates")} →</button></div><button aria-label={translate(locale, "common.cancel")} type="button" onClick={() => setUpdateNotice(false)}><X size={18} /></button></div>}
     {view === "chat" && <ChatView compact={chatCompact} locale={locale} runtime={runtime} storeAvailable={storeAvailable} />}
     {verifiedReadOnlyProposal && <aside aria-label="Kernel Action Review preview" style={{
       position: "fixed", right: 18, bottom: 18, zIndex: 100, width: "min(440px, 92vw)",

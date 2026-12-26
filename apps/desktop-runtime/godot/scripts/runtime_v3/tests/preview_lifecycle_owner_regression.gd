@@ -68,6 +68,36 @@ func _initialize() -> void:
 	var idle_media_revision: int = adapter.preview_media_revision
 	_owner(adapter, "none", 10)
 	var idle_none_reused: bool = adapter.preview_owner_generation == 10 and adapter.preview_generation == idle_generation and adapter.preview_media_revision == idle_media_revision
+	# Known clip-budget errors must preserve the verified catalogue, whereas
+	# an unknown failure still closes the whole preview (fail closed).
+	_owner(adapter, "characters", 11)
+	_seed(adapter)
+	adapter.preview_state["clips"] = ["idle", "appear"]
+	adapter.preview_requested_animation = "appear"
+	adapter.preview_load_generation = adapter.preview_generation
+	adapter.preview_load_animation = "appear"
+	adapter.preview_load_is_prefetch = false
+	adapter.preview_load_thread = Thread.new()
+	var budget_started: Error = adapter.preview_load_thread.start(func() -> Dictionary:
+		return {"ok": false, "error_code": "preview-encoding-budget"})
+	if budget_started == OK:
+		while adapter.preview_load_thread.is_alive():
+			OS.delay_msec(1)
+		adapter._poll_preview_load()
+	var clip_failure_kept_catalogue: bool = budget_started == OK and adapter.preview_state.get("clips", []).size() == 2 and adapter.preview_state.get("errorCode", "") == "preview-encoding-budget" and adapter._preview_identity_matches({"packageId": "character.lifecycle-fixture", "version": "1.0.0"})
+	adapter.preview_requested_animation = "idle"
+	adapter.preview_load_generation = adapter.preview_generation
+	adapter.preview_load_animation = "idle"
+	adapter.preview_load_is_prefetch = false
+	adapter.preview_load_thread = Thread.new()
+	var integrity_started: Error = adapter.preview_load_thread.start(func() -> Dictionary:
+		return {"ok": false, "error": "Preview sprite digest mismatch"})
+	if integrity_started == OK:
+		while adapter.preview_load_thread.is_alive():
+			OS.delay_msec(1)
+		adapter._poll_preview_load()
+	var integrity_failure_closed: bool = integrity_started == OK and adapter.preview_package_info.is_empty() and adapter.preview_state.get("clips", []).is_empty() and adapter.preview_state.get("errorCode", "") == "preview-unavailable"
+	print("[PreviewClipFailure] keeps_catalogue=%s integrity_fail_closed=%s" % [clip_failure_kept_catalogue, integrity_failure_closed])
 	print("[PreviewIdleLeaseRegression] idle_none_reused=%s" % idle_none_reused)
 	print("[PreviewLifecycleOwner] manager_close=%s chat_to_manager=%s stale_chat_close=%s duplicate_owner=%s manager_to_chat=%s stale_manager_close=%s chat_close=%s current_close=%s stale_worker=%s" % [manager_close,chat_to_manager,stale_chat_close,duplicate_owner,manager_to_chat,stale_manager_close,chat_close,current_close,stale_worker])
-	quit(0 if idle_none_reused and manager_close and chat_to_manager and stale_chat_close and duplicate_owner and manager_to_chat and stale_manager_close and chat_close and current_close and stale_worker else 1)
+	quit(0 if idle_none_reused and manager_close and chat_to_manager and stale_chat_close and duplicate_owner and manager_to_chat and stale_manager_close and chat_close and current_close and stale_worker and clip_failure_kept_catalogue and integrity_failure_closed else 1)

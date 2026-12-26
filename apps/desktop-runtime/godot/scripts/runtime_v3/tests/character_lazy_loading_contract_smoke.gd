@@ -217,7 +217,7 @@ func _run() -> void:
 	# Two logical animations backed by one sprite sheet must reuse the same
 	# decoded/uploaded atlas. This prevents climb_ready -> climb_up from briefly
 	# retaining two full 48 MB textures and paying the decode cost twice.
-	var shared_image := Image.create(1024, 512, false, Image.FORMAT_RGBA8)
+	var shared_image := Image.create(1536, 512, false, Image.FORMAT_RGBA8)
 	shared_image.fill(Color("7ac7ff"))
 	var shared_path := root.path_join("climb_shared.webp")
 	var shared_save_ok := shared_image.save_webp(shared_path, false, 0.92) == OK
@@ -225,7 +225,7 @@ func _run() -> void:
 		"schema": "character/3",
 		"sprites": [{"id": "climb_shared", "path": "climb_shared.webp", "frameSize": [512, 512]}],
 		"animations": {
-			"climb_ready": {"sprite": "climb_shared", "frames": [0], "fps": 8.0, "loop": false},
+			"climb_ready": {"sprite": "climb_shared", "frames": [2], "fps": 8.0, "loop": false},
 			"climb_up": {"sprite": "climb_shared", "frames": [0, 1], "fps": 8.0, "loop": true},
 		},
 	}
@@ -237,7 +237,10 @@ func _run() -> void:
 		var ready_texture := shared_frames.get_frame_texture(&"climb_ready", 0)
 		var up_texture := shared_frames.get_frame_texture(&"climb_up", 0)
 		shared_atlas_reused = ready_texture is AtlasTexture and up_texture is AtlasTexture \
-			and (ready_texture as AtlasTexture).atlas == (up_texture as AtlasTexture).atlas
+			and (ready_texture as AtlasTexture).atlas == (up_texture as AtlasTexture).atlas \
+			and (ready_texture as AtlasTexture).region.position.x == 1024.0 \
+			and (up_texture as AtlasTexture).region.position.x == 0.0 \
+			and shared_frames.get_frame_count(&"climb_up") == 2
 	# Logical clip eviction must not release a verified GPU sheet. Re-requesting
 	# the same sheet must reuse the exact ImageTexture (no decode/upload).
 	var climb_atlas_before: Texture2D = (shared_frames.get_frame_texture(&"climb_ready", 0) as AtlasTexture).atlas if shared_atlas_reused else null

@@ -1,6 +1,21 @@
 import type { RuntimePreview } from "../../electron/runtime-bridge";
 import type { RuntimeChatPresentationState } from "../../electron/runtime-bridge";
 
+export function characterVersionIdentity(character: { packageId: string; version: string }): string {
+  return `${character.packageId}@${character.version}`;
+}
+
+export function selectInstalledCharacter<T extends { packageId: string; version: string; active: boolean }>(characters: readonly T[], identity: string): T | undefined {
+  return characters.find((character) => characterVersionIdentity(character) === identity)
+    ?? characters.find((character) => character.active) ?? characters[0];
+}
+
+export function matchCloudInstalledCharacter<T extends { packageId: string; version: string; active: boolean }>(characters: readonly T[], packageId: string, version?: string): T | undefined {
+  const installed = characters.filter((character) => character.packageId === packageId);
+  return installed.find((character) => character.version === version)
+    ?? installed.find((character) => character.active) ?? installed[0];
+}
+
 export function characterInitials(name: string): string {
   const words = name.trim().split(/\s+/u).filter(Boolean);
   if (words.length === 0) return "OC";

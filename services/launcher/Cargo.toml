@@ -10,6 +10,8 @@ repository.workspace = true
 agent-host-bootstrap = ["dep:ocp-ipc", "dep:tokio", "dep:zeroize"]
 # Optional: launcher proves real Godot-spawned Electron MAIN process to Kernel.
 agent-native-approval = ["agent-host-bootstrap", "ocp-ipc/agent-native-approval"]
+# Explicit debug-only isolated Desktop authentication relay; never enabled in releases.
+dev-store-auth = []
 
 [dependencies]
 ocp-ipc = { path = "../../packages/ipc", features = ["agent-peer-async"], optional = true }

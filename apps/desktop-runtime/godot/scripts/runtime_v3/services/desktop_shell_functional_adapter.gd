@@ -10,7 +10,8 @@ const EffectPlacementResolver = preload("res://scripts/runtime_v3/core/effect_pl
 const EffectComparisonRenderer = preload("res://scripts/runtime_v3/core/effect_comparison_renderer.gd")
 
 const ENABLED_ENV := "OCP_DESKTOP_SHELL_FUNCTIONAL_ADAPTER"
-const SCHEMA_VERSION := 23
+const SCHEMA_VERSION := 24
+const CharacterStarterIntegrity = preload("res://scripts/runtime/packages/embedded_starter_integrity.gd")
 const AUTH_HANDOFF_PATTERN := "^[A-Za-z0-9_-]{32,256}$"
 const PREVIEW_MEDIA_SCHEMA_VERSION := 1
 const POLL_SECONDS := 0.03
@@ -740,7 +741,7 @@ func _on_desktop_transfer_requested(payload: Dictionary) -> void:
 	if DirAccess.rename_absolute(temporary, destination) != OK:
 		DirAccess.remove_absolute(temporary)
 		return
-	event_bus.publish(&"cloud.download.desktop_transfer_started", {"requestId": request_id})
+	event_bus.publish(&"cloud.download.desktop_transfer_started", {"requestId": request_id, "progressPath": network_download_directory.path_join("%s.ocp.progress.json" % request_id)})
 
 
 func _consume_network_transfer_results(discovered: Variant = null) -> void:
@@ -1161,6 +1162,16 @@ func _sync_cloud_now(command: Dictionary) -> Dictionary:
 	var projection_result: Variant = progression_service.call("refresh_projection")
 	if projection_result is Dictionary and not bool((projection_result as Dictionary).get("ok", false)) and str((projection_result as Dictionary).get("status", "")) != "busy":
 		return {"status": "failed", "errorCode": str((projection_result as Dictionary).get("status", "cloud-sync-failed"))}
+	# Cloud Sync is a user-facing refresh of both progression and owned packages.
+	# A library refresh already in flight is sufficient; never dispatch a second request.
+	var library_service := _service(&"cloud_library_service")
+	if not is_instance_valid(library_service) or not library_service.has_method("refresh_library"):
+		return {"status": "failed", "errorCode": "cloud-library-unavailable"}
+	var library_result: Variant = library_service.call("refresh_library")
+	if not library_result is Dictionary:
+		return {"status": "failed", "errorCode": "cloud-library-failed"}
+	if not bool((library_result as Dictionary).get("ok", false)) and str((library_result as Dictionary).get("status", "")) != "busy":
+		return {"status": "failed", "errorCode": str((library_result as Dictionary).get("status", "cloud-library-failed"))}
 	return {"status": "accepted", "errorCode": ""}
 
 
@@ -3854,6 +3865,26 @@ func _set_preview_failed(identity: Dictionary, error_code: String) -> void:
 	preview_state["version"] = str(identity.get("version", ""))
 
 
+func _set_preview_clip_failed(animation: String, error_code: String) -> void:
+	preview_generation += 1
+	preview_initial_frame_token = -1
+	preview_image_token += 1
+	preview_requested_animation = ""
+	preview_requested_playing = false
+	preview_prefetch_queue.clear()
+	preview_active_payload.clear()
+	preview_state["selectedAnimation"] = animation
+	preview_state["status"] = "failed"
+	preview_state["errorCode"] = error_code
+	preview_state["isPlaying"] = false
+	preview_state["framePngBase64"] = ""
+	preview_state["frameWidth"] = 0
+	preview_state["frameHeight"] = 0
+	print("[DesktopShellPreview] clip-failed reason=%s" % error_code)
+	_write_preview_media()
+	_write_snapshot()
+
+
 func _close_preview() -> void:
 	preview_initial_frame_token = -1
 	preview_image_token += 1
@@ -4066,10 +4097,13 @@ func _poll_preview_load() -> void:
 				var payload_source := "persistent-cache" if bool(result.get("cache_hit", false)) else "background-package"
 				_activate_preview_payload(completed_animation, result, preview_requested_playing, payload_source, elapsed_ms)
 		elif not completed_prefetch and completed_animation == preview_requested_animation:
-			var error_code := "preview-unavailable"
-			if result is Dictionary and str(result.get("error_code", "")) == "svg-preview-requires-raster-export":
-				error_code = "svg-preview-requires-raster-export"
-			_set_preview_failed({"package_id": preview_state.get("packageId", ""), "version": preview_state.get("version", "")}, error_code)
+			var error_code := str(result.get("error_code", "")) if result is Dictionary else ""
+			if error_code in ["preview-encoding-budget", "svg-preview-requires-raster-export"]:
+				# Keep a verified catalogue for known rendering-budget failures;
+				# unknown or integrity failures still close the preview.
+				_set_preview_clip_failed(completed_animation, error_code)
+			else:
+				_set_preview_failed({"package_id": preview_state.get("packageId", ""), "version": preview_state.get("version", "")}, "preview-unavailable")
 	elif OS.get_environment("OCP_QA_BRIDGE_TRACE") == "1":
 		print("[PreviewLifecycleQA] stale-worker-discarded timestamp_ms=%d worker_generation=%d current_generation=%d" % [
 			Time.get_ticks_msec(), completed_generation, preview_generation,
@@ -6701,6 +6735,9 @@ func _cloud_snapshot() -> Dictionary:
 					"version": str(source_download.get("version", "")).substr(0, 64),
 					"trust": projected_trust,
 				}
+				var feedback: Variant = source_download.get("feedback")
+				if feedback is Dictionary:
+					download["feedback"] = {"phase": str(feedback.get("phase", "")), "bytes": clampi(int(feedback.get("bytes", 0)), 0, 134217728), "totalBytes": clampi(int(feedback.get("totalBytes", 0)), 0, 134217728), "reason": str(feedback.get("reason", "")).substr(0, 80)}
 	return {
 		"library": {"status": library_status, "items": library_items},
 		"sync": {"status": sync_status, "deviceRegistered": device_registered, "progressionRevision": progression_revision},
@@ -7419,8 +7456,37 @@ func _build_character_snapshot() -> Array:
 			"thumbnailPngBase64": str(thumbnail.get("base64", "")),
 			"thumbnailWidth": int(thumbnail.get("width", 0)),
 			"thumbnailHeight": int(thumbnail.get("height", 0)),
+			"provenance": _character_package_provenance(package_info),
 		})
 	return projected
+
+
+# Only bounded display metadata may cross IPC. Never expose raw verification,
+# manifest data, signing key material, path, or the global download trust snapshot.
+static func _character_package_provenance(package_info: Dictionary) -> Dictionary:
+	var unknown := {"source": "unknown", "publisherId": "", "sequence": 0, "revocationStale": false, "verifiedAtUnix": 0}
+	var value: Variant = package_info.get("_verification")
+	if not value is Dictionary or not bool(value.get("ok", false)) or not value.get("managed") is bool:
+		return unknown
+	if value.get("managed"):
+		var source := str(value.get("trust_mode", ""))
+		var publisher := str(value.get("verified_publisher_id", ""))
+		var sequence: Variant = value.get("trust_sequence")
+		var stale: Variant = value.get("revocation_stale")
+		var checked_at: Variant = value.get("verified_at_unix")
+		if source not in ["marketplace-release", "marketplace-staging", "store-basic-release", "store-basic-staging", "local-beta"] or publisher.is_empty() or publisher.length() > 128:
+			return unknown
+		# A strict ASCII publisher identifier is the only publisher display data.
+		var identifier := RegEx.create_from_string("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
+		if not identifier.search(publisher) or not sequence is int or sequence < 0 or sequence > 9007199254740991 or not stale is bool or not checked_at is int or checked_at <= 0 or checked_at > 253402300799:
+			return unknown
+		return {"source": source, "publisherId": publisher, "sequence": sequence, "revocationStale": stale, "verifiedAtUnix": checked_at}
+	if str(package_info.get("packageId", "")) == CharacterStarterIntegrity.ID and CharacterStarterIntegrity.matches_pinned_starter(str(package_info.get("path", "")), str(package_info.get("version", ""))):
+		return {"source": "starter", "publisherId": "", "sequence": 0, "revocationStale": false, "verifiedAtUnix": int(Time.get_unix_time_from_system())}
+	# Native classified the directory as unmanaged. Existing local imports do
+	# not have trusted Runtime Test receipts, so their precise origin is unknown.
+	unknown["source"] = "local-unverified"
+	return unknown
 
 
 func _character_thumbnail_projection(package_info: Dictionary, package_id: String, version: String) -> Dictionary:

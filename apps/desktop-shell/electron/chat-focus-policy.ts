@@ -7,12 +7,11 @@ export type ChatWindowPresentationState = Readonly<{
   minimized: boolean;
 }>;
 
-export function isCharacterPreviewActive(state: ChatWindowPresentationState): boolean {
-  // Character Manager owns the shared Runtime preview only while it is the
-  // foreground editing surface. If Chat is brought to the front while the
-  // manager remains visible behind it, Chat must be allowed to take ownership
-  // so idle/think/speak can drive the companion preview.
-  return state.view === "characters" && state.visible && state.focused && !state.minimized;
+export function isCharacterPreviewActive(state: ChatWindowPresentationState, chatClaimsPreview = false): boolean {
+  // Keep a visible Manager's existing preview through unrelated focus loss
+  // (Snipping Tool, browser, dialogs). Only an eligible competing Chat gets
+  // the shared channel. Hide/minimize/close still release the Runtime lease.
+  return state.view === "characters" && state.visible && !state.minimized && (state.focused || !chatClaimsPreview);
 }
 
 export function isChatPresentationActive(state: ChatWindowPresentationState, characterPreviewActive = false, closing = false): boolean {

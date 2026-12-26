@@ -1701,12 +1701,25 @@ mod windows_launcher {
         port: u16,
         expected_image: &Path,
     ) -> Result<(), String> {
+        relay_auth_handoff_paired_at(origin, handoff, port, expected_image, None)
+    }
+
+    fn relay_auth_handoff_paired_at(
+        origin: &str,
+        handoff: &AuthHandoff,
+        port: u16,
+        expected_image: &Path,
+        pairing: Option<&str>,
+    ) -> Result<(), String> {
         let mut stream = connect_verified_store(port, expected_image, Duration::from_millis(500))?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let body = serde_json::json!({ "grant": handoff.grant }).to_string();
+        let pairing_header = pairing
+            .map(|value| format!("X-OCP-Store-Pairing: {value}\r\n"))
+            .unwrap_or_default();
         let request = format!(
-            "POST /v1/auth-handoff HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /v1/auth-handoff HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n{pairing_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         stream
@@ -1724,6 +1737,13 @@ mod windows_launcher {
         }
     }
 
+    // Explain a common privilege mismatch without weakening peer verification.
+    fn auth_handoff_launch_guidance(error: &str) -> String {
+        format!(
+            "{error}\n\nClose OCP and reopen it normally from the Start menu (not Run as administrator). Use the browser in the same Windows account, then sign in again.\n\nปิด OCP แล้วเปิดจาก Start Menu ตามปกติ (ไม่ใช้ Run as administrator) ใช้เบราว์เซอร์ในบัญชี Windows เดียวกัน แล้วเข้าสู่ระบบอีกครั้ง"
+        )
+    }
+
     fn relay_auth_handoff(
         layout: &Layout,
         origin: &str,
@@ -1731,7 +1751,13 @@ mod windows_launcher {
     ) -> Result<(), String> {
         let port = read_store_bridge_port(&store_bridge_descriptor(layout)?)
             .ok_or_else(|| "OCP Desktop Store session endpoint is unavailable".to_owned())?;
-        relay_auth_handoff_at(origin, handoff, port, &layout.shell)
+        relay_auth_handoff_at(origin, handoff, port, &layout.shell).map_err(|error| {
+            if error == "OCP Desktop Store bridge peer identity does not match this Windows login" {
+                auth_handoff_launch_guidance(&error)
+            } else {
+                error
+            }
+        })
     }
 
     fn exit_code(status: ExitStatus) -> i32 {
@@ -2098,10 +2124,9 @@ mod windows_launcher {
                     if !wait_until(Duration::from_secs(20), || {
                         store_loopback_primary_ready(&layout, Some(origin))
                     }) {
-                        return Err(
-                            "OCP Desktop auth bridge did not become ready within 20 seconds"
-                                .to_owned(),
-                        );
+                        return Err(auth_handoff_launch_guidance(
+                            "OCP Desktop auth bridge did not become ready within 20 seconds",
+                        ));
                     }
                     relay_auth_handoff(&layout, origin, handoff)?;
                     return Ok(());
@@ -2565,7 +2590,12 @@ mod windows_launcher {
                 if protocol_uri.is_some()
                     && !store_loopback_primary_ready(&layout, store_origin.as_deref())
                 {
-                    return Err("OCP Desktop Shell primary did not expose the authenticated Store loopback within 75 seconds".to_owned());
+                    let error = "OCP Desktop Shell primary did not expose the authenticated Store loopback within 75 seconds";
+                    return Err(if auth_handoff.is_some() {
+                        auth_handoff_launch_guidance(error)
+                    } else {
+                        error.to_owned()
+                    });
                 }
                 if let (Some(handoff), Some(origin)) =
                     (install_handoff.as_ref(), store_origin.as_deref())
@@ -2699,6 +2729,16 @@ mod windows_launcher {
         use std::net::TcpListener;
         use std::path::Path;
         use std::thread;
+
+        #[test]
+        fn auth_handoff_failure_guides_normal_windows_launch() {
+            let reason = "OCP Desktop Store bridge peer identity does not match this Windows login";
+            let message = super::auth_handoff_launch_guidance(reason);
+            assert!(message.starts_with(reason));
+            assert!(message.contains("not Run as administrator"));
+            assert!(message.contains("same Windows account"));
+            assert!(message.contains("เปิดจาก Start Menu"));
+        }
 
         #[test]
         fn shared_profile_rejects_concurrent_writer_and_allows_relaunch() {
@@ -3372,7 +3412,128 @@ mod windows_launcher {
         }
     }
 
+    #[cfg(all(debug_assertions, feature = "dev-store-auth"))]
+    fn dev_store_shell(value: &str) -> Option<PathBuf> {
+        let shell = PathBuf::from(value);
+        if !shell.is_absolute() || !shell.is_file() {
+            return None;
+        }
+        let name = shell.file_name()?.to_str()?;
+        if !name.eq_ignore_ascii_case("OCP-Desktop-Dev.exe")
+            && !name.eq_ignore_ascii_case("electron.exe")
+        {
+            return None;
+        }
+        let parent = shell.parent()?;
+        if !parent.ends_with(Path::new("node_modules").join("electron").join("dist")) {
+            return None;
+        }
+        Some(shell)
+    }
+
+    #[cfg(all(debug_assertions, feature = "dev-store-auth"))]
+    fn dev_store_auth_command(args: &[String]) -> Option<bool> {
+        let command = args.first()?.as_str();
+        if command == "--ocp-dev-verify-store-peer" && args.len() == 5 {
+            let server = args[1].parse::<u16>().ok()?;
+            let client = args[2].parse::<u16>().ok()?;
+            let shell = dev_store_shell(&args[3])?;
+            let exe = env::current_exe().ok()?;
+            let expected = match args[4].as_str() {
+                "native" => Some(exe.as_path()),
+                "session" => None,
+                _ => return None,
+            };
+            return Some(verify_incoming_store_connection(
+                server, client, &shell, expected,
+            ));
+        }
+        if command == "--ocp-dev-browser-auth" && args.len() == 4 {
+            // DEV-only diagnostics: never record arguments or credentials.
+            fn trace(stage: &str) {
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(env::temp_dir().join("OCP-DEV-store-auth-relay.log"))
+                {
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or_default();
+                    let _ = writeln!(file, "{stamp} pid={} {stage}", std::process::id());
+                }
+            }
+            trace("START");
+            let port = args[1].parse::<u16>().ok()?;
+            let shell = dev_store_shell(&args[2])?;
+            let (grant, pairing) = args[3]
+                .strip_prefix("ocp-dev-auth://auth/?grant=")?
+                .split_once("&pairing=")?;
+            if !valid_auth_grant(grant)
+                || pairing.len() != 64
+                || !pairing
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            {
+                return None;
+            }
+            trace("VALIDATED");
+            let result = relay_auth_handoff_paired_at(
+                "https://ocp-store-staging.pages.dev",
+                &AuthHandoff {
+                    grant: grant.to_owned(),
+                },
+                port,
+                &shell,
+                Some(pairing),
+            );
+            trace(match result.as_ref().map_err(String::as_str) {
+                Ok(()) => "BRIDGE_ACCEPTED",
+                Err("OCP Desktop Store bridge is unavailable") => "BRIDGE_UNAVAILABLE",
+                Err("OCP Desktop Store bridge peer identity does not match this Windows login") => {
+                    "BRIDGE_PEER_REJECTED"
+                }
+                Err("OCP Desktop rejected the auth handoff") => "HANDOFF_REJECTED",
+                Err(_) => "HANDOFF_IO_FAILED",
+            });
+            return Some(result.is_ok());
+        }
+        if command == "--ocp-dev-relay-auth" && args.len() == 3 {
+            let port = args[1].parse::<u16>().ok()?;
+            let shell = dev_store_shell(&args[2])?;
+            let mut bytes = Vec::new();
+            io::stdin().take(257).read_to_end(&mut bytes).ok()?;
+            let grant = String::from_utf8(bytes).ok()?;
+            if !valid_auth_grant(&grant) {
+                return None;
+            }
+            return Some(
+                relay_auth_handoff_at(
+                    "https://ocp-store-staging.pages.dev",
+                    &AuthHandoff { grant },
+                    port,
+                    &shell,
+                )
+                .is_ok(),
+            );
+        }
+        None
+    }
+
     pub fn main() {
+        // DEV commands are consumed here even when the feature is absent. A
+        // release binary must never fall back to an ordinary launch for them.
+        let dev_args: Vec<String> = env::args().skip(1).collect();
+        if dev_args
+            .first()
+            .is_some_and(|arg| arg.starts_with("--ocp-dev-"))
+        {
+            #[cfg(all(debug_assertions, feature = "dev-store-auth"))]
+            let allowed = dev_store_auth_command(&dev_args).unwrap_or(false);
+            #[cfg(not(all(debug_assertions, feature = "dev-store-auth")))]
+            let allowed = false;
+            std::process::exit(if allowed { 0 } else { 1 });
+        }
         // Narrow, noninteractive helper: no GUI, profile mutation, mutex or
         // fallback to normal launch on a malformed verifier invocation.
         let args: Vec<String> = env::args().skip(1).collect();

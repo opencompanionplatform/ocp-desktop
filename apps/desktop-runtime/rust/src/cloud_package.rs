@@ -521,7 +521,7 @@ struct EmbeddedBibleInstallLease(std::path::PathBuf);
 
 impl EmbeddedBibleInstallLease {
     fn acquire(root: &Path, id: &str, version: &str) -> Result<Option<Self>, String> {
-        if id != "character.bible" || version != "1.0.0" {
+        if id != "character.bible" || !matches!(version, "1.0.0" | "1.0.1") {
             return Ok(None);
         }
         fs::create_dir_all(root).map_err(storage)?;
@@ -703,7 +703,9 @@ fn installer_tracks_version(root: &Path, id: &str, version: &str) -> Result<bool
 /// not make them Store-managed. Cloud management is established only by the
 /// immutable Store archive or the installer database. Once an installer row
 /// exists, a missing/tampered archive still fails closed below.
-pub fn verify_installed(target: &Path) -> Result<Option<LoadedPackage>, String> {
+/// Returns the loaded package and read-only badge evidence from the same
+/// successful package and trust check, or None for an unmanaged package.
+pub fn verify_installed_with_evidence(target: &Path) -> Result<Option<(LoadedPackage, TrustEvidence)>, String> {
     let verify_started = Instant::now();
     let version = target
         .file_name()
@@ -731,7 +733,7 @@ pub fn verify_installed(target: &Path) -> Result<Option<LoadedPackage>, String> 
     #[cfg(not(feature = "local-beta-trust"))]
     let marketplace_bundle = cached_marketplace_bundle(root)?;
     let trust_started = Instant::now();
-    let (trust, _) = trust(root, &marketplace_bundle)?;
+    let (trust, evidence) = trust(root, &marketplace_bundle)?;
     let trust_ms = trust_started.elapsed().as_millis();
     let archive_started = Instant::now();
     let bytes = fs::read(archive_path(root, id, version)).map_err(storage)?;
@@ -764,7 +766,7 @@ pub fn verify_installed(target: &Path) -> Result<Option<LoadedPackage>, String> 
         "[PackageVerifyTiming] package={id}@{version} trust_ms={trust_ms} archive_ms={archive_ms} package_ms={package_ms} projection_ms={projection_ms} total_ms={}",
         verify_started.elapsed().as_millis()
     );
-    Ok(Some(package))
+    Ok(Some((package, evidence)))
 }
 
 #[cfg(test)]
@@ -786,6 +788,7 @@ mod tests {
         let lock = root.join(".bible-install-lock");
         assert!(lock.is_dir());
         assert!(EmbeddedBibleInstallLease::acquire(&root, "character.bible", "1.0.0").is_err());
+        assert!(EmbeddedBibleInstallLease::acquire(&root, "character.bible", "1.0.1").is_err());
         assert!(lock.is_dir());
         drop(owned);
         assert!(!lock.exists());
@@ -793,7 +796,7 @@ mod tests {
         assert!(EmbeddedBibleInstallLease::acquire(&root, "character.bible", "1.0.0").is_err());
         assert!(lock.is_dir());
         fs::remove_dir(&lock).unwrap();
-        assert!(EmbeddedBibleInstallLease::acquire(&root, "character.bible", "1.0.0").unwrap().is_some());
+        assert!(EmbeddedBibleInstallLease::acquire(&root, "character.bible", "1.0.1").unwrap().is_some());
     }
 
     // Explicit opt-in because this integration test requires the pinned Windows
@@ -863,7 +866,7 @@ mod tests {
         let asset_paths = assets.iter().map(|asset| asset.path.clone()).collect();
         let archive = build(&BuildRequest {
             identity: PackageIdentity {
-                id: "character.bible".into(), version: "1.0.0".into(),
+                id: "character.bible".into(), version: "1.0.1".into(),
                 package_type: BuilderPackageType::Character,
                 publisher_id: "ocp.test".into(),
                 key_id: "ed25519:bible-lease-test".into(),
@@ -875,7 +878,7 @@ mod tests {
         let mut trust = TrustStore::new();
         trust.add_publisher_key("ed25519:bible-lease-test".into(), "ocp.test".into(), key.verifying_key());
         let package = load(&archive, &trust).expect("signed test fixture");
-        let target = root.join("character.bible/1.0.0");
+        let target = root.join("character.bible/1.0.1");
 
         let (mut godot_owner, owner_log) = launch("hold");
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -896,7 +899,7 @@ mod tests {
         let installed = install_bytes(&archive, &root, &trust).expect("native install after Godot release");
         assert!(!installed.already_installed);
         verify_projection(&target, &package).unwrap();
-        let owner = EmbeddedBibleInstallLease::acquire(&root, "character.bible", "1.0.0").unwrap().unwrap();
+        let owner = EmbeddedBibleInstallLease::acquire(&root, "character.bible", "1.0.1").unwrap().unwrap();
         let (denied_child, denied_log) = launch("deny");
         wait_ok(denied_child, &denied_log);
         assert!(lock.is_dir());
@@ -1076,7 +1079,7 @@ Use the reviewed calculator tool.
             br#"{"manifestVersion":"0.1","id":"effect.local-signed","type":"effect-pack","version":"1.0.0","entry":"assets/effect.json","signature":{"algorithm":"ed25519","keyId":"ed25519:test","digest":"sha256:test","value":"base64:test"}}"#,
         )
         .unwrap();
-        assert!(verify_installed(&target).unwrap().is_none());
+        assert!(verify_installed_with_evidence(&target).unwrap().is_none());
     }
 
     #[test]
@@ -1095,7 +1098,7 @@ Use the reviewed calculator tool.
                 .join("effect.local"),
         )
         .unwrap();
-        assert!(verify_installed(&target).unwrap().is_none());
+        assert!(verify_installed_with_evidence(&target).unwrap().is_none());
     }
 
     #[test]
@@ -1116,7 +1119,7 @@ Use the reviewed calculator tool.
              INSERT INTO installed(id,version,digest) VALUES ('effect.managed','1.0.0','deadbeef');",
         )
         .unwrap();
-        assert!(verify_installed(&target).is_err());
+        assert!(verify_installed_with_evidence(&target).is_err());
     }
     #[test]
     #[ignore = "requires the owner's downloaded public Store artifact"]
@@ -1187,7 +1190,7 @@ Use the reviewed calculator tool.
             assert!(!evidence.revocation_stale);
             assert_eq!(evidence.mode, "local-beta");
             let target = temp.path().join(&first.id).join(&first.version);
-            assert!(verify_installed(&target).unwrap().is_some());
+            assert!(verify_installed_with_evidence(&target).unwrap().is_some());
             assert!(
                 install(Path::new(&path), temp.path(), &sha, key, sig, "")
                     .unwrap()
@@ -1195,7 +1198,7 @@ Use the reviewed calculator tool.
                     .already_installed
             );
             fs::write(target.join("manifest.json"), b"{}").unwrap();
-            assert!(verify_installed(&target).is_err());
+            assert!(verify_installed_with_evidence(&target).is_err());
             assert!(install(Path::new(&path), temp.path(), &sha, key, sig, "").is_err());
             let db = rusqlite::Connection::open(temp.path().join(".cloud-verified/trust.sqlite"))
                 .unwrap();

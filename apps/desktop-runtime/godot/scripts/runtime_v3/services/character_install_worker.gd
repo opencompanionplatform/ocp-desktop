@@ -4,6 +4,7 @@ const Reader = preload("res://scripts/runtime/packages/ocp_package_reader.gd")
 const Validator = preload("res://scripts/runtime/packages/ocp_package_validator.gd")
 const Installer = preload("res://scripts/runtime/packages/character_package_installer.gd")
 const StarterLease = preload("res://scripts/runtime/packages/embedded_starter_lease.gd")
+const StarterIntegrity = preload("res://scripts/runtime/packages/embedded_starter_integrity.gd")
 
 var _mutex := Mutex.new()
 var _canceled := false
@@ -45,7 +46,7 @@ func _run_impl(path: String, expected_id: String, expected_version: String, repa
 	var installer := _new_installer()
 	var result: Installer.InstallResult
 	if repair_lease != null:
-		if expected_id != "character.bible" or expected_version != "1.0.0":
+		if expected_id != StarterIntegrity.ID or expected_version != StarterIntegrity.VERSION:
 			read_result.close()
 			return {"ok": false, "error": "Unexpected recovery identity"}
 		result = installer.repair_embedded_starter(read_result, Callable(self, "is_canceled"), repair_lease)

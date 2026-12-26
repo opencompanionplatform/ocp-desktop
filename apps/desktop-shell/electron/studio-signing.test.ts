@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import path from "node:path";
 
 import {
   createStudioSigningConfiguration,
@@ -49,6 +50,15 @@ describe("Desktop Studio signing boundary", () => {
       OCP_SIGNING_KEY_ID: "ed25519:test",
       OCP_SIGNING_KEY_HEX: "00",
     })).toBeNull();
+  });
+
+  it("resolves the managed DEV cache but ignores it in packaged mode", () => {
+    const cache = path.resolve("test-cargo-cache");
+    for (const arch of ["x64", "arm64"] as const) {
+      expect(studioSignerExecutablePath({packaged:false,resourcesPath:"unused",dirname:"unused",arch,devCargoTargetDir:cache})).toBe(path.join(cache,"debug","ocp-package-signer.exe"));
+      expect(studioSignerExecutablePath({packaged:true,resourcesPath:"resources",dirname:"unused",arch,devCargoTargetDir:cache})).toBe(path.join("resources","tools",`ocp-package-signer-${arch}.exe`));
+    }
+    expect(studioSignerExecutablePath({packaged:false,resourcesPath:"unused",dirname:path.resolve("studio","dist"),arch:"arm64",devCargoTargetDir:"relative"})).toContain(path.join("target","aarch64-pc-windows-msvc","release","ocp-package-signer.exe"));
   });
 
   it("selects an architecture-matched signer resource", () => {

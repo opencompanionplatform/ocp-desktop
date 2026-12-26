@@ -5,9 +5,9 @@
   "artifacts": [
     {
       "role": "character",
-      "fileName": "character.bible-1.0.0.ocp",
-      "url": "https://github.com/opencompanionplatform/ocp-releases/releases/download/starter-assets-v1/character.bible-1.0.0.ocp",
-      "sha256": "876609b4b6fa903a16afe459bdb996947314ec816ed5d8cde0a343758cf866d5"
+      "fileName": "character.bible-1.0.1.ocp",
+      "url": "https://github.com/opencompanionplatform/ocp-releases/releases/download/starter-assets-v1/character.bible-1.0.1.ocp",
+      "sha256": "54e60ff2cc583e6646946bf002571adb878a9306a98cadbb2b3df8f540ff63c7"
     },
     {
       "role": "effect-pack",

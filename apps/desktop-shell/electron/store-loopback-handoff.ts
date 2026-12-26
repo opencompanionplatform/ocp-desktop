@@ -37,6 +37,7 @@ export type StoreLoopbackServerOptions = Readonly<{
   // pairing key together. Without this mode, development retains legacy tests.
   authorizePeer?: (serverPort: number, clientPort: number, nativeOnly: boolean) => Promise<boolean>;
   browserPairingKey?: string;
+  requireAuthPairing?: boolean;
   runtimeAvailable: () => boolean;
   runtimeState?: () => StoreRuntimeState;
   onHandoff: (handoff: InstallHandoff) => void;
@@ -110,7 +111,8 @@ function readJsonBody(request: IncomingMessage): Promise<unknown> {
 }
 
 export async function startStoreLoopbackHandoffServer(options: StoreLoopbackServerOptions): Promise<StoreLoopbackServer> {
-  if (Boolean(options.authorizePeer) !== Boolean(options.browserPairingKey)) throw new Error("Incomplete Store session authorization");
+  if (Boolean(options.authorizePeer) !== Boolean(options.browserPairingKey) ||
+      (options.requireAuthPairing && !options.browserPairingKey)) throw new Error("Incomplete Store session authorization");
   const allowedOrigins = new Set(options.allowedOrigins);
   const server = http.createServer(async (request, response) => {
     const origin = typeof request.headers.origin === "string" ? request.headers.origin : "";
@@ -136,7 +138,8 @@ export async function startStoreLoopbackHandoffServer(options: StoreLoopbackServ
       const browser = typeof pairing === "string" && pairing === options.browserPairingKey;
       // A browser may read status or uninstall only after explicit pairing.
       // Bearer grants are native-launcher only, even on a paired connection.
-      if ((pairing !== undefined && !browser) || (request.url === SKILL_UNINSTALL_PATH && !browser)) {
+      if ((pairing !== undefined && !browser) || (request.url === SKILL_UNINSTALL_PATH && (!browser || options.requireAuthPairing)) ||
+          (options.requireAuthPairing && request.url === AUTH_HANDOFF_PATH && !browser)) {
         respondJson(response, 403, { ok: false });
         return;
       }
