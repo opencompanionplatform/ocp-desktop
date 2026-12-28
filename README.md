@@ -4,7 +4,7 @@ This repository contains the public Desktop/client source for **Open Companion P
 
 OCP Desktop is an open-source desktop companion runtime with character packages, animation, native desktop interaction, a Desktop Shell, local runtime services, package verification, update verification, and the embedded Animation Studio used by the Desktop application.
 
-> **v0.1.0 — First Official Stable Windows Release.** [Download x64 / ARM64 and read the release notes](https://github.com/opencompanionplatform/ocp-releases/releases/tag/v0.1.0). Its Stable update manifest is Ed25519-signed; the Windows installers are Authenticode unsigned, explicitly accepted by the Owner for this exact version. See [CODE_SIGNING.md](CODE_SIGNING.md) for release-integrity details.
+> **Latest Stable Windows release.** [Download x64 / ARM64 and read the release notes](https://github.com/opencompanionplatform/ocp-releases/releases/latest). The Ed25519-signed Stable update manifest binds listed artifacts. The v0.1.1 Setup executables are Authenticode unsigned; verify their separate published SHA-256 digests. See [CODE_SIGNING.md](CODE_SIGNING.md) for release-integrity details.
 
 ## Official repositories
 
